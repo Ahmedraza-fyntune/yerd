@@ -1,12 +1,12 @@
 # Services & Databases
 
-Yerd installs and supervises local **database, cache, and search** engines as native,
+Yerd installs and supervises local **database, cache, search, and S3 storage** engines as native,
 per-user processes - the way [DBngin](https://dbngin.com) does, but folded into
 the same [`yerdd` daemon](./daemon) that already runs your sites, PHP, HTTPS, and
 DNS. No Docker, no containers, no VM. A single `yerd status` shows the whole
 stack.
 
-The five engines:
+The six engines:
 
 | Service | `id` | Kind | Default port |
 |---|---|---|---|
@@ -15,6 +15,7 @@ The five engines:
 | MariaDB | `mariadb` | SQL database | 3306 |
 | PostgreSQL | `postgres` | SQL database | 5432 |
 | Meilisearch | `meilisearch` | Search index | 7700 |
+| S3 (versitygw) | `versitygw` | S3-compatible object storage | 7070 |
 
 ::: info Redis is served by Valkey
 The `redis` slot is filled by **Valkey**, the BSD-licensed fork, because recent
@@ -23,7 +24,7 @@ your Redis clients work unchanged. Yerd shows it as `Redis (Valkey)`.
 :::
 
 ::: tip Engine availability
-All five engines are implemented end-to-end. Whether a specific engine/version
+All six engines are implemented end-to-end. Whether a specific engine/version
 installs depends on whether a prebuilt build is published for your platform in
 Yerd's hosted distribution - run `yerd service available` to see what you can
 install right now. MySQL/MariaDB share port 3306, so only one can be enabled on it
@@ -41,35 +42,80 @@ Service support follows the same model as [PHP versions](./php-versions):
   pools use ([`yerd-supervise`](../developer/crates/yerd-supervise)).
 - **Rootless.** Everything runs as your user with no elevation. See the
   [privilege model](./elevation).
-- **Local-dev posture.** Engines bind to loopback only and accept passwordless
-  connections from your user. This is convenient for local development and is not
-  meant to be exposed to a network.
+- **Local-dev posture.** Engines bind to loopback only, and the database and
+  cache engines accept passwordless connections from your user. S3 storage is
+  the exception: S3 requires signed requests, so it uses
+  [generated access keys](#access-keys). This is convenient for local
+  development and is not meant to be exposed to a network.
 
 ## In the desktop app
 
 The [desktop app](./desktop-app) surfaces every engine on its **Services** page,
-under the **Developer** group in the sidebar. Install a version, then Start /
-Stop / Restart it inline - no terminal needed. The daemon auto-starts every
-installed engine on boot, so what you install stays running across reboots.
+under the **Developer** group in the sidebar.
 
 <ThemedImage light="/images/services-light.png" dark="/images/services-dark.png" alt="The Services page in the Yerd desktop app" />
 
-Each installed engine's `⋯` menu offers:
+**Add service** opens a one-step
+dialog: pick a tile (installed engines read *Added*), then the version (or, for
+Reverb, the Laravel site), the port (the next free one is filled in) and whether
+it starts with Yerd. The daemon auto-starts every engine set to start with Yerd,
+so what you install stays running across reboots.
 
-- **Configuration** - copies a ready-made Laravel `.env` for that engine, with a
-  database picker that pre-fills `DB_DATABASE` for the SQL engines.
-- **Edit port** - change the loopback port (applies on next start).
-- **View logs** - tail the service log.
-- **Override settings** - add your own engine config directives (config-backed
-  engines only; see [below](#service-configuration-overrides)).
-- **Manage databases** - create, drop, back up, and restore databases (SQL
-  engines only).
-- **Change version** - upgrade in place, keeping your data.
-- **Uninstall** - remove the engine.
+<ThemedImage light="/images/services-add-light.png" dark="/images/services-add-dark.png" alt="The Add a service dialog with MariaDB picked, its version, the next free port and Start with Yerd" />
 
-<ThemedImage light="/images/database-configuration-light.png" dark="/images/database-configuration-dark.png" alt="The Configuration dialog for a MySQL database, with copyable .env values" />
+The list groups services under **Databases**, **Cache & search**, **Storage**
+and **Per-site**, each row showing its version, state, port and (for a running
+SQL engine) how many databases it holds, or (for running S3 storage) how many
+buckets. Selecting one opens its inspector:
 
-<ThemedImage light="/images/manage-databases-light.png" dark="/images/manage-databases-dark.png" alt="The Manage databases dialog, creating and listing MySQL databases" />
+- **Logs** opens a live tail of the service log (the last 500 lines, refreshed
+  every two seconds, with Copy). **Start**, **Restart** and **Stop** appear when
+  they apply.
+
+  <ThemedImage light="/images/services-logs-light.png" dark="/images/services-logs-dark.png" alt="The MySQL logs dialog, a live tail of the service log with an error line in red" />
+
+- The `···` menu holds **Uninstall** for an engine, with an *Also delete the
+  stored data* option (without it your data stays on disk for a reinstall), or
+  **Remove this instance** for a per-site Reverb.
+- The facts strip shows the **Address** with **Edit port** (applies on next
+  start), the **Version** with **Change** or, for Reverb, the **Site** with
+  **Open**, and the **Start with Yerd** switch. **Change** installs the chosen
+  version, restarts the engine onto it and removes the old binaries. It
+  preselects the newest version newer than the one you run, and won't move
+  MySQL, MariaDB or PostgreSQL to an older version, since an older engine can't
+  read data a newer one wrote. MySQL, MariaDB and Redis keep their data across
+  the change, as does PostgreSQL within one major. A new PostgreSQL major starts
+  with an empty cluster: the old major's databases stay on disk (each major has
+  its own data directory) and come back if you switch back to that major.
+  Meilisearch indexes don't carry over; rebuild them with Laravel Scout.
+
+  <ThemedImage light="/images/services-change-version-light.png" dark="/images/services-change-version-dark.png" alt="The Change MySQL version dialog, preselecting a newer version" />
+
+- **Databases** (SQL engines): **New database**, a filter, and **Hide test
+  copies**, which folds Laravel's parallel-testing copies (`app_test_1`, …)
+  under the database they came from. Each row's `···` menu offers **Back up to
+  file…**, **Restore from file…**, **Use in Connect** and **Delete database**;
+  delete and restore confirm in the row itself.
+
+  <ThemedImage light="/images/manage-databases-light.png" dark="/images/manage-databases-dark.png" alt="The MySQL Databases card with a database's menu open: Back up to file, Restore from file, Use in Connect and Delete database" />
+
+- **Connect a Laravel app**: the ready-made `.env` block for the engine, with a
+  database picker that fills in `DB_DATABASE` for SQL engines, and **Copy for
+  .env**. A Reverb instance shows its server and browser (Echo) halves side by
+  side.
+
+  <ThemedImage light="/images/services-reverb-light.png" dark="/images/services-reverb-dark.png" alt="A per-site Reverb instance in the Services inspector, with its server and browser .env blocks side by side" />
+
+- **Config overrides**: your own engine config directives (config-backed engines
+  only; see [below](#service-configuration-overrides)). They apply on the next
+  restart.
+- **Buckets** and **Credentials** (S3 storage only; see
+  [S3 storage (versitygw)](#s3-storage-versitygw)).
+
+In a narrow window the list becomes a table (version, port, status, details)
+and the inspector slides in as a drawer when you click a row.
+
+<ThemedImage light="/images/services-compact-light.png" dark="/images/services-compact-dark.png" alt="The Services page in a narrow window, listing services as a table with version, port, status and details" />
 
 ## From the command line
 
@@ -119,6 +165,164 @@ generated SQL is injection-proof. Engine-internal databases are protected and
 can't be dropped. `backup` writes to a temp file and atomically renames it, so a
 failed dump never clobbers an existing one. See the [Databases CLI
 reference](../reference/cli/db) for details.
+
+## S3 storage (versitygw)
+
+The `versitygw` service is a local, S3-compatible object store for code that
+talks to Amazon S3 - Laravel's `s3` filesystem disk, the AWS SDKs, or any other
+S3 client. It runs the [Versity S3 Gateway](https://github.com/versity/versitygw)
+with its POSIX backend: every bucket is a plain folder and every object a plain
+file under the service's data directory.
+
+```sh
+yerd service available                  # find the published versitygw version
+yerd service install versitygw 1.7.0    # download, generate keys, start
+yerd s3 create-bucket user-uploads
+yerd s3 creds --show-secret             # endpoint + keys for your .env
+```
+
+| | |
+|---|---|
+| Endpoint | `http://127.0.0.1:7070` (change it with `yerd service set-port versitygw <port>`) |
+| Region | `us-east-1` |
+| Addressing | Path-style (`http://127.0.0.1:7070/<bucket>/<key>`) |
+| Buckets on disk | `<data>/services/versitygw/data/<bucket>/` |
+| Access keys | `<state>/services/versitygw/credentials` |
+
+`<data>` is `~/Library/Application Support/io.yerd.Yerd` on macOS and
+`~/.local/share/yerd` on Linux; `<state>` is `~/Library/Application
+Support/io.yerd.Yerd` on macOS and `~/.local/state/yerd` on Linux. The gateway
+binds to `127.0.0.1` only and serves no web UI or admin port.
+
+### Access keys
+
+Yerd generates one access key (`yerd_` followed by 10 letters and digits) and a
+40-character secret key the first time it starts the gateway, or the first time
+you ask for them with `yerd s3 creds`. They are written to the `credentials`
+file above, readable only by your user (mode `0600`), and are handed to the
+gateway through its environment - they never appear in `yerd.toml`, on a
+process command line, or in a log. The same pair is reused on every start,
+restart and version change.
+
+`yerd s3 creds` prints the endpoint and access key; add `--show-secret` to
+include the secret. If you edit the file by hand and break it, Yerd refuses to
+start the gateway and names the file rather than silently rotating the keys:
+delete it and restart `versitygw` to generate a new pair.
+
+### Connect a Laravel app
+
+Laravel's S3 driver needs the Flysystem adapter:
+
+```sh
+composer require league/flysystem-aws-s3-v3 "^3.0"
+```
+
+Then point the `s3` disk at Yerd:
+
+```ini
+FILESYSTEM_DISK=s3
+AWS_ACCESS_KEY_ID=yerd_7Kq2XH9PmA
+AWS_SECRET_ACCESS_KEY=your_secret_key
+AWS_DEFAULT_REGION=us-east-1
+AWS_BUCKET=user-uploads
+AWS_ENDPOINT=http://127.0.0.1:7070
+AWS_USE_PATH_STYLE_ENDPOINT=true
+```
+
+`AWS_USE_PATH_STYLE_ENDPOINT=true` is required: a `<bucket>.127.0.0.1` host does
+not resolve. Yerd does not create buckets for you, so create the one you name
+in `AWS_BUCKET` first.
+
+### Managing buckets
+
+The [`yerd s3`](../reference/cli/s3) commands list, create and delete buckets
+and show a bucket's object count and size. They talk to the gateway over the S3
+API, so versitygw must be **running**; a stopped gateway gets
+`start S3 (versitygw) first`. Deleting a bucket deletes every object in it first,
+one at a time, so a bucket with many objects takes a while.
+
+In the desktop app, the S3 inspector holds three cards:
+
+- **Buckets**: **New bucket** (the name is checked as you type), a filter, and
+  one row per bucket with its object count and size, plus a total in the
+  footer. Each row's `···` menu offers **Use in Connect** and **Delete bucket**,
+  which confirms in the row itself. When the gateway is stopped the card says
+  so and offers **Start S3**; your buckets stay on disk.
+- **Connect a Laravel app**: the `.env` block above with a bucket picker. The
+  secret is masked on screen; **Copy for .env** copies it in full.
+- **Credentials**: the endpoint, access key and secret key, each with a copy
+  button. The secret stays masked until you reveal it.
+
+### Uninstalling
+
+`yerd service uninstall versitygw <version>` (or **Uninstall** in the inspector)
+removes the binary and keeps your buckets and access keys, so reinstalling picks
+both back up. `--purge` (*Also delete the stored buckets* in the app) also
+deletes every bucket and the `credentials` file; the next install generates new
+keys, so update any `.env` that used the old ones.
+
+::: info Filesystem requirements
+The POSIX backend stores object metadata in extended attributes, so the data
+directory must be on a filesystem that supports user xattrs (APFS, ext4, btrfs
+and XFS all do; some tmpfs and network mounts don't). If it doesn't, the gateway
+fails to start and `yerd service logs versitygw` shows why.
+:::
+
+## Client commands on your PATH
+
+When an engine is installed, Yerd puts the command-line clients its build ships
+in `{data}/bin`, the same directory as the managed `php` and `composer` commands:
+
+| Service | Commands |
+|---|---|
+| MySQL | `mysql`, `mysqldump` |
+| MariaDB | `mariadb`, `mariadb-dump` |
+| PostgreSQL | `psql`, `pg_dump`, `pg_dumpall`, `pg_restore`, `createdb` |
+| Redis (Valkey) | `valkey-cli` |
+
+Each command runs the client from the version Yerd runs: the configured version
+if it is installed, otherwise the newest installed version. Changing or
+upgrading a service's version needs no relinking, and uninstalling an engine's
+last version removes its commands. Run `yerd path install` once to add
+`{data}/bin` to your `PATH`.
+
+The clients connect to Yerd's instance by default:
+
+- **MySQL / MariaDB** connect over Yerd's Unix socket (the shim sets
+  `MYSQL_UNIX_PORT`), so they work on any port.
+- **PostgreSQL** gets `PGHOST=127.0.0.1`, `PGPORT` set to the service's port,
+  and `PGUSER=postgres` (the superuser Yerd creates), unless you name a host
+  yourself (`-h`, a `host=` or `service=` connection string, a URI with a
+  host, or `PGHOST`/`PGHOSTADDR`/`PGSERVICE` in your environment), in which
+  case none of them is added.
+- **Valkey** gets `-p <port>` when the service is not on the default 6379.
+
+Your own settings always win: an explicit `-h`, `-S`, or `--protocol` flag, a
+`[client]` `host` or `socket` in `~/.my.cnf`, a Postgres `-U`/`--username` or
+a user in a connection string or URI, or your own `MYSQL_UNIX_PORT`, `PGHOST`,
+`PGPORT`, or `PGUSER`. Note that pointing a MySQL/MariaDB client at TCP (with
+`-h` or `MYSQL_HOST`) disables the socket default, so a non-default port then
+also needs `-P` or `MYSQL_TCP_PORT`.
+
+Passwords are never injected. MySQL and MariaDB take the user as usual, while
+Postgres connects to Yerd's instance as the `postgres` superuser unless you pass
+`-U` or set `PGUSER`:
+
+```sh
+mysql -u root my_app
+mysqldump -u root my_app > my_app.sql
+psql my_app
+valkey-cli ping
+```
+
+If you created a Postgres role matching your OS username and relied on
+connecting as it by default, export `PGUSER` with that name to keep doing so.
+
+::: warning Shadowing other clients
+Once `{data}/bin` is on your `PATH`, Yerd's `mysql`, `psql`, and friends take
+precedence over clients installed another way (for example with Homebrew)
+wherever `{data}/bin` comes first.
+:::
 
 ## Configuration
 
@@ -186,11 +390,11 @@ precedence comes from.
 **Precedence:** `50-local` beats `10-yerd`, which beats Yerd's own defaults.
 
 ::: info Which engines support this
-`mysql`, `mariadb`, `postgres`, and `redis`. Meilisearch takes its settings from
-command-line flags and environment variables rather than a config file, so it
-refuses with `does not support configuration overrides` (the same goes for
-per-site app servers such as Reverb). In the desktop app the **Override
-settings** item simply doesn't appear for them.
+`mysql`, `mariadb`, `postgres`, and `redis`. Meilisearch and S3 (versitygw) take
+their settings from command-line flags and environment variables rather than a
+config file, so they refuse with `does not support configuration overrides` (the same goes for
+per-site app servers such as Reverb). In the desktop app the **Config
+overrides** card simply doesn't appear for them.
 :::
 
 ### Setting an override
@@ -214,7 +418,7 @@ yerd service restart mysql
 `yerd service unset mysql sql_mode` drops one again. Each override is stored in
 `yerd.toml` (so it survives a restart, an upgrade, and a `change-version`) and
 rendered into `10-yerd.cnf` on every start. The desktop app has the same thing
-under **Override settings** in a service's `⋯` menu.
+in the **Config overrides** card of a service's inspector.
 
 ::: warning Restart to apply
 Setting an override never restarts anything, exactly like
@@ -375,7 +579,7 @@ engines run today (subject to a published build for your architecture).
 
 ## See also
 
-- [Services CLI reference](../reference/cli/services) and [Databases CLI reference](../reference/cli/db)
+- [Services CLI reference](../reference/cli/services), [Databases CLI reference](../reference/cli/db) and [S3 CLI reference](../reference/cli/s3)
 - [PHP Versions](./php-versions) - the supervision model services share
 - [Configuration Reference](../reference/configuration) - the `[services.<id>]` tables
 - [yerd-services](../developer/crates/yerd-services) and [yerd-supervise](../developer/crates/yerd-supervise) - the crates behind this

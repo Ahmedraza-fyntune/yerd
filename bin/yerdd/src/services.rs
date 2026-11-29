@@ -24,9 +24,9 @@ use yerd_ipc::{
 };
 use yerd_platform::{ActivePortBinder, PlatformDirs, PortBinder};
 use yerd_services::{
-    available_versions, candidate_ports, current_os_arch, listing_url, version as svc_version,
-    Multiplicity, ServiceDefinition, ServiceError, ServiceManager, ServiceProbes, ServiceRegistry,
-    ServiceRunState as MgrRunState, ServiceVersion,
+    available_versions, candidate_ports, credentials, current_os_arch, listing_url,
+    version as svc_version, Multiplicity, ServiceDefinition, ServiceError, ServiceManager,
+    ServiceProbes, ServiceRegistry, ServiceRunState as MgrRunState, ServiceVersion,
 };
 use yerd_supervise::{Downloader, SystemClock, TokioProcessSpawner};
 
@@ -49,12 +49,12 @@ pub fn new_manager(dirs: yerd_platform::PlatformDirs) -> DaemonServiceManager {
 }
 
 /// The built-in service-type registry (cheap - a `Vec` of five `Arc`s).
-fn registry() -> ServiceRegistry {
+pub(crate) fn registry() -> ServiceRegistry {
     ServiceRegistry::builtin()
 }
 
 /// Split an instance wire id into `(type_id, site)`.
-fn parse_wire_id(id: &str) -> (String, Option<String>) {
+pub(crate) fn parse_wire_id(id: &str) -> (String, Option<String>) {
     match id.split_once(':') {
         Some((ty, site)) => (ty.to_owned(), Some(site.to_owned())),
         None => (id.to_owned(), None),
@@ -62,7 +62,7 @@ fn parse_wire_id(id: &str) -> (String, Option<String>) {
 }
 
 /// Format an instance wire id from a type id and optional site.
-fn wire_id(type_id: &str, site: Option<&str>) -> String {
+pub(crate) fn wire_id(type_id: &str, site: Option<&str>) -> String {
     match site {
         Some(s) => format!("{type_id}:{s}"),
         None => type_id.to_owned(),
@@ -132,6 +132,26 @@ pub async fn available_services(state: &DaemonState, dl: &dyn Downloader) -> Res
         })
         .collect();
     Response::AvailableServices { services }
+}
+
+/// Every published version label of `type_id` for this platform, ascending.
+///
+/// # Errors
+/// A message when the platform is unsupported or the listing is unreachable.
+pub(crate) async fn available_labels(
+    type_id: &str,
+    dl: &dyn Downloader,
+) -> Result<Vec<String>, String> {
+    let (os, arch) = current_os_arch().map_err(|e| e.to_string())?;
+    let bytes = dl
+        .download(&listing_url())
+        .await
+        .map_err(|e| format!("couldn't reach the services distribution: {e}"))?;
+    let listing = String::from_utf8_lossy(&bytes);
+    Ok(available_versions(&listing, type_id, os, arch)
+        .iter()
+        .map(ToString::to_string)
+        .collect())
 }
 
 /// `addable-service-types` - the "Add Service" dialog catalog: per-type
@@ -363,6 +383,11 @@ pub async fn change_service_version(
 }
 
 /// `uninstall service <svc> <version> [--purge]` - versioned engines.
+///
+/// With `purge`, a type that
+/// [`uses_root_credentials`](ServiceDefinition::uses_root_credentials) also
+/// loses its stored credentials file, so a purged reinstall gets fresh keys. A
+/// plain uninstall keeps the file beside the retained datadir.
 pub async fn uninstall_service(
     service_id: &str,
     version: &str,
@@ -390,6 +415,12 @@ pub async fn uninstall_service(
             if let Some(path) = retained {
                 tracing::info!(service = def.id(), datadir = %path.display(),
                     "uninstalled service; datadir retained (use --purge to delete)");
+            }
+            if purge && def.uses_root_credentials() {
+                if let Err(e) = credentials::remove(&state.dirs, def.id()) {
+                    tracing::warn!(service = def.id(), error = %e,
+                        "uninstalled service; couldn't delete its stored access keys");
+                }
             }
             Response::Ok
         }
@@ -641,6 +672,16 @@ pub async fn set_service_site(service_id: &str, new_site: &str, state: &DaemonSt
 
 /// `start service <wire-id>` - ensure it's running. Does not change autostart.
 pub async fn start_service(service_id: &str, state: &DaemonState) -> Response {
+    start_service_at(service_id, None, state).await
+}
+
+/// Starts a service like [`start_service`], but at installed `version` when
+/// given rather than the configured or newest one. Per-site services ignore it.
+pub(crate) async fn start_service_at(
+    service_id: &str,
+    version: Option<&str>,
+    state: &DaemonState,
+) -> Response {
     let (type_id, site) = parse_wire_id(service_id);
     let reg = registry();
     let Some(def) = reg.get(&type_id) else {
@@ -660,7 +701,8 @@ pub async fn start_service(service_id: &str, state: &DaemonState) -> Response {
             inst.map(|i| i.overrides.clone()).unwrap_or_default(),
         )
     };
-    let version = match resolve_version(&def, configured_version.as_deref(), &state.dirs) {
+    let wanted = version.or(configured_version.as_deref());
+    let version = match resolve_version(&def, wanted, &state.dirs) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -1251,22 +1293,15 @@ pub(crate) fn resolve_version(
     configured: Option<&str>,
     dirs: &PlatformDirs,
 ) -> Result<ServiceVersion, Response> {
-    let mut installed = installed_versions(def.id(), dirs);
-    if let Some(c) = configured {
-        if let Ok(v) = c.parse::<ServiceVersion>() {
-            if installed.contains(&v) {
-                return Ok(v);
-            }
-        }
-    }
-    installed.pop().ok_or_else(|| Response::Error {
-        code: ErrorCode::NotFound,
-        message: format!(
-            "no {} version installed - run `yerd service install {}` first",
-            def.display_name(),
-            def.id()
-        ),
-    })
+    yerd_services::client::select_version(installed_versions(def.id(), dirs), configured)
+        .ok_or_else(|| Response::Error {
+            code: ErrorCode::NotFound,
+            message: format!(
+                "no {} version installed - run `yerd service install {}` first",
+                def.display_name(),
+                def.id()
+            ),
+        })
 }
 
 /// Apply a mutation to a service instance's config, validate, and persist.
@@ -1641,6 +1676,48 @@ mod tests {
             }
             other => panic!("expected AvailableServices, got {other:?}"),
         }
+    }
+
+    fn stage_versitygw(dirs: &PlatformDirs) -> (PathBuf, PathBuf, PathBuf) {
+        let def = def_of("versitygw");
+        let v: ServiceVersion = "1.7.0".parse().unwrap();
+        let bin = svc_version::server_path(dirs, def.id(), def.server_binary().unwrap(), &v);
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        let datadir = svc_version::datadir(dirs, def.id(), def.datadir_scope(), &v);
+        std::fs::create_dir_all(datadir.join("media")).unwrap();
+        credentials::load_or_create(dirs, def.id()).unwrap();
+        let creds = svc_version::credentials_path(dirs, def.id());
+        (svc_version::install_dir(dirs, def.id(), &v), datadir, creds)
+    }
+
+    #[tokio::test]
+    async fn uninstall_versitygw_without_purge_keeps_datadir_and_credentials() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        let (install, datadir, creds) = stage_versitygw(&state.dirs);
+        let before = std::fs::read_to_string(&creds).unwrap();
+        assert!(matches!(
+            uninstall_service("versitygw", "1.7.0", false, &state).await,
+            Response::Ok
+        ));
+        assert!(!install.exists());
+        assert!(datadir.join("media").is_dir());
+        assert_eq!(std::fs::read_to_string(&creds).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn uninstall_versitygw_with_purge_removes_datadir_and_credentials() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        let (install, datadir, creds) = stage_versitygw(&state.dirs);
+        assert!(matches!(
+            uninstall_service("versitygw", "1.7.0", true, &state).await,
+            Response::Ok
+        ));
+        assert!(!install.exists());
+        assert!(!datadir.exists());
+        assert!(!creds.exists());
     }
 
     #[tokio::test]

@@ -49,13 +49,10 @@ pub(super) async fn run(
     let data_root = &dirs.data;
 
     let composer_phar = tools::composer::phar_path(dirs);
-    let composer_managed = composer_phar.is_file();
-    if !composer_managed
-        && crate::tools::external::find_in_path(&user_dirs, "composer", &data_bin, data_root)
-            .is_none()
-    {
+    let Some(composer) = super::resolve_composer(&composer_phar, &user_dirs, &data_bin, data_root)
+    else {
         return Outcome::Failed("Composer is not installed - install it first".to_owned());
-    }
+    };
 
     let managed_installer = tools::laravel::installer_bin(dirs);
     let installer_bin = if managed_installer.is_file() {
@@ -77,19 +74,38 @@ pub(super) async fn run(
         return Outcome::Failed(msg);
     }
 
-    if let Err(msg) = ensure_js_runtime(id, options.js, &user_dirs, state).await {
+    let node = match chosen_node(dirs, options) {
+        Ok(node) => node,
+        Err(msg) => return Outcome::Failed(msg),
+    };
+    if let Err(msg) = ensure_js_runtime(id, options.js, node.is_some(), &user_dirs, state).await {
         return Outcome::Failed(msg);
     }
 
-    let job_bin = match build_job_bin(
-        job_dir,
-        &php_cli,
-        composer_managed.then_some(composer_phar.as_path()),
-    ) {
+    let job_bin = match super::build_job_bin(job_dir, &php_cli, composer.managed_phar()) {
         Ok(b) => b,
         Err(msg) => return Outcome::Failed(msg),
     };
-    let path_env = composed_path(&job_bin, &data_bin, &user_dirs);
+    if options.js == JsRuntime::Pnpm {
+        let Some(real_pnpm) = resolve_pnpm(state, &user_dirs, &data_bin) else {
+            return Outcome::Failed("pnpm was not found after installing it".to_owned());
+        };
+        if let Err(msg) = super::write_pnpm_wrapper(&job_bin, &real_pnpm) {
+            return Outcome::Failed(msg);
+        }
+    }
+    if let Some(node) = &node {
+        state
+            .jobs
+            .push_log(id, format!("Using Node {}", node.version))
+            .await;
+    }
+    let path_env = super::composed_path(
+        &job_bin,
+        node.as_ref().map(|n| n.bin.as_path()),
+        &data_bin,
+        &user_dirs,
+    );
     let composer_home = tools::laravel::composer_home(dirs);
 
     if needs_git(options) && !git_available(&path_env).await {
@@ -139,11 +155,35 @@ pub(super) async fn run(
     {
         return Outcome::Failed(format!("scaffolded, but registration failed: {msg}"));
     }
-    state
-        .jobs
-        .push_log(id, format!("serving https://{name}.test"))
-        .await;
+    if let Some(node) = &node {
+        let _mutate = state.tool_mutate.lock().await;
+        if let yerd_ipc::Response::Error { message, .. } =
+            crate::ipc_server::save_node_version(&node.version, Some(name), state).await
+        {
+            return Outcome::Failed(format!(
+                "scaffolded and registered, but saving the site's Node version failed: {message}"
+            ));
+        }
+    }
+    let tld = state.config.lock().await.tld.as_str().to_owned();
+    let url = crate::public_url::browser_url(state, &format!("{name}.{tld}"), spec.secure).await;
+    state.jobs.push_log(id, format!("serving {url}")).await;
     Outcome::Succeeded
+}
+
+/// The installed Node release the job builds with, when one was chosen and the
+/// frontend step runs at all. An unknown version fails preflight rather than
+/// silently falling back to the global default.
+fn chosen_node(
+    dirs: &yerd_platform::PlatformDirs,
+    options: &LaravelOptions,
+) -> Result<Option<yerd_platform::node::InstalledNode>, String> {
+    match options.node.as_deref() {
+        Some(selector) if options.js != JsRuntime::Skip => {
+            yerd_platform::node::resolve(dirs, selector).map(Some)
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Build the `laravel new …` argument vector (after the installer binary).
@@ -153,8 +193,13 @@ pub(super) async fn run(
 /// with no ANSI interpreter; it is forwarded to the composer/npm commands the
 /// installer shells out to, cutting down on raw escape sequences (the daemon
 /// also forces NO_COLOR/TERM=dumb on the child, see `super::run_streamed`).
-/// Anything that still slips through is stripped defensively in
+/// pnpm rejects the flag, so a pnpm job strips it in a per-job wrapper (see
+/// `super::write_pnpm_wrapper`). Anything that still slips through is stripped defensively in
 /// `crate::jobs::JobRegistry::push_log`.
+///
+/// No authentication only applies to the official kits (see [`no_auth`]) and
+/// drops `--teams` and `--livewire-class-components`: the installer turns them
+/// into `:dev-*` branches that the blank kits do not have.
 fn build_new_args(name: &str, o: &LaravelOptions) -> Vec<String> {
     let mut a = vec![
         "new".to_owned(),
@@ -173,13 +218,16 @@ fn build_new_args(name: &str, o: &LaravelOptions) -> Vec<String> {
             a.push(pkg.clone());
         }
     }
-    if matches!(o.auth, AuthProvider::WorkOs) {
+    let no_auth = no_auth(o);
+    if no_auth {
+        a.push("--no-authentication".to_owned());
+    } else if o.auth == AuthProvider::WorkOs {
         a.push("--workos".to_owned());
     }
-    if o.livewire_class_components {
+    if !no_auth && o.livewire_class_components {
         a.push("--livewire-class-components".to_owned());
     }
-    if o.teams {
+    if !no_auth && o.teams {
         a.push("--teams".to_owned());
     }
     match o.testing {
@@ -191,6 +239,7 @@ fn build_new_args(name: &str, o: &LaravelOptions) -> Vec<String> {
     match o.js {
         JsRuntime::Npm => a.push("--npm".to_owned()),
         JsRuntime::Bun => a.push("--bun".to_owned()),
+        JsRuntime::Pnpm => a.push("--pnpm".to_owned()),
         JsRuntime::Skip => {}
     }
     if o.git {
@@ -198,6 +247,17 @@ fn build_new_args(name: &str, o: &LaravelOptions) -> Vec<String> {
     }
     a.push(if o.boost { "--boost" } else { "--no-boost" }.to_owned());
     a
+}
+
+/// Whether `--no-authentication` applies: only the official kits have blank
+/// variants, so the installer ignores it with `--using` or no kit, and Yerd
+/// treats it as built-in auth there.
+fn no_auth(o: &LaravelOptions) -> bool {
+    o.auth == AuthProvider::None
+        && matches!(
+            o.starter_kit,
+            StarterKit::React | StarterKit::Vue | StarterKit::Livewire | StarterKit::Svelte
+        )
 }
 
 fn database_flag(d: Database) -> &'static str {
@@ -216,34 +276,51 @@ fn needs_git(o: &LaravelOptions) -> bool {
     o.git || !matches!(o.starter_kit, StarterKit::None)
 }
 
-/// Install Node/Bun if the chosen JS runtime needs it and it's neither managed
-/// nor available externally on the user's PATH. A thin wrapper over
-/// [`super::ensure_tool`] mapping [`JsRuntime`] to the [`Tool`] it needs.
+/// The tools a JS runtime needs, in install order. pnpm needs Node as well:
+/// `pnpm run build` runs Vite with `node`, and the standalone pnpm bundles none.
+fn js_runtime_tools(js: JsRuntime) -> &'static [Tool] {
+    match js {
+        JsRuntime::Npm => &[Tool::Node],
+        JsRuntime::Bun => &[Tool::Bun],
+        JsRuntime::Pnpm => &[Tool::Node, Tool::Pnpm],
+        JsRuntime::Skip => &[],
+    }
+}
+
+/// Install every tool the chosen JS runtime needs that is neither managed nor
+/// available externally on the user's PATH. A thin wrapper over
+/// [`super::ensure_tool`] for each of [`js_runtime_tools`], stopping at the
+/// first failure. `node_chosen` means an installed release was already
+/// selected for this job, which satisfies the Node prerequisite on its own.
 async fn ensure_js_runtime(
     id: &str,
     js: JsRuntime,
+    node_chosen: bool,
     user_dirs: &[PathBuf],
     state: &Arc<DaemonState>,
 ) -> Result<(), String> {
-    let tool = match js {
-        JsRuntime::Npm => Tool::Node,
-        JsRuntime::Bun => Tool::Bun,
-        JsRuntime::Skip => return Ok(()),
-    };
-    super::ensure_tool(id, tool, user_dirs, state).await
+    for &tool in js_runtime_tools(js) {
+        if node_chosen && tool == Tool::Node {
+            continue;
+        }
+        super::ensure_tool(id, tool, user_dirs, state).await?;
+    }
+    Ok(())
 }
 
-/// Compose `PATH` = `<per-job bin> : <{data}/bin> : <user PATH> : <inherited>`.
-/// The user's resolved PATH is appended so externally-installed
-/// composer/node/bun/git/laravel are findable, while the per-job bin (managed
-/// `php`) and Yerd shims keep precedence.
-fn composed_path(job_bin: &Path, data_bin: &Path, user_dirs: &[PathBuf]) -> std::ffi::OsString {
-    let mut entries = vec![job_bin.to_path_buf(), data_bin.to_path_buf()];
-    entries.extend(user_dirs.iter().cloned());
-    if let Some(existing) = std::env::var_os("PATH") {
-        entries.extend(std::env::split_paths(&existing));
+/// The pnpm the job's PATH would pick without the per-job wrapper: Yerd's
+/// managed one when installed (`{data}/bin` precedes the user's PATH), else
+/// the first external one on the user's PATH.
+fn resolve_pnpm(
+    state: &Arc<DaemonState>,
+    user_dirs: &[PathBuf],
+    data_bin: &Path,
+) -> Option<PathBuf> {
+    let managed = data_bin.join(Tool::Pnpm.primary_bin());
+    if tools::installed_version(&state.dirs, Tool::Pnpm, None).is_some() && managed.exists() {
+        return Some(managed);
     }
-    std::env::join_paths(entries).unwrap_or_else(|_| std::ffi::OsString::from(job_bin))
+    tools::external::external_tool(user_dirs, Tool::Pnpm, data_bin, &state.dirs.data)
 }
 
 /// `git --version` resolves on the composed PATH.
@@ -259,58 +336,6 @@ async fn git_available(path_env: &std::ffi::OsString) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Single-quote a path for safe inclusion in a `/bin/sh` script, escaping any
-/// embedded single quotes (`'` → `'\''`). Without this a data dir containing a
-/// `'` (e.g. `/Users/o'brien/…`) would produce a broken wrapper script.
-#[cfg(unix)]
-fn sh_quote(p: &Path) -> String {
-    format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"))
-}
-
-/// Build `{job_dir}/bin` containing a `php` symlink to the chosen version and,
-/// when `composer_phar` is `Some` (Yerd-managed Composer), a `composer` wrapper
-/// that runs that same PHP so the installer's nested `composer create-project`
-/// uses the requested runtime (Composer derives its child PHP from `PHP_BINARY`).
-/// When `None` (external Composer), no wrapper is written - Composer is found on
-/// the composed PATH and runs under the managed `php` via its shebang. Unix-only.
-#[cfg(unix)]
-fn build_job_bin(
-    job_dir: &Path,
-    php_cli: &Path,
-    composer_phar: Option<&Path>,
-) -> Result<PathBuf, String> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let bin = job_dir.join("bin");
-    std::fs::create_dir_all(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
-
-    let php_link = bin.join("php");
-    let _ = std::fs::remove_file(&php_link);
-    std::os::unix::fs::symlink(php_cli, &php_link).map_err(|e| format!("link php: {e}"))?;
-
-    if let Some(phar) = composer_phar {
-        let composer = bin.join("composer");
-        let script = format!(
-            "#!/bin/sh\nexec {} {} \"$@\"\n",
-            sh_quote(php_cli),
-            sh_quote(phar)
-        );
-        std::fs::write(&composer, script).map_err(|e| format!("write composer wrapper: {e}"))?;
-        std::fs::set_permissions(&composer, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod composer wrapper: {e}"))?;
-    }
-    Ok(bin)
-}
-
-#[cfg(not(unix))]
-fn build_job_bin(
-    _job_dir: &Path,
-    _php_cli: &Path,
-    _composer_phar: Option<&Path>,
-) -> Result<PathBuf, String> {
-    Err("site creation is not yet supported on this platform".to_owned())
-}
-
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -321,6 +346,36 @@ fn build_job_bin(
 mod tests {
     use super::*;
     use yerd_ipc::{AuthProvider, Database, JsRuntime, LaravelOptions, StarterKit, Testing};
+
+    #[test]
+    fn chosen_node_resolves_only_when_the_frontend_step_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = yerd_platform::PlatformDirs {
+            config: tmp.path().join("c"),
+            data: tmp.path().join("d"),
+            state: tmp.path().join("s"),
+            cache: tmp.path().join("ca"),
+            runtime: tmp.path().join("r"),
+        };
+        let root = yerd_platform::node::versions_dir(&dirs).join("22.12.0");
+        let bin = root.join("node-v22.12.0-test/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(root.join(".version"), "22.12.0").unwrap();
+        for tool in ["node", "npm", "npx"] {
+            std::fs::write(bin.join(tool), "fake").unwrap();
+        }
+        let mut o = opts();
+        o.js = JsRuntime::Npm;
+        assert!(chosen_node(&dirs, &o).unwrap().is_none());
+        o.node = Some("22".to_owned());
+        let node = chosen_node(&dirs, &o).unwrap().unwrap();
+        assert_eq!(node.version, "22.12.0");
+        assert_eq!(node.bin, bin);
+        o.node = Some("18".to_owned());
+        assert!(chosen_node(&dirs, &o).is_err());
+        o.js = JsRuntime::Skip;
+        assert!(chosen_node(&dirs, &o).unwrap().is_none());
+    }
 
     fn opts() -> LaravelOptions {
         LaravelOptions {
@@ -333,6 +388,7 @@ mod tests {
             js: JsRuntime::Skip,
             git: false,
             boost: false,
+            node: None,
         }
     }
 
@@ -352,6 +408,64 @@ mod tests {
                 "--no-boost",
             ]
         );
+    }
+
+    #[test]
+    fn no_auth_args() {
+        let cases = [
+            (StarterKit::React, "--react"),
+            (StarterKit::Vue, "--vue"),
+            (StarterKit::Livewire, "--livewire"),
+            (StarterKit::Svelte, "--svelte"),
+        ];
+        for (kit, flag) in cases {
+            let mut o = opts();
+            o.starter_kit = kit;
+            o.auth = AuthProvider::None;
+            o.teams = true;
+            o.livewire_class_components = true;
+            assert_eq!(
+                build_new_args("x", &o),
+                vec![
+                    "new",
+                    "x",
+                    "--no-interaction",
+                    "--no-ansi",
+                    flag,
+                    "--no-authentication",
+                    "--pest",
+                    "--database",
+                    "sqlite",
+                    "--no-boost",
+                ],
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_auth_is_ignored_without_an_official_kit() {
+        let mut o = opts();
+        o.auth = AuthProvider::None;
+        o.teams = true;
+        assert_eq!(
+            build_new_args("x", &o),
+            vec![
+                "new",
+                "x",
+                "--no-interaction",
+                "--no-ansi",
+                "--teams",
+                "--pest",
+                "--database",
+                "sqlite",
+                "--no-boost",
+            ]
+        );
+        o.starter_kit = StarterKit::Community("acme/kit".to_owned());
+        let a = build_new_args("x", &o);
+        assert!(!a.iter().any(|f| f == "--no-authentication"), "{a:?}");
+        assert!(a.iter().any(|f| f == "--teams"), "{a:?}");
     }
 
     #[test]
@@ -391,6 +505,7 @@ mod tests {
             js: JsRuntime::Bun,
             git: false,
             boost: true,
+            node: None,
         };
         let a = build_new_args("crm", &o);
         assert_eq!(
@@ -467,69 +582,33 @@ mod tests {
     }
 
     #[test]
+    fn pnpm_runtime_emits_pnpm_flag() {
+        let mut o = opts();
+        o.js = JsRuntime::Pnpm;
+        let a = build_new_args("app", &o);
+        let pnpm = a.iter().position(|s| s == "--pnpm").unwrap();
+        assert_eq!(a[pnpm - 1], "sqlite");
+        assert_eq!(a[pnpm + 1], "--no-boost");
+        assert!(!a.iter().any(|s| s == "--npm" || s == "--bun"));
+    }
+
+    #[test]
+    fn js_runtime_maps_to_its_tools() {
+        let cases: [(JsRuntime, &[Tool]); 4] = [
+            (JsRuntime::Npm, &[Tool::Node]),
+            (JsRuntime::Bun, &[Tool::Bun]),
+            (JsRuntime::Pnpm, &[Tool::Node, Tool::Pnpm]),
+            (JsRuntime::Skip, &[]),
+        ];
+        for (js, want) in cases {
+            assert_eq!(js_runtime_tools(js), want, "{js:?}");
+        }
+    }
+
+    #[test]
     fn needs_git_true_for_community_kit() {
         let mut o = opts();
         o.starter_kit = StarterKit::Community("acme/kit".to_owned());
         assert!(needs_git(&o));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn composed_path_puts_job_bin_first() {
-        let job_bin = Path::new("/jobs/abc/bin");
-        let data_bin = Path::new("/data/bin");
-        let user = vec![PathBuf::from("/opt/homebrew/bin")];
-        let composed = composed_path(job_bin, data_bin, &user);
-        let entries: Vec<PathBuf> = std::env::split_paths(&composed).collect();
-        assert_eq!(entries.first().unwrap(), job_bin);
-        assert_eq!(entries.get(1).unwrap(), data_bin);
-        assert!(entries.iter().any(|p| p == Path::new("/opt/homebrew/bin")));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn sh_quote_escapes_embedded_single_quotes() {
-        assert_eq!(sh_quote(Path::new("/Users/obrien")), "'/Users/obrien'");
-        assert_eq!(
-            sh_quote(Path::new("/Users/o'brien/data")),
-            "'/Users/o'\\''brien/data'"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn build_job_bin_links_php_and_writes_composer_wrapper() {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
-        let job_dir = tmp.path().join("job");
-        let php = tmp.path().join("php-bin");
-        std::fs::write(&php, b"#!fake-php").unwrap();
-        let phar = tmp.path().join("composer.phar");
-        std::fs::write(&phar, b"phar").unwrap();
-
-        let bin = build_job_bin(&job_dir, &php, Some(phar.as_path())).unwrap();
-        assert_eq!(std::fs::read_link(bin.join("php")).unwrap(), php);
-        let wrapper = std::fs::read_to_string(bin.join("composer")).unwrap();
-        assert!(wrapper.starts_with("#!/bin/sh\n"));
-        assert!(wrapper.contains(&php.to_string_lossy().into_owned()));
-        assert!(wrapper.contains(&phar.to_string_lossy().into_owned()));
-        let mode = std::fs::metadata(bin.join("composer"))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o111, 0o111, "wrapper should be executable");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn build_job_bin_without_phar_writes_no_composer_wrapper() {
-        let tmp = tempfile::tempdir().unwrap();
-        let job_dir = tmp.path().join("job");
-        let php = tmp.path().join("php-bin");
-        std::fs::write(&php, b"#!fake-php").unwrap();
-
-        let bin = build_job_bin(&job_dir, &php, None).unwrap();
-        assert!(bin.join("php").exists());
-        assert!(!bin.join("composer").exists());
     }
 }

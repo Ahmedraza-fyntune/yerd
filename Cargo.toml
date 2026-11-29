@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members  = ["crates/yerd-core", "crates/yerd-ipc", "crates/yerd-config", "crates/yerd-tls", "crates/yerd-platform", "crates/yerd-dns", "crates/yerd-supervise", "crates/yerd-php", "crates/yerd-services", "crates/yerd-tunnel", "crates/yerd-proxy", "crates/yerd-doctor", "crates/yerd-mail", "crates/yerd-mcp", "crates/yerd-update", "crates/yerd-release-manifest", "crates/yerd-service-ctl", "crates/yerd-depcheck", "bin/yerd-helper", "bin/yerdd", "bin/yerd", "apps/yerd-gui/src-tauri", "xtask"]
+members  = ["crates/yerd-core", "crates/yerd-ipc", "crates/yerd-config", "crates/yerd-tls", "crates/yerd-platform", "crates/yerd-dns", "crates/yerd-supervise", "crates/yerd-php", "crates/yerd-services", "crates/yerd-tunnel", "crates/yerd-proxy", "crates/yerd-doctor", "crates/yerd-mail", "crates/yerd-mcp", "crates/yerd-update", "crates/yerd-release-manifest", "crates/yerd-service-ctl", "crates/yerd-depcheck", "bin/yerd-helper", "bin/yerd-forward", "bin/yerdd", "bin/yerd", "apps/yerd-gui/src-tauri", "xtask"]
 
 [workspace.package]
-version      = "2.1.0-rc.1"
+version      = "2.1.0"
 edition      = "2021"
 rust-version = "1.77"
 license      = "MIT"
@@ -22,6 +22,9 @@ tokio       = { version = "1", default-features = false, features = ["io-util"] 
 tempfile    = "=3.10.1"
 rcgen            = { version = "=0.13.2", default-features = false, features = ["pem", "crypto", "ring", "x509-parser"] }
 sha2             = { version = "0.10", default-features = false }
+# SigV4 signing (HMAC-SHA256) and S3 XML replies for the local S3 gateway admin.
+hmac             = "0.12"
+quick-xml        = { version = "0.38", default-features = false }
 flate2           = { version = "1" }
 tar              = { version = "0.4" }
 zip              = { version = "2", default-features = false }
@@ -41,7 +44,9 @@ hickory-server     = { version = "=0.24.4", default-features = false }
 hickory-client     = "=0.24.4"
 async-trait        = "0.1"
 nix                = { version = "0.29", default-features = false, features = ["process", "signal"] }
-reqwest            = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# Keep Mozilla roots and also trust locally installed CAs (for example corporate
+# HTTPS proxies). Certificate and hostname verification remain enabled.
+reqwest            = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots"] }
 hyper              = { version = "1", default-features = false, features = ["http1", "server", "client"] }
 hyper-util         = { version = "0.1", default-features = false, features = ["http1", "server", "client", "tokio"] }
 http-body          = "1"
@@ -62,6 +67,11 @@ fs4                = { version = "0.13", default-features = false, features = ["
 # Pure-Rust MIME parser for the mail-capture viewer. `full_encoding` pulls
 # `encoding_rs` for non-UTF-8 charsets; the `serde` feature is deliberately off.
 mail-parser        = { version = "0.11", default-features = false, features = ["full_encoding"] }
+# Mozilla Public Suffix List (ICANN + private sections) compiled into a pure,
+# no_std lookup, used to strip `.com` / `.co.uk` / `.github.io` style suffixes
+# from folder-derived site names. A patch release ships each list update, so
+# refresh it with `cargo update -p psl`.
+psl                = "2.1"
 
 [workspace.lints.rust]
 unsafe_code  = "forbid"
@@ -117,6 +127,10 @@ strip = "symbols"
 #     which is only activated by yerd-php's optional `download` feature — so
 #     this trap is invisible to the default build and only bites
 #     `--all-features`.
+#   * security-framework 3.7+ requires rustc 1.85; native Reqwest roots pull
+#     the 3.x line on macOS. Cargo.lock pins it to 3.6.0 via
+#     `cargo update -p security-framework@3.7.0 --precise 3.6.0` to preserve
+#     the library MSRV.
 #   * zip (bin/yerdd, for Bun's archive) is held at 2.x: zip 4+ requires
 #     edition2024 / rust-version 1.88. The `version = "2"` req keeps the resolver
 #     on the 2.x line; do not bump to 4 until MSRV moves past edition2024. Built
