@@ -16,6 +16,7 @@ pub mod bun;
 pub mod cloudflared;
 pub mod composer;
 pub mod external;
+pub mod go;
 pub mod laravel;
 pub mod ngrok;
 pub mod node;
@@ -40,6 +41,8 @@ pub enum Tool {
     Node,
     /// Bun - `bun`, `bunx`.
     Bun,
+    /// Go (Golang) - `go`, `gofmt`.
+    Go,
     /// pnpm - `pnpm`, `pnpx`.
     Pnpm,
     /// The Laravel installer (`laravel new`) - a Composer package run via the
@@ -62,10 +65,16 @@ pub enum Tool {
 
 /// Filename of the installed-version marker inside a tool's dir.
 const VERSION_MARKER: &str = ".version";
+/// Filename of the user-configured custom external path marker.
+const CUSTOM_PATH_MARKER: &str = ".custom_path";
 
 impl Tool {
     /// Every tool, for `list_status` / reconcile.
-    pub const ALL: [Tool; 9] = [
+    pub const ALL: [Tool; 13] = [
+        Tool::Composer,
+        Tool::Node,
+        Tool::Bun,
+        Tool::Go,
         Tool::Composer,
         Tool::Node,
         Tool::Bun,
@@ -84,6 +93,7 @@ impl Tool {
             Tool::Composer => "composer",
             Tool::Node => "node",
             Tool::Bun => "bun",
+            Tool::Go => "go",
             Tool::Pnpm => "pnpm",
             Tool::Laravel => "laravel",
             Tool::WpCli => "wp-cli",
@@ -100,6 +110,7 @@ impl Tool {
             Tool::Composer => "Composer",
             Tool::Node => "Node.js",
             Tool::Bun => "Bun",
+            Tool::Go => "Go",
             Tool::Pnpm => "pnpm",
             Tool::Laravel => "Laravel Installer",
             Tool::WpCli => "WP-CLI",
@@ -117,6 +128,7 @@ impl Tool {
             Tool::Composer => "composer",
             Tool::Node => "node",
             Tool::Bun => "bun",
+            Tool::Go => "go",
             Tool::Pnpm => "pnpm",
             Tool::Laravel => "laravel",
             Tool::WpCli => "wp",
@@ -133,6 +145,7 @@ impl Tool {
             Tool::Composer => &["composer"],
             Tool::Node => &["node", "npm", "npx"],
             Tool::Bun => &["bun", "bunx"],
+            Tool::Go => &["go", "gofmt"],
             Tool::Pnpm => &["pnpm", "pnpx"],
             Tool::Laravel => &["laravel"],
             Tool::WpCli => &["wp"],
@@ -158,6 +171,7 @@ impl Tool {
     #[must_use]
     pub const fn accepts_external(self) -> bool {
         match self {
+            Tool::Composer | Tool::Node | Tool::Bun | Tool::Go | Tool::Laravel => true,
             Tool::Composer
             | Tool::Node
             | Tool::Bun
@@ -234,6 +248,40 @@ pub(crate) fn installed_version(
     } else {
         Some(v)
     }
+}
+
+/// Read a tool's custom external path from its `.custom_path` marker, or `None`.
+pub(crate) fn custom_path(dirs: &PlatformDirs, tool: Tool) -> Option<PathBuf> {
+    let p = std::fs::read_to_string(tool_dir(dirs, tool).join(CUSTOM_PATH_MARKER)).ok()?;
+    let p = p.trim();
+    if p.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(p))
+    }
+}
+
+/// Set or clear a tool's custom external path.
+pub(crate) fn set_custom_path(
+    dirs: &PlatformDirs,
+    tool: Tool,
+    path: Option<&Path>,
+) -> Result<(), ToolError> {
+    let d = tool_dir(dirs, tool);
+    std::fs::create_dir_all(&d).map_err(|e| ToolError::Io(format!("{}: {e}", d.display())))?;
+    let marker = d.join(CUSTOM_PATH_MARKER);
+    match path {
+        Some(p) => {
+            std::fs::write(&marker, p.to_string_lossy().as_bytes())
+                .map_err(|e| ToolError::Io(format!("{}: {e}", marker.display())))?;
+        }
+        None => {
+            if marker.exists() {
+                let _ = std::fs::remove_file(&marker);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Status of one tool (installed + version + the commands it provides).
@@ -372,6 +420,9 @@ pub async fn install(
         Tool::Composer => composer::install(dirs, dl).await,
         Tool::Node => node::install(dirs, dl).await,
         Tool::Bun => bun::install(dirs, dl).await,
+        Tool::Go => go::install(dirs, dl).await,
+        Tool::Laravel => laravel::install(dirs, progress).await,
+        Tool::WpCli => wp_cli::install(dirs, progress).await,
         Tool::Pnpm => pnpm::install(dirs, dl).await,
         Tool::Laravel => laravel::install(dirs, proxy_env, progress).await,
         Tool::WpCli => wp_cli::install(dirs, proxy_env, progress).await,
@@ -423,17 +474,33 @@ fn via_yerd(links: Vec<(String, PathBuf)>, yerd_bin: &Path) -> Vec<(String, Path
 /// it is the documented outbound-proxy exception, so there is no environment to
 /// inject.
 #[cfg(unix)]
+
 fn shim_links(
     dirs: &PlatformDirs,
     tool: Tool,
     yerd_bin: &Path,
     node_default: Option<&str>,
 ) -> Vec<(String, PathBuf)> {
+   if let Some(custom) = custom_path(dirs, tool) {
+        if custom.is_file() {
+            let mut links = vec![(tool.primary_bin().to_owned(), custom.clone())];
+            if tool == Tool::Go {
+                if let Some(parent) = custom.parent() {
+                    let gofmt = parent.join("gofmt");
+                    if gofmt.is_file() {
+                        links.push(("gofmt".to_owned(), gofmt));
+                    }
+                }
+            }
+            return links;
+        }
+    }
     match tool {
         Tool::Composer => vec![("composer".to_owned(), yerd_bin.to_path_buf())],
         Tool::Node => via_yerd(node::shim_links(dirs, node_default), yerd_bin),
         Tool::Bun => via_yerd(bun::shim_links(dirs), yerd_bin),
         Tool::Pnpm => via_yerd(pnpm::shim_links(dirs), yerd_bin),
+        Tool::Go => go::shim_links(dirs),
         Tool::Laravel => vec![("laravel".to_owned(), yerd_bin.to_path_buf())],
         Tool::WpCli => vec![("wp".to_owned(), yerd_bin.to_path_buf())],
         Tool::Cloudflared => cloudflared_links(dirs),
@@ -510,6 +577,22 @@ pub fn reconcile_tool_shims(
 
     let mut first_err = None;
     for &tool in &Tool::ALL {
+        let is_installed = installed_version(dirs, tool).is_some();
+        let has_custom = custom_path(dirs, tool).is_some_and(|p| p.is_file());
+        if is_installed || has_custom {
+            for (name, target) in shim_links(dirs, tool, yerd_bin) {
+                crate::php_install::place_symlink(&bin.join(&name), &target)
+                    .map_err(|e| ToolError::Io(e.to_string()))?;
+            }
+        } else {
+            for &name in tool.exposed_bins() {
+                let p = bin.join(name);
+                let is_link =
+                    std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink());
+                if is_link {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
         let result = reconcile_tool(dirs, &bin, tool, node_default, || {
             shim_links(dirs, tool, yerd_bin, node_default)
         });

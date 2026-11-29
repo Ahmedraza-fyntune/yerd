@@ -197,6 +197,7 @@ fn main() {
             commands::list_tools,
             commands::install_tool,
             commands::uninstall_tool,
+            commands::set_tool_path,
             commands::install_tool_streamed,
             commands::list_node,
             commands::available_node,
