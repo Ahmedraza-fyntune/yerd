@@ -1,11 +1,20 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from "vue";
-import { CheckCircle2, Folder, RefreshCw, Trash2, Wrench } from "lucide-vue-next";
+import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
+import { Download, Link2, RefreshCw, Trash2 } from "lucide-vue-next";
+import { onUnmounted, watch } from "vue";
+import { CheckCircle2, Folder, RefreshCw, Wrench } from "lucide-vue-next";
 
 import PageHeader from "@/components/PageHeader.vue";
 import AvailableToolCard from "@/components/tooling/AvailableToolCard.vue";
 import ToolInstallLogDialog from "@/components/tooling/ToolInstallLogDialog.vue";
 import Button from "@/components/ui/Button.vue";
+import Card from "@/components/ui/Card.vue";
+import CardContent from "@/components/ui/CardContent.vue";
+import CardDescription from "@/components/ui/CardDescription.vue";
+import CardHeader from "@/components/ui/CardHeader.vue";
+import CardTitle from "@/components/ui/CardTitle.vue";
+import Input from "@/components/ui/Input.vue";
+import Modal from "@/components/ui/Modal.vue";
 import ConfirmDialog from "@/components/ui/ConfirmDialog.vue";
 import EmptyState from "@/components/ui/EmptyState.vue";
 import Spinner from "@/components/ui/Spinner.vue";
@@ -21,6 +30,7 @@ import {
   listTools,
   openPath,
   pollJobToEnd,
+  setToolPath,
   uninstallTool,
 } from "@/ipc/client";
 import type { ToolStatus } from "@/ipc/types";
@@ -41,6 +51,22 @@ const operations = useOperations();
 
 const { data, loading, error, refresh: reload } = useResource("tools", listTools);
 
+/** Short description per tool, keyed by wire id. */
+const TOOL_HINTS: Record<string, string> = {
+  composer: "PHP dependency manager.",
+  node: "Node.js runtime for building frontend assets (npm, npx).",
+  bun: "Fast all-in-one JavaScript runtime and package manager.",
+  go: "Go programming language compiler and tools (go, gofmt).",
+  laravel: "The laravel new installer for scaffolding new Laravel apps. Needs Composer.",
+  "wp-cli": "The wp command for managing WordPress installs from the terminal. Needs Composer.",
+};
+
+// Managed-only: building these managed installers (the Laravel installer,
+// WP-CLI) requires Yerd's own Composer (an external Composer can't build
+// them), so this gate ignores `external`.
+const composerInstalled = computed(() =>
+  tools.value.some((t) => t.id === "composer" && t.installed),
+);
 watch(error, (e) => {
   if (e && !data.value) toast.error("Couldn't load tools", e.message);
 });
@@ -197,6 +223,50 @@ function openUninstall(t: ToolStatus): void {
   uninstallOpen.value = true;
 }
 
+const pathModalOpen = ref(false);
+const pathTarget = ref<ToolStatus | null>(null);
+const customPathInput = ref("");
+
+function openPathModal(t: ToolStatus): void {
+  pathTarget.value = t;
+  customPathInput.value = t.external_path ?? "";
+  pathModalOpen.value = true;
+}
+
+async function savePathModal(close: () => void): Promise<void> {
+  const t = pathTarget.value;
+  if (!t) return;
+  const pathVal = customPathInput.value.trim();
+  busy.value = `path:${t.id}`;
+  close();
+  try {
+    await setToolPath(t.id, pathVal ? pathVal : null);
+    toast.success(pathVal ? `Linked ${t.display_name} to ${pathVal}` : `Reset ${t.display_name} path`);
+    await Promise.all([load(), refresh()]);
+  } catch (e) {
+    toast.error(`Failed to set path for ${t.display_name}`, (e as IpcError).message);
+  } finally {
+    busy.value = null;
+  }
+}
+
+async function resetPathModal(close: () => void): Promise<void> {
+  const t = pathTarget.value;
+  if (!t) return;
+  busy.value = `path:${t.id}`;
+  close();
+  try {
+    await setToolPath(t.id, null);
+    toast.success(`Reset ${t.display_name} path`);
+    await Promise.all([load(), refresh()]);
+  } catch (e) {
+    toast.error(`Failed to reset path for ${t.display_name}`, (e as IpcError).message);
+  } finally {
+    busy.value = null;
+  }
+}
+
+async function confirmUninstall(close: () => void): Promise<void> {
 async function confirmUninstall(): Promise<void> {
   const t = uninstallTarget.value;
   if (!t || locked.value) return;
@@ -259,6 +329,84 @@ onUnmounted(registerViewActions({ refresh: () => void reload({ force: true }) })
                   <span :class="[CHIP, CHIP_TONE.success]">
                     <span class="size-1.5 rounded-full bg-success" aria-hidden="true" />
                     {{ t.version ?? "installed" }}
+                  </Badge>
+                  <div v-else-if="t.external" class="flex flex-col gap-1 items-start">
+                    <Badge
+                      variant="outline"
+                      class="cursor-help"
+                      :title="externalHint(t)"
+                    >
+                      External
+                    </Badge>
+                    <span v-if="t.version" class="text-xs text-muted-foreground font-mono">
+                      {{ t.version }}
+                    </span>
+                  </div>
+                  <span v-else class="text-xs text-muted-foreground">
+                    Not installed
+                  </span>
+                </td>
+                <td class="py-3 pl-4">
+                  <div class="flex items-center justify-end gap-2">
+                    <Spinner
+                      v-if="busy?.endsWith(`:${t.id}`)"
+                      class="size-4"
+                    />
+                    <template v-else-if="t.installed">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        :disabled="busy !== null || blockedNoComposer(t)"
+                        :title="blockedNoComposer(t) ? COMPOSER_REQUIRED_HINT : ''"
+                        @click="doInstall(t)"
+                      >
+                        <RefreshCw class="mr-1.5 size-3.5" /> Update
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        :disabled="busy !== null"
+                        :aria-label="`Uninstall ${t.display_name}`"
+                        title="Uninstall"
+                        @click="openUninstall(t)"
+                      >
+                        <Trash2 class="size-3.5" />
+                      </Button>
+                    </template>
+                    <template v-else>
+                      <span
+                        v-if="t.external"
+                        class="cursor-help text-xs text-muted-foreground mr-1"
+                        :title="externalHint(t)"
+                      >
+                        Managed by you
+                      </span>
+                      <Button
+                        v-if="t.id === 'go' || t.id === 'node' || t.id === 'composer'"
+                        variant="outline"
+                        size="sm"
+                        :disabled="busy !== null"
+                        title="Link an existing binary path on your system"
+                        @click="openPathModal(t)"
+                      >
+                        <Link2 class="mr-1.5 size-3.5" /> {{ t.external_path ? "Change Path" : "Link Path" }}
+                      </Button>
+                      <Button
+                        size="sm"
+                        :disabled="busy !== null || blockedNoComposer(t)"
+                        :title="blockedNoComposer(t) ? COMPOSER_REQUIRED_HINT : ''"
+                        @click="doInstall(t)"
+                      >
+                        <Download class="mr-1.5 size-3.5" /> Install
+                      </Button>
+                    </template>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </CardContent>
+      </Card>
                   </span>
                   <span
                     v-if="t.update_available"
@@ -366,6 +514,53 @@ onUnmounted(registerViewActions({ refresh: () => void reload({ force: true }) })
       :icon="Trash2"
       @confirm="confirmUninstall"
     >
+      <p class="text-sm text-muted-foreground">
+        This removes {{ uninstallTarget?.display_name }} and its commands
+        ({{ uninstallTarget?.binaries.join(", ") }}) from your PATH. You can
+        reinstall it any time.
+      </p>
+      <template #footer="{ close }">
+        <Button variant="ghost" @click="close">Cancel</Button>
+        <Button variant="destructive" @click="confirmUninstall(close)">
+          Uninstall
+        </Button>
+      </template>
+    </Modal>
+
+    <Modal
+      v-model:open="pathModalOpen"
+      :title="`Configure Path for ${pathTarget?.display_name ?? 'tool'}`"
+    >
+      <div class="space-y-3">
+        <p class="text-sm text-muted-foreground">
+          Provide the absolute path to your existing {{ pathTarget?.display_name }} executable on your system (or leave blank and click Reset to restore default detection).
+        </p>
+        <div>
+          <label class="block text-xs font-medium text-foreground mb-1">
+            Executable Path
+          </label>
+          <Input
+            v-model="customPathInput"
+            placeholder="/usr/local/bin/go or /opt/homebrew/bin/go"
+            class="font-mono text-xs"
+          />
+        </div>
+      </div>
+      <template #footer="{ close }">
+        <Button
+          v-if="pathTarget?.external_path"
+          variant="outline"
+          class="mr-auto text-destructive"
+          @click="resetPathModal(close)"
+        >
+          Reset Path
+        </Button>
+        <Button variant="ghost" @click="close">Cancel</Button>
+        <Button @click="savePathModal(close)">
+          Save Path
+        </Button>
+      </template>
+    </Modal>
       <span data-testid="tool-uninstall-body">
         <code class="font-mono text-foreground">{{
           commandList(uninstallTarget?.binaries ?? [])
