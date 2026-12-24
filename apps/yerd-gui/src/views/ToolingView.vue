@@ -47,6 +47,7 @@ import {
   isSelfManaged,
   isToolTab,
   needsComposer,
+  needsPodman,
   pinnedDefault,
   updatedVersion,
   statusText,
@@ -298,6 +299,21 @@ function installComposer(): void {
   if (composer) void install(composer, false);
 }
 
+const podmanInstalled = computed(() =>
+  all.value.some((tool) => tool.id === "podman" && tool.installed),
+);
+
+function installPodman(): void {
+  const podman = all.value.find((tool) => tool.id === "podman");
+  if (podman) void install(podman, false, true);
+}
+
+function blockedBy(tool: ToolStatus): "composer" | "podman" | undefined {
+  if (needsComposer(tool, all.value)) return "composer";
+  if (needsPodman(tool, all.value)) return "podman";
+  return undefined;
+}
+
 function showLog(id: string): void {
   logToolId.value = id;
   logOpen.value = true;
@@ -524,6 +540,34 @@ onUnmounted(registerViewActions({ refresh: () => void reload({ force: true }) })
             <span>{{ categoryLabel(s.category) }}</span>
             <span class="text-faint" :data-testid="`tooling-section-count-${s.category}`">{{ s.tools.length }}</span>
           </h2>
+          <div
+            v-if="s.category === 'monitoring'"
+            :class="[
+              'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 text-xs',
+              podmanInstalled
+                ? 'border-success/30 bg-success/10 text-success'
+                : 'border-warning/30 bg-warning/10 text-warning',
+            ]"
+            data-testid="monitoring-podman-notice"
+          >
+            <span>
+              {{
+                podmanInstalled
+                  ? $t("tooling.monitoring.podmanReady")
+                  : $t("tooling.monitoring.podmanRequired")
+              }}
+            </span>
+            <button
+              v-if="!podmanInstalled"
+              type="button"
+              class="shrink-0 font-medium text-brand hover:underline disabled:pointer-events-none disabled:opacity-50"
+              :disabled="locked"
+              data-testid="monitoring-install-podman"
+              @click="installPodman"
+            >
+              {{ $t("tooling.monitoring.installPodman") }}
+            </button>
+          </div>
           <div class="grid grid-cols-[repeat(auto-fill,minmax(250px,1fr))] items-stretch gap-3">
             <template v-for="t in s.tools" :key="t.id">
               <InstalledToolTile
@@ -541,12 +585,14 @@ onUnmounted(registerViewActions({ refresh: () => void reload({ force: true }) })
                 v-else
                 :tool="t"
                 :state="cardState(t.id)"
-                :blocked="needsComposer(t, all)"
+                :blocked="Boolean(blockedBy(t))"
+                :blocked-by="blockedBy(t)"
                 :locked="locked || updatingAll"
                 :detail="detailFor(t.id)"
                 :error="failures[t.id]"
-                @install="install(t, false)"
+                @install="install(t, false, blockedBy(t) === undefined && (t.id === 'prometheus' || t.id === 'grafana' || t.id === 'loki'))"
                 @install-composer="installComposer"
+                @install-podman="installPodman"
                 @link-path="openPathModal(t)"
                 @show-log="showLog(t.id)"
                 @reveal="reveal"

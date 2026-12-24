@@ -2868,7 +2868,11 @@
       "rustup": "Rust 工具链安装器，在 ~/.cargo 中提供 cargo 和 rustc",
       "go": "Go 工具链（go、gofmt）。Laravel for Go 需要 Go 1.27 或更新版本。",
       "laravelCli": "Laravel 官方 CLI，供“新建站点”创建 Laravel Rust 和 Go 项目。此工具不加入 PATH。laravel 命令仍指向 Laravel Installer。",
-      "adminer": "基于 Web 的数据库管理工具，用于管理 MySQL、MariaDB 和 PostgreSQL 服务。使用默认 PHP 版本运行。"
+      "adminer": "基于 Web 的数据库管理工具，用于管理 MySQL、MariaDB 和 PostgreSQL 服务。使用默认 PHP 版本运行。",
+      "podman": "用于安装和运行监控工具（Prometheus、Grafana 和 Loki）的无 root 容器引擎。",
+      "prometheus": "时间序列指标服务器。需要 Podman，并通过 Podman 安装和运行在端口 9090。",
+      "grafana": "适用于 Prometheus 和 Loki 的仪表板与可观测性界面。需要 Podman，并通过 Podman 安装和运行在端口 3000。",
+      "loki": "面向 Grafana 的日志聚合系统。需要 Podman，并通过 Podman 安装和运行在端口 3100。"
     },
     "versionUnknown": "（版本未知）",
     "needsMin": "，需要 {min} 或更新版本",
@@ -2893,7 +2897,8 @@
       "externalNote": "这是终端当前使用的 {name}。安装 Yerd 提供的版本后，该版本会在 PATH 中优先使用。",
       "needsComposer": "需要 Composer ·",
       "installFirst": "先安装 Composer",
-      "installYerdCopy": "安装 Yerd 提供的版本"
+      "installYerdCopy": "安装 Yerd 提供的版本",
+      "needsPodman": "需要 Podman（通过 Podman 安装）—"
     },
     "view": {
       "loadFailed": "加载开发工具失败",
@@ -2948,7 +2953,9 @@
       "javascript": "JavaScript",
       "languages": "编程语言",
       "tunnels": "共享隧道",
-      "general": "通用工具"
+      "general": "通用工具",
+      "containers": "容器",
+      "monitoring": "监控工具"
     },
     "tabs": {
       "label": "显示工具",
@@ -2961,6 +2968,14 @@
       "label": "筛选工具",
       "placeholder": "筛选工具…",
       "clear": "清除筛选"
+    },
+    "podmanNote": "Podman 已就绪，可用于安装和运行监控工具。",
+    "monitoringInstalledNote": "已通过 Podman 安装并运行于 {url}",
+    "viaPodman": "通过 Podman",
+    "monitoring": {
+      "podmanRequired": "这些监控工具需要先安装 Podman，并通过 Podman 进行安装和运行。",
+      "podmanReady": "Podman 已安装。这些监控工具将通过 Podman 进行安装和运行。",
+      "installPodman": "安装 Podman"
     }
   },
   "node": {

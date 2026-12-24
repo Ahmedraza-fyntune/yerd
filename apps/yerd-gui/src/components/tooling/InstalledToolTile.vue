@@ -12,7 +12,15 @@ import {
 } from "@/components/ui/dropdown-menu";
 import Spinner from "@/components/ui/Spinner.vue";
 import type { ToolStatus } from "@/ipc/types";
-import { componentLabel, isSelfManaged, monogram, tileName, updateReason } from "@/lib/tooling";
+import {
+  componentLabel,
+  isSelfManaged,
+  isSystemManaged,
+  monogram,
+  monitoringMeta,
+  tileName,
+  updateReason,
+} from "@/lib/tooling";
 
 /**
  * One installed tool in the Tooling grid: monogram, name, version and its
@@ -43,6 +51,8 @@ const name = computed(() => tileName(props.tool));
 const reason = computed(() => updateReason(props.tool, props.blocked));
 const showUpdate = computed(() => !!props.tool.update_available || isSelfManaged(props.tool));
 const rustc = computed(() => props.tool.components?.find((c) => c.name === "rustc"));
+const hideMenu = computed(() => isSelfManaged(props.tool) || isSystemManaged(props.tool));
+const monMeta = computed(() => monitoringMeta(props.tool.id));
 const version = computed(() => {
   if (isSelfManaged(props.tool) && rustc.value) return componentLabel(rustc.value);
   return props.tool.version;
@@ -99,7 +109,7 @@ const version = computed(() => {
           <RefreshCw v-else class="!size-3.5" />
           {{ $t("common.update") }}
         </Button>
-        <DropdownMenu v-if="!isSelfManaged(tool)">
+        <DropdownMenu v-if="!hideMenu">
           <DropdownMenuTrigger as-child>
             <Button
               variant="outline"
@@ -139,6 +149,13 @@ const version = computed(() => {
     </div>
 
     <WebToolDomain v-if="tool.web_tool" :tool="tool" :locked="locked" @changed="emit('changed')" />
+    <p
+      v-else-if="monMeta"
+      class="mt-2.5 truncate font-mono text-[11px] text-muted-foreground"
+      :title="monMeta.image"
+    >
+      {{ monMeta.url }} · {{ $t("tooling.viaPodman") }}
+    </p>
     <p
       v-else-if="tool.binaries.length"
       class="mt-2.5 truncate font-mono text-[11px] text-muted-foreground"

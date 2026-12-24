@@ -30,8 +30,10 @@ import {
 defineProps<{
   tool: ToolStatus;
   state: "idle" | "installing" | "failed";
-  /** Needs Yerd's own Composer before it can install. */
+  /** Needs a prerequisite (Composer or Podman) before it can install. */
   blocked: boolean;
+  /** Which prerequisite is missing when `blocked` is true. */
+  blockedBy?: "composer" | "podman";
   /** Another mutation is running, so every action waits. */
   locked: boolean;
   /** The latest streamed log line while installing. */
@@ -42,12 +44,13 @@ defineProps<{
 const emit = defineEmits<{
   install: [];
   installComposer: [];
+  installPodman: [];
   linkPath: [];
   showLog: [];
   reveal: [string];
 }>();
 
-const SUPPORTS_CUSTOM_PATH = new Set(["go", "node", "composer"]);
+const SUPPORTS_CUSTOM_PATH = new Set(["go", "node", "composer", "podman"]);
 </script>
 
 <template>
@@ -224,16 +227,22 @@ const SUPPORTS_CUSTOM_PATH = new Set(["go", "node", "composer"]);
 
       <div
         v-if="state === 'idle' && blocked"
-        class="mt-3 flex items-center gap-1.5 rounded-md bg-warning/15 px-3 py-2 text-xs text-warning"
-        data-testid="tool-card-needs-composer"
+        class="mt-3 flex flex-wrap items-center gap-1.5 rounded-md bg-warning/15 px-3 py-2 text-xs text-warning"
+        :data-testid="blockedBy === 'podman' ? 'tool-card-needs-podman' : 'tool-card-needs-composer'"
       >
         <Link class="size-3.5 shrink-0" aria-hidden="true" />
-        <span>{{ $t("tooling.card.needsComposer") }}</span>
+        <span>
+          {{
+            blockedBy === "podman"
+              ? $t("tooling.card.needsPodman")
+              : $t("tooling.card.needsComposer")
+          }}
+        </span>
         <button
           type="button"
           class="font-medium text-brand hover:underline disabled:pointer-events-none disabled:opacity-50"
           :disabled="locked"
-          @click="emit('installComposer')"
+          @click="blockedBy === 'podman' ? emit('installPodman') : emit('installComposer')"
         >
           {{ $t("tooling.card.installFirst") }}
         </button>

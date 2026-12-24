@@ -42,6 +42,14 @@ export function toolDescription(id: string): string {
       return t("tooling.descriptions.laravelCli");
     case "adminer":
       return t("tooling.descriptions.adminer");
+    case "podman":
+      return t("tooling.descriptions.podman");
+    case "prometheus":
+      return t("tooling.descriptions.prometheus");
+    case "grafana":
+      return t("tooling.descriptions.grafana");
+    case "loki":
+      return t("tooling.descriptions.loki");
     default:
       return "";
   }
@@ -77,7 +85,14 @@ export function installLabel(tool: ToolStatus): string {
 }
 
 /** A Tooling section. Every tool falls into exactly one. */
-export type ToolCategory = "php" | "javascript" | "languages" | "tunnels" | "general";
+export type ToolCategory =
+  | "php"
+  | "javascript"
+  | "languages"
+  | "tunnels"
+  | "containers"
+  | "monitoring"
+  | "general";
 
 /** The Tooling sections, in the one fixed order the page renders them. */
 export const TOOL_CATEGORIES: readonly ToolCategory[] = [
@@ -85,6 +100,8 @@ export const TOOL_CATEGORIES: readonly ToolCategory[] = [
   "javascript",
   "languages",
   "tunnels",
+  "containers",
+  "monitoring",
   "general",
 ];
 
@@ -101,6 +118,10 @@ const CATEGORY_ORDER: readonly (readonly [string, ToolCategory])[] = [
   ["cloudflared", "tunnels"],
   ["ngrok", "tunnels"],
   ["zrok", "tunnels"],
+  ["podman", "containers"],
+  ["prometheus", "monitoring"],
+  ["grafana", "monitoring"],
+  ["loki", "monitoring"],
   ["adminer", "general"],
 ];
 
@@ -126,6 +147,10 @@ export function categoryLabel(c: ToolCategory): string {
       return t("tooling.categories.languages");
     case "tunnels":
       return t("tooling.categories.tunnels");
+    case "containers":
+      return t("tooling.categories.containers");
+    case "monitoring":
+      return t("tooling.categories.monitoring");
     case "general":
       return t("tooling.categories.general");
   }
@@ -220,6 +245,10 @@ const MONOGRAMS: Record<string, string> = {
   cloudflared: "cf",
   ngrok: "ng",
   zrok: "zr",
+  podman: "Pm",
+  prometheus: "Pr",
+  grafana: "Gr",
+  loki: "Lk",
   adminer: "Ad",
 };
 
@@ -247,6 +276,40 @@ export function updateReason(tool: ToolStatus, blocked: boolean): string {
 export function needsComposer(t: ToolStatus, tools: ToolStatus[]): boolean {
   if (t.id !== "laravel" && t.id !== "wp-cli") return false;
   return !tools.some((c) => c.id === "composer" && c.installed);
+}
+
+/** Monitoring tool ids installed and run as Podman containers. */
+const MONITORING_TOOLS = new Set(["prometheus", "grafana", "loki"]);
+
+/** Default local endpoint for each Podman-managed monitoring tool. */
+const MONITORING_META: Record<string, { url: string; image: string }> = {
+  prometheus: { url: "http://localhost:9090", image: "docker.io/prom/prometheus:latest" },
+  grafana: { url: "http://localhost:3000", image: "docker.io/grafana/grafana:latest" },
+  loki: { url: "http://localhost:3100", image: "docker.io/grafana/loki:latest" },
+};
+
+/** True when `t` is a Podman-managed monitoring tool (Prometheus, Grafana, or Loki). */
+export function isMonitoringTool(t: ToolStatus): boolean {
+  return MONITORING_TOOLS.has(t.id);
+}
+
+/** Returns the local endpoint and container image metadata for a monitoring tool. */
+export function monitoringMeta(id: string): { url: string; image: string } | undefined {
+  return MONITORING_META[id];
+}
+
+/**
+ * True when `t` is a monitoring tool and Podman is not yet installed.
+ * These tools require Podman and are installed and run through Podman.
+ */
+export function needsPodman(t: ToolStatus, tools: ToolStatus[]): boolean {
+  if (!isMonitoringTool(t)) return false;
+  return !tools.some((c) => c.id === "podman" && c.installed);
+}
+
+/** True for system-managed tools that Yerd detects rather than uninstalls (e.g. Podman). */
+export function isSystemManaged(t: ToolStatus): boolean {
+  return t.id === "podman";
 }
 
 /** rustup lives in ~/.cargo, so Yerd never uninstalls it and its Update runs rustup itself. */
@@ -301,6 +364,11 @@ export function onPathNote(bins: string[]): string {
  */
 export function installedNote(tool: ToolStatus): string {
   if (tool.id === "rustup") return t("tooling.rustupNote");
+  if (tool.id === "podman") return t("tooling.podmanNote");
+  const mon = monitoringMeta(tool.id);
+  if (mon) {
+    return t("tooling.monitoringInstalledNote", { url: mon.url });
+  }
   if (tool.web_tool?.conflict) {
     return t("tooling.webToolConflictNote", {
       domain: tool.web_tool.domain,

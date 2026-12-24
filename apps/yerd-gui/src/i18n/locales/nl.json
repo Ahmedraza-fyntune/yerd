@@ -2868,7 +2868,11 @@
       "rustup": "Installer voor de Rust-toolchain - levert cargo en rustc in ~/.cargo",
       "go": "De Go-toolchain (go, gofmt). Laravel for Go heeft Go 1.27 of nieuwer nodig.",
       "laravelCli": "De officiële Laravel CLI, gebruikt door Nieuwe site voor Laravel Rust en Go. Niet op je PATH: laravel blijft de Laravel Installer.",
-      "adminer": "Webgebaseerde databasebeheerder voor je MySQL-, MariaDB- en PostgreSQL-services. Draait op je standaard PHP-versie."
+      "adminer": "Webgebaseerde databasebeheerder voor je MySQL-, MariaDB- en PostgreSQL-services. Draait op je standaard PHP-versie.",
+      "podman": "Rootless container-engine die vereist is om monitoringtools (Prometheus, Grafana en Loki) te installeren en uit te voeren.",
+      "prometheus": "Metriekenserver voor tijdreeksen. Vereist Podman en wordt via Podman geïnstalleerd en uitgevoerd op poort 9090.",
+      "grafana": "Dashboards en observability-UI voor Prometheus en Loki. Vereist Podman en wordt via Podman geïnstalleerd en uitgevoerd op poort 3000.",
+      "loki": "Logaggregatiesysteem voor Grafana. Vereist Podman en wordt via Podman geïnstalleerd en uitgevoerd op poort 3100."
     },
     "versionUnknown": "(versie onbekend)",
     "needsMin": ", vereist {min} of nieuwer",
@@ -2893,7 +2897,8 @@
       "externalNote": "Dit is de {name} die je terminal nu gebruikt. De kopie van Yerd zou op je PATH voorrang krijgen.",
       "needsComposer": "Vereist Composer —",
       "installFirst": "installeer het eerst",
-      "installYerdCopy": "Kopie van Yerd installeren"
+      "installYerdCopy": "Kopie van Yerd installeren",
+      "needsPodman": "Vereist Podman (geïnstalleerd via Podman) —"
     },
     "view": {
       "loadFailed": "Kan tools niet laden",
@@ -2948,7 +2953,9 @@
       "javascript": "JavaScript",
       "languages": "Talen",
       "tunnels": "Deeltunnels",
-      "general": "Algemene tools"
+      "general": "Algemene tools",
+      "containers": "Containers",
+      "monitoring": "Monitoringtools"
     },
     "tabs": {
       "label": "Tools tonen",
@@ -2961,6 +2968,14 @@
       "label": "Tools filteren",
       "placeholder": "Tools filteren…",
       "clear": "Filter wissen"
+    },
+    "podmanNote": "Podman is klaar om monitoringtools te installeren en uit te voeren.",
+    "monitoringInstalledNote": "Geïnstalleerd en actief via Podman op {url}",
+    "viaPodman": "via Podman",
+    "monitoring": {
+      "podmanRequired": "Deze monitoringtools vereisen Podman en worden via Podman geïnstalleerd en uitgevoerd.",
+      "podmanReady": "Podman is geïnstalleerd. Deze monitoringtools worden via Podman geïnstalleerd en uitgevoerd.",
+      "installPodman": "Podman installeren"
     }
   },
   "node": {

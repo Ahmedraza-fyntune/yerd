@@ -2868,7 +2868,11 @@
       "rustup": "Instalador de la toolchain de Rust - proporciona cargo y rustc en ~/.cargo",
       "go": "La toolchain de Go (go, gofmt). Laravel para Go necesita Go 1.27 o posterior.",
       "laravelCli": "La CLI oficial de Laravel, usada por Nuevo sitio para Laravel Rust y Go. No está en tu PATH: laravel sigue siendo el Laravel Installer.",
-      "adminer": "Gestor de bases de datos web para tus servicios MySQL, MariaDB y PostgreSQL. Funciona con tu versión de PHP predeterminada."
+      "adminer": "Gestor de bases de datos web para tus servicios MySQL, MariaDB y PostgreSQL. Funciona con tu versión de PHP predeterminada.",
+      "podman": "Motor de contenedores sin root necesario para instalar y ejecutar herramientas de monitoreo (Prometheus, Grafana y Loki).",
+      "prometheus": "Servidor de métricas de series temporales. Requiere Podman y se instala y ejecuta mediante Podman en el puerto 9090.",
+      "grafana": "Paneles e interfaz de observabilidad para Prometheus y Loki. Requiere Podman y se instala y ejecuta mediante Podman en el puerto 3000.",
+      "loki": "Sistema de agregación de registros para Grafana. Requiere Podman y se instala y ejecuta mediante Podman en el puerto 3100."
     },
     "versionUnknown": "(versión desconocida)",
     "needsMin": ", necesita {min} o posterior",
@@ -2893,7 +2897,8 @@
       "externalNote": "Este es el {name} que ejecuta tu terminal ahora. La copia de Yerd iría antes en tu PATH.",
       "needsComposer": "Necesita Composer —",
       "installFirst": "instálalo primero",
-      "installYerdCopy": "Instalar la copia de Yerd"
+      "installYerdCopy": "Instalar la copia de Yerd",
+      "needsPodman": "Requiere Podman (instalado mediante Podman) —"
     },
     "view": {
       "loadFailed": "No se pudieron cargar las herramientas",
@@ -2948,7 +2953,9 @@
       "javascript": "JavaScript",
       "languages": "Lenguajes",
       "tunnels": "Túneles para compartir",
-      "general": "Herramientas generales"
+      "general": "Herramientas generales",
+      "containers": "Contenedores",
+      "monitoring": "Herramientas de monitoreo"
     },
     "tabs": {
       "label": "Mostrar herramientas",
@@ -2961,6 +2968,14 @@
       "label": "Filtrar herramientas",
       "placeholder": "Filtrar herramientas…",
       "clear": "Borrar filtro"
+    },
+    "podmanNote": "Podman está listo para instalar y ejecutar herramientas de monitoreo.",
+    "monitoringInstalledNote": "Instalado y ejecutándose mediante Podman en {url}",
+    "viaPodman": "vía Podman",
+    "monitoring": {
+      "podmanRequired": "Estas herramientas de monitoreo requieren Podman y se instalan y ejecutan mediante Podman.",
+      "podmanReady": "Podman está instalado. Estas herramientas de monitoreo se instalan y ejecutan mediante Podman.",
+      "installPodman": "Instalar Podman"
     }
   },
   "node": {

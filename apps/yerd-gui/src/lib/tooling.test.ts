@@ -15,6 +15,7 @@ import {
   matchesFilter,
   monogram,
   needsComposer,
+  needsPodman,
   NODE_TOOL,
   onPathNote,
   pinnedDefault,
@@ -56,6 +57,24 @@ describe("needsComposer", () => {
     const t = tool(id);
     const tools = composer ? [tool("composer", composer), t] : [t];
     expect(needsComposer(t, tools)).toBe(expected);
+  });
+});
+
+describe("needsPodman", () => {
+  it.each([
+    { id: "prometheus", podman: { installed: true }, expected: false },
+    { id: "prometheus", podman: { external: true }, expected: true },
+    { id: "prometheus", podman: null, expected: true },
+    { id: "grafana", podman: { installed: true }, expected: false },
+    { id: "grafana", podman: null, expected: true },
+    { id: "loki", podman: { installed: true }, expected: false },
+    { id: "loki", podman: null, expected: true },
+    { id: "podman", podman: null, expected: false },
+    { id: "composer", podman: null, expected: false },
+  ])("$id with podman $podman is $expected", ({ id, podman, expected }) => {
+    const t = tool(id);
+    const tools = podman ? [tool("podman", podman), t] : [t];
+    expect(needsPodman(t, tools)).toBe(expected);
   });
 });
 
@@ -137,6 +156,19 @@ describe("installedNote", () => {
     [tool("composer"), "composer is on your PATH"],
     [tool("bun", { binaries: ["bun", "bunx"] }), "bun and bunx are on your PATH"],
     [tool("laravel-cli", { binaries: [] }), "Used by New site; not on your PATH"],
+    [tool("podman", { binaries: ["podman"] }), "Podman is ready to install and run monitoring tools."],
+    [
+      tool("prometheus", { binaries: [] }),
+      "Installed and running through Podman at http://localhost:9090",
+    ],
+    [
+      tool("grafana", { binaries: [] }),
+      "Installed and running through Podman at http://localhost:3000",
+    ],
+    [
+      tool("loki", { binaries: [] }),
+      "Installed and running through Podman at http://localhost:3100",
+    ],
     [
       tool("adminer", { binaries: [], web_tool: { domain: "db.test", conflict: null } }),
       "Open it from a database's menu in Services, or visit db.test",
@@ -250,6 +282,10 @@ const KNOWN_TOOL_IDS = [
   "go",
   "laravel-cli",
   "adminer",
+  "podman",
+  "prometheus",
+  "grafana",
+  "loki",
 ];
 
 describe("categoryOf", () => {
@@ -265,6 +301,10 @@ describe("categoryOf", () => {
     cloudflared: "tunnels",
     ngrok: "tunnels",
     zrok: "tunnels",
+    podman: "containers",
+    prometheus: "monitoring",
+    grafana: "monitoring",
+    loki: "monitoring",
     adminer: "general",
   };
 
@@ -276,8 +316,16 @@ describe("categoryOf", () => {
     expect(categoryOf("something-new")).toBe("general");
   });
 
-  it("has exactly the five sections in order, each labelled", () => {
-    expect([...TOOL_CATEGORIES]).toEqual(["php", "javascript", "languages", "tunnels", "general"]);
+  it("has all seven sections in order, each labelled", () => {
+    expect([...TOOL_CATEGORIES]).toEqual([
+      "php",
+      "javascript",
+      "languages",
+      "tunnels",
+      "containers",
+      "monitoring",
+      "general",
+    ]);
     for (const c of TOOL_CATEGORIES) expect(categoryLabel(c)).not.toMatch(/^$|^tooling\./);
   });
 });

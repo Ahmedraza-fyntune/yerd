@@ -2868,7 +2868,11 @@
       "rustup": "Rust toolchain installer - provides cargo and rustc in ~/.cargo",
       "go": "The Go toolchain (go, gofmt). Laravel for Go needs Go 1.27 or newer.",
       "laravelCli": "The official Laravel CLI, used by New site for Laravel Rust and Go. Not on your PATH: laravel stays the Laravel Installer.",
-      "adminer": "Web-based database manager for your MySQL, MariaDB and PostgreSQL services. Runs on your default PHP version."
+      "adminer": "Web-based database manager for your MySQL, MariaDB and PostgreSQL services. Runs on your default PHP version.",
+      "podman": "Rootless container engine required to install and run monitoring tools (Prometheus, Grafana, and Loki).",
+      "prometheus": "Time-series metrics server. Requires Podman and is installed and run through Podman on port 9090.",
+      "grafana": "Dashboards and observability UI for Prometheus and Loki. Requires Podman and is installed and run through Podman on port 3000.",
+      "loki": "Log aggregation system built for Grafana. Requires Podman and is installed and run through Podman on port 3100."
     },
     "versionUnknown": "(version unknown)",
     "needsMin": ", needs {min} or newer",
@@ -2893,7 +2897,8 @@
       "externalNote": "This is the {name} your terminal runs now. Yerd's copy would go ahead of it on your PATH.",
       "needsComposer": "Needs Composer —",
       "installFirst": "install it first",
-      "installYerdCopy": "Install Yerd's copy"
+      "installYerdCopy": "Install Yerd's copy",
+      "needsPodman": "Requires Podman (installed through Podman) —"
     },
     "view": {
       "loadFailed": "Couldn't load tools",
@@ -2948,7 +2953,9 @@
       "javascript": "JavaScript",
       "languages": "Languages",
       "tunnels": "Sharing Tunnels",
-      "general": "General Tooling"
+      "general": "General Tooling",
+      "containers": "Containers",
+      "monitoring": "Monitoring Tools"
     },
     "tabs": {
       "label": "Show tools",
@@ -2961,6 +2968,14 @@
       "label": "Filter tools",
       "placeholder": "Filter tools…",
       "clear": "Clear filter"
+    },
+    "podmanNote": "Podman is ready to install and run monitoring tools.",
+    "monitoringInstalledNote": "Installed and running through Podman at {url}",
+    "viaPodman": "via Podman",
+    "monitoring": {
+      "podmanRequired": "These monitoring tools require Podman to be installed and are installed and run through Podman.",
+      "podmanReady": "Podman is installed. These monitoring tools are installed and run through Podman.",
+      "installPodman": "Install Podman"
     }
   },
   "node": {

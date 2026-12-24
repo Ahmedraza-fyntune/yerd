@@ -29,6 +29,7 @@ pub mod laravel_cli;
 pub mod ngrok;
 pub mod node;
 pub mod pnpm;
+pub mod podman;
 pub mod rustup;
 pub mod wp_cli;
 pub mod zrok;
@@ -85,6 +86,14 @@ pub enum Tool {
     /// Adminer, a single PHP file served by the daemon as a web tool. It
     /// exposes no commands.
     Adminer,
+    /// Podman container engine, detected from the host PATH or a custom path.
+    Podman,
+    /// Prometheus metrics server, installed and run as a Podman container.
+    Prometheus,
+    /// Grafana dashboards UI, installed and run as a Podman container.
+    Grafana,
+    /// Loki log aggregation system, installed and run as a Podman container.
+    Loki,
 }
 
 /// Filename of the installed-version marker inside a tool's dir.
@@ -94,7 +103,7 @@ const CUSTOM_PATH_MARKER: &str = ".custom_path";
 
 impl Tool {
     /// Every tool, for `list_status` / reconcile.
-    pub const ALL: [Tool; 13] = [
+    pub const ALL: [Tool; 17] = [
         Tool::Composer,
         Tool::Node,
         Tool::Bun,
@@ -108,6 +117,10 @@ impl Tool {
         Tool::Go,
         Tool::LaravelCli,
         Tool::Adminer,
+        Tool::Podman,
+        Tool::Prometheus,
+        Tool::Grafana,
+        Tool::Loki,
     ];
 
     /// Stable id used on the wire and as the on-disk dir name.
@@ -127,6 +140,10 @@ impl Tool {
             Tool::Go => "go",
             Tool::LaravelCli => "laravel-cli",
             Tool::Adminer => "adminer",
+            Tool::Podman => "podman",
+            Tool::Prometheus => "prometheus",
+            Tool::Grafana => "grafana",
+            Tool::Loki => "loki",
         }
     }
 
@@ -147,6 +164,10 @@ impl Tool {
             Tool::Go => "Go",
             Tool::LaravelCli => "Laravel CLI",
             Tool::Adminer => "Adminer",
+            Tool::Podman => "Podman",
+            Tool::Prometheus => "Prometheus",
+            Tool::Grafana => "Grafana",
+            Tool::Loki => "Loki",
         }
     }
 
@@ -167,6 +188,10 @@ impl Tool {
             Tool::Rustup => "rustup",
             Tool::Go => "go",
             Tool::Adminer => "adminer",
+            Tool::Podman => "podman",
+            Tool::Prometheus => "prometheus",
+            Tool::Grafana => "grafana",
+            Tool::Loki => "loki",
         }
     }
 
@@ -186,7 +211,8 @@ impl Tool {
             Tool::Zrok => &["zrok2"],
             Tool::Rustup => &["rustup", "cargo", "rustc"],
             Tool::Go => &["go", "gofmt"],
-            Tool::LaravelCli | Tool::Adminer => &[],
+            Tool::Podman => &["podman"],
+            Tool::LaravelCli | Tool::Adminer | Tool::Prometheus | Tool::Grafana | Tool::Loki => &[],
         }
     }
 
@@ -225,8 +251,15 @@ impl Tool {
             | Tool::Cloudflared
             | Tool::Ngrok
             | Tool::Zrok
-            | Tool::Go => true,
-            Tool::WpCli | Tool::Rustup | Tool::LaravelCli | Tool::Adminer => false,
+            | Tool::Go
+            | Tool::Podman => true,
+            Tool::WpCli
+            | Tool::Rustup
+            | Tool::LaravelCli
+            | Tool::Adminer
+            | Tool::Prometheus
+            | Tool::Grafana
+            | Tool::Loki => false,
         }
     }
 
@@ -447,7 +480,9 @@ pub(crate) async fn latest(
     dl: &dyn Downloader,
 ) -> Result<Option<String>, ToolError> {
     let version = match tool {
-        Tool::Node => return Ok(None),
+        Tool::Node | Tool::Podman | Tool::Prometheus | Tool::Grafana | Tool::Loki => {
+            return Ok(None);
+        }
         Tool::Composer => composer::latest(dirs, dl).await?,
         Tool::Bun => bun::latest(dl).await?,
         Tool::Pnpm => pnpm::latest(dl).await?,
@@ -530,6 +565,10 @@ pub async fn install(
         Tool::Go => go::install(dirs, dl, lang, progress).await,
         Tool::LaravelCli => laravel_cli::install(dirs, dl, proxy_env, lang, progress).await,
         Tool::Adminer => adminer::install(dirs, dl, lang, progress).await,
+        Tool::Podman => podman::install_podman(dirs, proxy_env, progress).await,
+        Tool::Prometheus | Tool::Grafana | Tool::Loki => {
+            podman::install_monitoring(tool, dirs, proxy_env, progress).await
+        }
     };
     match &result {
         Ok(()) => note(
@@ -617,7 +656,13 @@ fn shim_links(
         Tool::Cloudflared => cloudflared_links(dirs),
         Tool::Ngrok => vec![("ngrok".to_owned(), yerd_bin.to_path_buf())],
         Tool::Zrok => vec![("zrok2".to_owned(), yerd_bin.to_path_buf())],
-        Tool::Rustup | Tool::LaravelCli | Tool::Adminer => Vec::new(),
+        Tool::Rustup
+        | Tool::LaravelCli
+        | Tool::Adminer
+        | Tool::Podman
+        | Tool::Prometheus
+        | Tool::Grafana
+        | Tool::Loki => Vec::new(),
         Tool::Go => via_yerd(go::shim_links(dirs), yerd_bin),
     }
 }
@@ -696,7 +741,16 @@ pub fn reconcile_tool_shims(
 
     let mut first_err = None;
     for &tool in &Tool::ALL {
-        if matches!(tool, Tool::Rustup | Tool::LaravelCli | Tool::Adminer) {
+        if matches!(
+            tool,
+            Tool::Rustup
+                | Tool::LaravelCli
+                | Tool::Adminer
+                | Tool::Podman
+                | Tool::Prometheus
+                | Tool::Grafana
+                | Tool::Loki
+        ) {
             continue;
         }
         let result = reconcile_tool(dirs, &bin, tool, node_default, || {
@@ -1153,7 +1207,10 @@ mod tests {
         for t in Tool::ALL {
             assert!(!t.display_name().is_empty());
             assert!(!t.primary_bin().is_empty());
-            if matches!(t, Tool::LaravelCli | Tool::Adminer) {
+            if matches!(
+                t,
+                Tool::LaravelCli | Tool::Adminer | Tool::Prometheus | Tool::Grafana | Tool::Loki
+            ) {
                 continue;
             }
             assert!(
@@ -1282,10 +1339,19 @@ mod tests {
         assert!(!Tool::Rustup.accepts_external());
         assert!(!Tool::LaravelCli.accepts_external());
         assert!(!Tool::Adminer.accepts_external());
+        assert!(!Tool::Prometheus.accepts_external());
+        assert!(!Tool::Grafana.accepts_external());
+        assert!(!Tool::Loki.accepts_external());
         for t in Tool::ALL {
             if !matches!(
                 t,
-                Tool::WpCli | Tool::Rustup | Tool::LaravelCli | Tool::Adminer
+                Tool::WpCli
+                    | Tool::Rustup
+                    | Tool::LaravelCli
+                    | Tool::Adminer
+                    | Tool::Prometheus
+                    | Tool::Grafana
+                    | Tool::Loki
             ) {
                 assert!(t.accepts_external(), "{t:?} should accept an external copy");
             }

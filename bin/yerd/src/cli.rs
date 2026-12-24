@@ -141,8 +141,8 @@ pub enum Command {
     /// List local managed services and their status.
     Services,
     /// List installable dev tools (Composer, Node, Bun, pnpm, Laravel, WP-CLI,
-    /// cloudflared, ngrok, zrok, rustup, Go, Laravel CLI, Adminer) and their
-    /// install status.
+    /// cloudflared, ngrok, zrok, rustup, Go, Laravel CLI, Adminer, Podman,
+    /// Prometheus, Grafana, Loki) and their install status.
     Tools,
     /// Manage a dev tool (e.g. configure custom external path).
     Tool {
@@ -1848,8 +1848,8 @@ pub enum InstallTarget {
         legacy: bool,
     },
     /// Install a dev tool (`composer`, `node`, `bun`, `pnpm`, `laravel`, `wp-cli`,
-    /// `cloudflared`, `ngrok`, `zrok`, `rustup`, `go`, `laravel-cli`, `adminer`)
-    /// at its latest release.
+    /// `cloudflared`, `ngrok`, `zrok`, `rustup`, `go`, `laravel-cli`, `adminer`,
+    /// `podman`, `prometheus`, `grafana`, `loki`) at its latest release.
     ///
     /// Run it again to update a tool. For a rustup already on your machine it
     /// updates the stable Rust toolchain (`rustup update stable`).
@@ -1858,8 +1858,8 @@ pub enum InstallTarget {
     /// the Laravel Installer.
     Tool {
         /// Tool id: `composer`, `node`, `bun`, `pnpm`, `laravel`, `wp-cli`,
-        /// `cloudflared`, `ngrok`, `zrok`, `rustup`, `go`, `laravel-cli`, or
-        /// `adminer`.
+        /// `cloudflared`, `ngrok`, `zrok`, `rustup`, `go`, `laravel-cli`,
+        /// `adminer`, `podman`, `prometheus`, `grafana`, or `loki`.
         id: String,
         /// Optional Node release selector, e.g. 24, v24.1.0, lts/* or lts/iron.
         version: Option<String>,

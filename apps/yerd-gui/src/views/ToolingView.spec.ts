@@ -344,6 +344,10 @@ describe("ToolingView", () => {
       tools: [
         installed("adminer", "v6.3.2", { web_tool: { domain: "adminer.test", conflict: null } }),
         tool("zrok"),
+        tool("podman"),
+        tool("prometheus"),
+        tool("grafana"),
+        tool("loki"),
         installed("node", "22.9.0"),
         installed("bun", "1.3.2"),
         tool("wp-cli"),
@@ -354,12 +358,48 @@ describe("ToolingView", () => {
     const wrapper = await mountView();
     expect(sectionOrder(wrapper)).toEqual(["php", "javascript", "languages", "general"]);
     await openTab(wrapper, "all");
-    expect(sectionOrder(wrapper)).toEqual(["php", "javascript", "languages", "tunnels", "general"]);
-    expect(tileIds(wrapper)).toEqual(["composer", "wp-cli", "bun", "rustup", "zrok", "adminer"]);
+    expect(sectionOrder(wrapper)).toEqual([
+      "php",
+      "javascript",
+      "languages",
+      "tunnels",
+      "containers",
+      "monitoring",
+      "general",
+    ]);
+    expect(tileIds(wrapper)).toEqual([
+      "composer",
+      "wp-cli",
+      "bun",
+      "rustup",
+      "zrok",
+      "podman",
+      "prometheus",
+      "grafana",
+      "loki",
+      "adminer",
+    ]);
     const heading = (c: string) =>
       wrapper.get(`[data-testid="tooling-section-${c}"] h2`).findAll("span").map((x) => x.text());
     expect(heading("php")).toEqual(["PHP", "2"]);
     expect(heading("tunnels")).toEqual(["Sharing Tunnels", "1"]);
+    expect(heading("containers")).toEqual(["Containers", "1"]);
+    expect(heading("monitoring")).toEqual(["Monitoring Tools", "3"]);
+    expect(wrapper.get('[data-testid="monitoring-podman-notice"]').text()).toContain("Podman");
+    expect(wrapper.get('[data-testid="tool-card-prometheus"] [data-testid="tool-card-needs-podman"]').text()).toContain("Podman");
+  });
+
+  it("enables monitoring tools once Podman is installed", async () => {
+    stubIpc({
+      tools: [installed("podman", "6.2.1"), tool("prometheus"), tool("grafana"), tool("loki")],
+    });
+    const wrapper = await mountView();
+    await openTab(wrapper, "available");
+    expect(wrapper.find('[data-testid="tool-card-needs-podman"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="monitoring-podman-notice"]').text()).toContain(
+      "Podman is installed",
+    );
+    expect(wrapper.find('[data-testid="monitoring-install-podman"]').exists()).toBe(false);
   });
 
   it("stretches every tile to its row's height", async () => {

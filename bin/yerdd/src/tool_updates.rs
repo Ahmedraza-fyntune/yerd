@@ -43,7 +43,7 @@ async fn poll_with(state: &DaemonState, dl: &dyn Downloader, rustup_present: boo
     let mut reached = 0_usize;
     for tool in Tool::ALL {
         let polled = match tool {
-            Tool::Node => false,
+            Tool::Node | Tool::Podman | Tool::Prometheus | Tool::Grafana | Tool::Loki => false,
             Tool::Rustup => rustup_present,
             _ => crate::tools::installed_version(&state.dirs, tool, None).is_some(),
         };

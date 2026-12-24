@@ -2247,8 +2247,14 @@ async fn list_tools_with_external(state: &DaemonState) -> Vec<yerd_ipc::ToolStat
         crate::tools::rustup::apply_detection(&mut tools, Some(&versions));
         rustup_versions = Some(versions);
     }
+    if let Some(podman_bin) =
+        crate::tools::podman::locate(&state.dirs, dirs.as_deref(), &data_bin, data_root)
+    {
+        let version = crate::tools::podman::probe_version(&podman_bin).await;
+        crate::tools::podman::apply_detection(&mut tools, Some(&podman_bin), version.as_deref());
+    }
     for t in &mut tools {
-        if !taggable(t) || t.external {
+        if !taggable(t) || t.external || t.id == crate::tools::Tool::Podman.id() {
             continue;
         }
         let Some(tool) = crate::tools::Tool::parse(&t.id) else {
@@ -2522,6 +2528,13 @@ pub(crate) async fn uninstall_tool(tool: &str, state: &DaemonState) -> Response 
             message: tr!(state.lang(), "daemon-ipc-rustup-uninstall-refused"),
         };
     }
+    if t == crate::tools::Tool::Podman {
+        return Response::Error {
+            code: ErrorCode::NotFound,
+            message: "Yerd doesn't uninstall Podman; remove it with your system package manager"
+                .to_owned(),
+        };
+    }
     let _mutate = state.tool_mutate.lock().await;
     let share_provider = match t {
         crate::tools::Tool::Ngrok => Some(yerd_core::tunnel_provider::TunnelProvider::Ngrok),
@@ -2547,6 +2560,11 @@ pub(crate) async fn uninstall_tool(tool: &str, state: &DaemonState) -> Response 
         removed
     } else if t == crate::tools::Tool::Adminer {
         crate::web_tools::uninstall(state).await
+    } else if matches!(
+        t,
+        crate::tools::Tool::Prometheus | crate::tools::Tool::Grafana | crate::tools::Tool::Loki
+    ) {
+        crate::tools::podman::uninstall_monitoring(t, &state.dirs).await
     } else {
         crate::tools::uninstall(&state.dirs, t)
     };

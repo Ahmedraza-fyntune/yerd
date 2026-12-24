@@ -3865,7 +3865,10 @@ fn request_set_tool_path_byte_shape() {
         path: None,
     };
     let s_none = serde_json::to_string(&r_none).unwrap();
-    assert_eq!(s_none, r#"{"type":"set_tool_path","tool":"go","path":null}"#);
+    assert_eq!(
+        s_none,
+        r#"{"type":"set_tool_path","tool":"go","path":null}"#
+    );
     assert_eq!(serde_json::from_str::<Request>(&s_none).unwrap(), r_none);
 }
 

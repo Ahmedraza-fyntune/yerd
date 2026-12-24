@@ -120,8 +120,9 @@ pub async fn probe_external_version(tool: Tool, bin_path: &Path) -> Option<Strin
         | Tool::Ngrok
         | Tool::Zrok
         | Tool::Rustup
-        | Tool::LaravelCli => "--version",
-        Tool::Adminer => return None,
+        | Tool::LaravelCli
+        | Tool::Podman => "--version",
+        Tool::Adminer | Tool::Prometheus | Tool::Grafana | Tool::Loki => return None,
     };
     let mut cmd = tokio::process::Command::new(bin_path);
     cmd.arg(flag)
@@ -171,19 +172,23 @@ pub fn parse_version_output(tool: Tool, stdout: &str) -> Option<String> {
         | Tool::Ngrok
         | Tool::Zrok
         | Tool::Rustup
-        | Tool::LaravelCli => {
+        | Tool::LaravelCli
+        | Tool::Podman => {
             // "Composer version 2.8.5 ..." -> find version token
             let parts: Vec<&str> = line.split_whitespace().collect();
             for (idx, &p) in parts.iter().enumerate() {
-                if (p.eq_ignore_ascii_case("version") || p.eq_ignore_ascii_case("cli"))
-                    && idx + 1 < parts.len()
-                {
-                    return Some(parts[idx + 1].trim_start_matches('v').to_owned());
+                if p.eq_ignore_ascii_case("version") || p.eq_ignore_ascii_case("cli") {
+                    if let Some(&ver) = parts.get(idx + 1) {
+                        return Some(ver.trim_start_matches('v').to_owned());
+                    }
                 }
             }
-            parts.get(1).or_else(|| parts.first()).map(|s| (*s).to_owned())
+            parts
+                .get(1)
+                .or_else(|| parts.first())
+                .map(|s| (*s).to_owned())
         }
-        Tool::Adminer => None,
+        Tool::Adminer | Tool::Prometheus | Tool::Grafana | Tool::Loki => None,
     }
 }
 
@@ -532,7 +537,10 @@ mod tests {
             Some("v24.17.0".to_owned())
         );
         assert_eq!(
-            parse_version_output(Tool::Composer, "Composer version 2.8.5 2025-01-23 12:00:00\n"),
+            parse_version_output(
+                Tool::Composer,
+                "Composer version 2.8.5 2025-01-23 12:00:00\n"
+            ),
             Some("2.8.5".to_owned())
         );
     }
@@ -601,4 +609,3 @@ mod tests {
         );
     }
 }
-
