@@ -62,6 +62,9 @@ pub async fn resolve_user_path() -> Option<Vec<PathBuf>> {
 /// Find an executable named `bin` on `dirs`, skipping `exclude_dir` (Yerd's
 /// `{data}/bin` shim dir) and rejecting any hit that canonicalises under
 /// `data_root` (e.g. a user symlink into `{data}` - that's managed, not external).
+/// A hit in a relative `PATH` entry is made absolute against the daemon's
+/// working directory, where it was found, so probes that run from another
+/// directory still reach it. Symlinks are kept as they are.
 #[must_use]
 pub fn find_in_path(
     dirs: &[PathBuf],
@@ -81,6 +84,11 @@ pub fn find_in_path(
         let canon = std::fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
         if canon.starts_with(&data_canon) {
             continue;
+        }
+        if cand.is_relative() {
+            if let Ok(cwd) = std::env::current_dir() {
+                return Some(cwd.join(cand));
+            }
         }
         return Some(cand);
     }
@@ -104,8 +112,16 @@ pub fn external_tool(
 pub async fn probe_external_version(tool: Tool, bin_path: &Path) -> Option<String> {
     let flag = match tool {
         Tool::Go => "version",
-        Tool::Node | Tool::Bun => "-v",
-        Tool::Composer | Tool::Laravel | Tool::WpCli => "--version",
+        Tool::Node | Tool::Bun | Tool::Pnpm => "-v",
+        Tool::Composer
+        | Tool::Laravel
+        | Tool::WpCli
+        | Tool::Cloudflared
+        | Tool::Ngrok
+        | Tool::Zrok
+        | Tool::Rustup
+        | Tool::LaravelCli => "--version",
+        Tool::Adminer => return None,
     };
     let mut cmd = tokio::process::Command::new(bin_path);
     cmd.arg(flag)
@@ -137,17 +153,25 @@ pub fn parse_version_output(tool: Tool, stdout: &str) -> Option<String> {
         Tool::Go => {
             // "go version go1.24.0 linux/amd64" -> "go1.24.0"
             for part in line.split_whitespace() {
-                if part.starts_with("go") && part.chars().nth(2).is_some_and(|c| c.is_ascii_digit()) {
+                if part.starts_with("go") && part.chars().nth(2).is_some_and(|c| c.is_ascii_digit())
+                {
                     return Some(part.to_owned());
                 }
             }
             Some(line.to_owned())
         }
-        Tool::Node | Tool::Bun => {
+        Tool::Node | Tool::Bun | Tool::Pnpm => {
             // "v24.17.0" or "1.3.14" -> first token
             line.split_whitespace().next().map(ToString::to_string)
         }
-        Tool::Composer | Tool::Laravel | Tool::WpCli => {
+        Tool::Composer
+        | Tool::Laravel
+        | Tool::WpCli
+        | Tool::Cloudflared
+        | Tool::Ngrok
+        | Tool::Zrok
+        | Tool::Rustup
+        | Tool::LaravelCli => {
             // "Composer version 2.8.5 ..." -> find version token
             let parts: Vec<&str> = line.split_whitespace().collect();
             for (idx, &p) in parts.iter().enumerate() {
@@ -159,6 +183,7 @@ pub fn parse_version_output(tool: Tool, stdout: &str) -> Option<String> {
             }
             parts.get(1).or_else(|| parts.first()).map(|s| (*s).to_owned())
         }
+        Tool::Adminer => None,
     }
 }
 
@@ -171,7 +196,7 @@ pub fn is_executable(p: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_executable(p: &Path) -> bool {
+pub fn is_executable(p: &Path) -> bool {
     p.is_file()
 }
 
@@ -286,7 +311,7 @@ fn proxy_env_invocation(shell: &str) -> Vec<String> {
 /// The user's login shell: `$SHELL` → the passwd entry for this uid (launchd /
 /// `systemd --user` often drop `$SHELL`) → a per-OS default.
 #[cfg(unix)]
-fn user_shell() -> String {
+pub(crate) fn user_shell() -> String {
     if let Some(s) = std::env::var_os("SHELL") {
         if !s.is_empty() {
             return s.to_string_lossy().into_owned();
@@ -388,6 +413,21 @@ mod tests {
         std::os::unix::fs::symlink(&managed, userbin.join("node")).unwrap();
 
         assert!(find_in_path(&[userbin], "node", &data_bin, &data).is_none());
+    }
+
+    #[test]
+    fn find_in_path_makes_a_relative_entry_absolute() {
+        let tmp = tempfile::tempdir_in(".").unwrap();
+        let rel = Path::new(".").join(tmp.path().file_name().unwrap());
+        assert!(rel.is_relative());
+        touch_exec(&rel, "go");
+        let data = tmp.path().join("data");
+
+        let found =
+            find_in_path(std::slice::from_ref(&rel), "go", &data.join("bin"), &data).unwrap();
+        assert!(found.is_absolute(), "{found:?}");
+        assert_eq!(found, std::env::current_dir().unwrap().join(rel.join("go")));
+        assert!(is_executable(&found));
     }
 
     #[test]
@@ -494,6 +534,10 @@ mod tests {
         assert_eq!(
             parse_version_output(Tool::Composer, "Composer version 2.8.5 2025-01-23 12:00:00\n"),
             Some("2.8.5".to_owned())
+        );
+    }
+
+    #[test]
     fn proxy_env_invocation_flags_per_shell() {
         for (shell, flags) in [
             ("/bin/zsh", vec!["-ilc"]),

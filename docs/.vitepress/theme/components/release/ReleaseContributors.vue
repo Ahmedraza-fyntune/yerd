@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import SectionHead from '../home/SectionHead.vue'
+import { useThemeStrings } from '../../i18n'
 import { REPO } from './types'
 
 // Contributor cards: avatar, name, handle, a "first contribution" badge, and
 // the pull requests each person shipped in this release.
+// A single contributor gets one full-width spotlight card, and two share the row.
 interface Contribution {
   pr: number
   title: string
@@ -24,13 +26,15 @@ defineProps<{
   people: Person[]
   footnote?: string
 }>()
+
+const s = useThemeStrings()
 </script>
 
 <template>
   <section id="contributors" class="y-section y-rel-section y-glow y-glow--left">
     <SectionHead :eyebrow="eyebrow" :heading="heading" :sub="sub" />
 
-    <ul class="y-people">
+    <ul class="y-people" :class="{ 'is-solo': people.length === 1, 'is-pair': people.length === 2 }">
       <li
         v-for="(person, i) in people"
         :key="person.login"
@@ -47,7 +51,7 @@ defineProps<{
           <img
             class="y-person__avatar"
             :src="`https://github.com/${person.login}.png?size=112`"
-            :alt="`${person.name}'s GitHub avatar`"
+            :alt="s.release.avatarAlt(person.name)"
             width="56"
             height="56"
             loading="lazy"
@@ -58,7 +62,7 @@ defineProps<{
           </span>
         </a>
         <p v-if="person.first" class="y-person__badge">
-          <span class="y-pill__dot" />FIRST CONTRIBUTION
+          <span class="y-pill__dot" />{{ s.release.firstContribution }}
         </p>
         <p v-else-if="person.role" class="y-person__badge is-muted">
           {{ person.role }}

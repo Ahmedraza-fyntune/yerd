@@ -44,7 +44,16 @@ export interface Site {
 }
 
 /** crates/yerd-core/src/detect.rs - SiteFramework. */
-export type SiteFramework = "laravel" | "wordpress" | "symfony" | "statamic" | "craft" | "drupal" | "other";
+export type SiteFramework =
+  | "laravel"
+  | "laravel_rust"
+  | "laravel_go"
+  | "wordpress"
+  | "symfony"
+  | "statamic"
+  | "craft"
+  | "drupal"
+  | "other";
 
 /**
  * One entry in `Response::Sites` - `Site` plus a WordPress-detection flag
@@ -53,6 +62,8 @@ export type SiteFramework = "laravel" | "wordpress" | "symfony" | "statamic" | "
  * `site` key). Omitted on the wire when absent.
  */
 export interface SiteEntry extends Site {
+  /** Whether the site's PHP version is pinned. Absent when it follows the global default. */
+  php_pinned?: boolean;
   is_wordpress?: boolean;
   /** Primary (canonical) domain FQDN, present only when it differs from the
    *  default `{name}.{tld}` apex (omitted otherwise). */
@@ -77,6 +88,37 @@ export interface SiteEntry extends Site {
   /** Unix seconds when the site was linked or created, or first discovered in
    *  a parked folder. Absent when unknown. */
   added_at?: number;
+  /** The site's own LAN port when it is open on the LAN. Omitted otherwise. */
+  lan_port?: number;
+}
+
+/** crates/yerd-ipc/src/lan.rs - why a site may not work fully on another
+ *  device. */
+export type LanWarning =
+  /** `APP_URL` or `ASSET_URL` in the site's `.env` points at a `.test` host. */
+  | { kind: "local_env_url"; key: string }
+  /** The site uses Vite, whose dev server and live reload stay on this machine. */
+  | { kind: "vite" };
+
+/** crates/yerd-ipc/src/lan.rs - a site open on the LAN. */
+export interface LanSite {
+  site: string;
+  /** The site's saved LAN port (7400-7599). */
+  port: number;
+  /** `http://<lan-ip>:<port>`, present while LAN mode is on and the LAN
+   *  address is known. */
+  url?: string;
+  /** Whether the daemon is listening on the port right now. */
+  listening: boolean;
+  warnings?: LanWarning[];
+}
+
+/** A freshly minted remote-setup code (`Response::RemoteSetup`). */
+export interface RemoteSetupCode {
+  code: string;
+  url: string;
+  script_sha256: string;
+  expires_in_secs: number;
 }
 
 /** crates/yerd-ipc/src/response.rs - WordPressAdminUser, for the auto-login
@@ -132,6 +174,12 @@ export interface ServiceStatus {
   /** Whether the engine accepts free-form configuration overrides. Omitted by
    *  the daemon when false, and absent entirely from an older daemon. */
   supports_overrides?: boolean;
+  /** The newer patch label on the installed release line, from the daemon's
+   *  cached update check. Absent when up to date or unknown. */
+  update_available?: string | null;
+  /** A single-instance engine whose config entry outlived its last installed
+   *  version, which blocks Add Service. Omitted by the daemon when false. */
+  stale_entry?: boolean;
   /** Service type id (`"redis"`, `"reverb"`), distinct from `service` (the
    *  instance wire id, e.g. `"reverb:blog"`). Falls back to `service` when
    *  omitted by an older daemon. */
@@ -147,6 +195,8 @@ export interface ServiceAvailability {
   service: string;
   available: string[];
   installed: string[];
+  /** The newest label of each patch line and variant; absent from older daemons and when empty. */
+  latest?: string[];
 }
 
 /** crates/yerd-ipc/src/status.rs - AddableServiceType (the "Add Service" dialog
@@ -161,6 +211,11 @@ export interface AddableServiceType {
   available_versions: string[];
   default_port: number;
   suggested_port: number;
+  /** A licence notice to show before installing (MongoDB's SSPL line); absent
+   *  for every other type. */
+  license_notice?: string;
+  /** The newest label of each patch line and variant; absent from older daemons and when empty. */
+  latest_versions?: string[];
 }
 
 /** crates/yerd-ipc/src/status.rs - WordPressVersionInfo. */
@@ -265,6 +320,9 @@ export interface StatusReport {
    *  replaced a pre-existing /etc/resolver/<tld>. Omitted (undefined) when nothing
    *  was replaced or the backup is older than the daemon's reporting window. */
   resolver_backup?: string | null;
+  /** The address the configured TLD's resolver points at, present only when it
+   *  differs from `dns_addr` (a stale or foreign resolver). */
+  resolver_points_to?: string;
   default_php: PhpVersion;
   php: PhpPoolStatus[];
   sites: SiteCounts;
@@ -321,7 +379,28 @@ export interface StatusReport {
   legacy_pf_redirect?: boolean | null;
   /** Installed Node releases with a newer patch (cached check). Absent when 0. */
   node_updates?: number;
+  /** Installed tools (Node excluded) with a newer release (cached check).
+   *  Absent when 0. */
+  tool_updates?: number;
+  /** Installed service engines with a newer patch label on their release
+   *  line (cached check). Absent when 0. */
+  service_updates?: number;
+  /** Unix seconds of the last tool update check; absent if never checked since
+   *  the daemon started. */
+  tools_checked_at?: number | null;
+  /** The interface language the daemon renders in. Omitted by a daemon
+   *  predating the field, in which case the GUI keeps its own language. */
+  language?: Language;
+  /** Whether LAN mode is configured on. Applied on the daemon's next start. */
+  lan_enabled?: boolean;
+  /** The host's LAN IPv4, present while LAN mode is active. */
+  lan_ip?: string;
+  /** Whether the remote-setup listener bound. Omitted while LAN mode is off. */
+  lan_setup_bound?: boolean;
 }
+
+/** An interface language Yerd ships. Mirrors `yerd_core::Language`. */
+export type Language = "en" | "fr" | "es" | "nl" | "de" | "zh";
 
 /** One apex-shadow relationship: `site`'s apex is claimed by `shadowed_by`. */
 export interface DomainShadow {
@@ -340,6 +419,9 @@ export type DiagnosisCode =
   | "ca_not_trusted"
   | "ca_not_trusted_by_browsers"
   | "resolver_not_installed"
+  | "resolver_points_elsewhere"
+  | "stale_resolver"
+  | "tld_not_resolving"
   | "no_php_installed"
   | "default_php_not_installed"
   | "fpm_pool_failed"
@@ -357,6 +439,7 @@ export type DiagnosisCode =
   | "legacy_port_redirect"
   | "outbound_proxy_unreachable"
   | "outbound_proxy_pac_unsupported"
+  | "stale_service_entry"
   | "all_good";
 
 export interface Diagnosis {
@@ -428,6 +511,194 @@ export interface DumpExtStatus {
   legacy?: boolean;
 }
 
+// ── insights (insights.rs) ──────────────────────────────────────────────────
+
+/** crates/yerd-ipc/src/insights.rs - InsightsRange. */
+export type InsightsRange = "5m" | "1h" | "24h";
+
+/** crates/yerd-ipc/src/insights.rs - InsightsSort. */
+export type InsightsSort = "recent" | "slowest";
+
+/** crates/yerd-ipc/src/insights.rs - InsightsRouteKind. */
+export type InsightsRouteKind = "template" | "script" | "path";
+
+/** crates/yerd-ipc/src/insights.rs - InsightsIssueKind. */
+export type InsightsIssueKind = "n_plus_one" | "duplicate" | "slow_query" | "large_read" | "too_many_queries";
+
+/** crates/yerd-ipc/src/insights.rs - InsightsTimePart. */
+export type InsightsTimePart = "app" | "db" | "http" | "wait";
+
+/** crates/yerd-ipc/src/insights.rs - InsightsThresholds. */
+export interface InsightsThresholds {
+  n_plus_one_min: number;
+  duplicate_min: number;
+  slow_query_ms: number;
+  large_read_rows: number;
+  max_queries: number;
+}
+
+/** crates/yerd-ipc/src/insights.rs - InsightsKpis. Optional fields are omitted when unknown. */
+export interface InsightsKpis {
+  p50_ms?: number;
+  p95_ms?: number;
+  p50_delta_ms?: number;
+  p95_spike_ms?: number;
+  /** Unix epoch milliseconds. */
+  p95_spike_at_ms?: number;
+  requests: number;
+  per_minute: number;
+  static_skipped: number;
+  failed_pct: number;
+  s5xx: number;
+  s4xx: number;
+  queries_avg?: number;
+  queries_max: number;
+  /** `METHOD label`. */
+  queries_max_route?: string;
+}
+
+/** crates/yerd-ipc/src/insights.rs - InsightsPoint. */
+export interface InsightsPoint {
+  t_ms: number;
+  count: number;
+  p50_ms?: number;
+  p95_ms?: number;
+  errors: number;
+}
+
+/** crates/yerd-ipc/src/insights.rs - InsightsSlice. */
+export interface InsightsSlice {
+  part: InsightsTimePart;
+  /** Fraction of the total, 0..1. */
+  share: number;
+  mean_ms: number;
+}
+
+/** crates/yerd-ipc/src/insights.rs - InsightsRoute. */
+export interface InsightsRoute {
+  method: string;
+  label: string;
+  kind: InsightsRouteKind;
+  name?: string;
+  action?: string;
+  requests: number;
+  p50_ms?: number;
+  p95_ms?: number;
+  share: number;
+  queries_per_request?: number;
+  issue_kinds?: InsightsIssueKind[];
+}
+
+/** crates/yerd-ipc/src/insights.rs - InsightsQuery. */
+export interface InsightsQuery {
+  fingerprint: string;
+  count: number;
+  total_ms: number;
+  mean_ms: number;
+  route_label?: string;
+}
+
+/** crates/yerd-ipc/src/insights.rs - InsightsIssue. `key` is 16 lowercase hex chars. */
+export interface InsightsIssue {
+  key: string;
+  kind: InsightsIssueKind;
+  sql?: string;
+  hint: string;
+  file?: string;
+  line?: number;
+  route_method?: string;
+  route_label?: string;
+  occurrences: number;
+  affected_requests: number;
+  impact_ms: number;
+  max_in_request: number;
+  last_request_id?: string;
+  last_request_ts_ms?: number;
+  dismissed?: boolean;
+}
+
+/** crates/yerd-ipc/src/insights.rs - InsightsOverview. */
+export interface InsightsOverview {
+  range: InsightsRange;
+  kpis: InsightsKpis;
+  cold: number;
+  dropped_requests: number;
+  dropped_frames: number;
+  ext_seen: boolean;
+  ext_available: boolean;
+  series: InsightsPoint[];
+  breakdown: InsightsSlice[];
+  routes: InsightsRoute[];
+  queries: InsightsQuery[];
+  issues: InsightsIssue[];
+}
+
+/** crates/yerd-ipc/src/insights.rs - InsightsRequestSummary. */
+export interface InsightsRequestSummary {
+  id: string;
+  ts_ms: number;
+  method: string;
+  path: string;
+  route_label: string;
+  route_name?: string;
+  route_action?: string;
+  status: number;
+  duration_ms: number;
+  ext_duration_ms?: number;
+  bytes: number;
+  content_type?: string;
+  cold?: boolean;
+  aborted?: boolean;
+  traced?: boolean;
+  queries: number;
+  dumps: number;
+  logs: number;
+  issue_kinds?: InsightsIssueKind[];
+  db_ms?: number;
+  http_ms?: number;
+  wait_ms?: number;
+  app_ms?: number;
+}
+
+/** crates/yerd-ipc/src/insights.rs - InsightsEvent. */
+export interface InsightsEvent {
+  idx: number;
+  category: DumpCategory;
+  t_us?: number;
+  dur_us?: number;
+  payload: Record<string, unknown>;
+}
+
+/** crates/yerd-ipc/src/insights.rs - InsightsRequestIssue. */
+export interface InsightsRequestIssue {
+  kind: InsightsIssueKind;
+  key: string;
+  event_indices: number[];
+  count: number;
+  time_ms: number;
+  file?: string;
+  line?: number;
+  hint: string;
+  /** Whether the site's issue with this key is dismissed. Absent means false. */
+  dismissed?: boolean;
+}
+
+/** crates/yerd-ipc/src/insights.rs - InsightsLifecycle. Microseconds from PHP request start. */
+export interface InsightsLifecycle {
+  booted_us?: number;
+  controller_us?: number;
+  handled_us?: number;
+}
+
+/** crates/yerd-ipc/src/insights.rs - InsightsRequestDetail. */
+export interface InsightsRequestDetail {
+  summary: InsightsRequestSummary;
+  events: InsightsEvent[];
+  issues: InsightsRequestIssue[];
+  truncated?: boolean;
+  lifecycle?: InsightsLifecycle;
+}
+
 // ── site creation (create.rs) ───────────────────────────────────────────────
 // Unlike most requests, the GUI *does* build this payload (the wizard), so the
 // spec types live here and are sent via `createSite`.
@@ -486,7 +757,22 @@ export interface WordPressOptions {
 export type Framework =
   | { framework: "laravel"; options: LaravelOptions }
   | { framework: "wordpress"; options: WordPressOptions }
+  | { framework: "laravel_rust"; options: LaravelRustOptions }
+  | { framework: "laravel_go"; options: LaravelGoOptions }
   | { framework: ComposerFramework };
+
+/** crates/yerd-ipc/src/create.rs - LaravelRustDatabase. */
+export type LaravelRustDatabase = "sqlite" | "postgres" | "mysql";
+
+/** crates/yerd-ipc/src/create.rs - LaravelRustOptions. */
+export interface LaravelRustOptions {
+  database: LaravelRustDatabase;
+}
+
+/** crates/yerd-ipc/src/create.rs - LaravelGoOptions (the same database choices as Laravel Rust). */
+export interface LaravelGoOptions {
+  database: LaravelRustDatabase;
+}
 
 /** Frameworks scaffolded with `composer create-project`, which take no options. */
 export type ComposerFramework = "codeigniter" | "cakephp" | "slim";
@@ -551,6 +837,9 @@ export type ErrorCode =
   | "xdebug_unavailable"
   | "invalid_setting"
   | "project_file_invalid"
+  | "process_start_failed"
+  | "process_refused"
+  | "tld_elevation_required"
   | "internal";
 
 /** One whole-host reverse proxy (`{name}.{tld}` → `target`). Reply element of a
@@ -612,6 +901,232 @@ export interface ProjectConfig {
   name: string | null;
   /** The file's TOML text. */
   contents: string;
+  /** The file's `[[processes]]`, in declaration order (empty when none). */
+  processes: SiteProcessSpec[];
+  /** `sha256:<hex>` of the file's `[[processes]]` block, or null when it has
+   *  none. Echoed as `applyProjectConfig`'s `trustProcesses` once the user
+   *  confirms the commands. */
+  processes_digest: string | null;
+  /** Whether the site already trusts exactly this `[[processes]]` block. */
+  processes_trusted: boolean;
+}
+
+/** The `project_config` reply as sent: the process keys are omitted when
+ *  empty, so {@link ProjectConfig} fills them in. */
+export type ProjectConfigWire = Omit<
+  ProjectConfig,
+  "processes" | "processes_digest" | "processes_trusted"
+> & {
+  processes?: SiteProcessSpec[];
+  processes_digest?: string;
+  processes_trusted?: boolean;
+};
+
+/** A tool whose per-site settings Yerd can import. */
+export type MigrationTool = "herd" | "valet" | "lerd" | "flock" | "envkit";
+
+/** A setting that was not imported, with the daemon's localised reason. */
+export interface MigrationNote {
+  setting: string;
+  value: string;
+  reason: string;
+}
+
+/** Another tool's settings for a project folder, translated to a
+ *  `.yerd.toml`. Reply to `migration_preview`. `tool` and `contents` are null
+ *  when nothing was detected, several tools match and none was named, or the
+ *  folder already has a `.yerd.toml`. */
+export interface MigrationPreview {
+  file: string;
+  project_file_exists: boolean;
+  site: string | null;
+  detected: MigrationTool[];
+  tool: MigrationTool | null;
+  contents: string | null;
+  unmapped: MigrationNote[];
+  processes: SiteProcessSpec[];
+  processes_digest: string | null;
+  processes_trusted: boolean;
+}
+
+/** The `migration_preview` reply as sent: the process keys are omitted when
+ *  empty. */
+export type MigrationPreviewWire = Omit<
+  MigrationPreview,
+  "processes" | "processes_digest" | "processes_trusted"
+> & {
+  processes?: SiteProcessSpec[];
+  processes_digest?: string;
+  processes_trusted?: boolean;
+};
+
+/** A site whose settings another tool can import. */
+export interface MigrationCandidate {
+  site: string;
+  path: string;
+  tools: MigrationTool[];
+}
+
+/** Reply to `migration_candidates`. `bulk_available` lists the tools whose
+ *  registry was found on this machine, so a bulk import is offered. */
+export interface MigrationCandidates {
+  candidates: MigrationCandidate[];
+  bulk_available: MigrationTool[];
+}
+
+/** A parked folder in a bulk import plan. */
+export interface MigrationParkedDir {
+  path: string;
+  already_parked: boolean;
+}
+
+/** What a bulk import does for one site. */
+export type MigrationSiteAction = "link" | "already_site" | "skip";
+
+/** One site in a bulk import plan. Optional keys are omitted on the wire when
+ *  empty. */
+export interface MigrationPlanSite {
+  name: string;
+  path: string;
+  action: MigrationSiteAction;
+  conflict?: string;
+  project_file_exists: boolean;
+  contents?: string;
+  unmapped?: MigrationNote[];
+  processes?: SiteProcessSpec[];
+  processes_digest?: string;
+}
+
+/** One whole-host proxy in a bulk import plan. */
+export interface MigrationPlanProxy {
+  name: string;
+  url: string;
+  secure: boolean;
+  conflict?: string;
+  unmapped?: MigrationNote[];
+}
+
+/** A bulk import dry run. Reply to `migration_plan`. */
+export interface MigrationPlan {
+  tool: MigrationTool;
+  source_found: boolean;
+  parked: MigrationParkedDir[];
+  sites: MigrationPlanSite[];
+  proxies: MigrationPlanProxy[];
+  unmapped?: MigrationNote[];
+}
+
+/** Whether a site process is a one-shot step or a long-running daemon. */
+export type ProcessKind = "run" | "daemon";
+
+/** When a site process is started. */
+export type ProcessMode = "on_request" | "always" | "manual";
+
+/** The graceful signal sent to a process group on stop. */
+export type StopSignal = "term" | "int" | "quit";
+
+/** How a `daemon` process proves it is ready; absent means "still alive
+ *  after the global `alive_secs`". */
+export type Readiness = { tcp: number } | { file: string } | { delay: number };
+
+/** One site process definition (mirrors `yerd_ipc::SiteProcessSpec`). */
+export interface SiteProcessSpec {
+  name: string;
+  command: string;
+  /** Working directory relative to the site's document root. */
+  cwd?: string;
+  kind: ProcessKind;
+  mode: ProcessMode;
+  readiness?: Readiness;
+  stop_signal: StopSignal;
+  /** Per-process stop grace override, in seconds; absent uses the global default. */
+  stop_grace_secs?: number;
+}
+
+/** A site's warm-up phase. */
+export type SiteProcessPhase = "cold" | "warming_up" | "ready" | "failed" | "stopping";
+
+/** One process's run state. */
+export type ProcessRunState = "stopped" | "starting" | "running" | "exited" | "failed" | "stopping";
+
+/** One process's definition plus its live status. */
+export interface SiteProcessStatus {
+  spec: SiteProcessSpec;
+  state: ProcessRunState;
+  pid?: number;
+  exit_code?: number;
+  restarts: number;
+  last_error?: string;
+  /** The stop grace in effect: the override or the global default. */
+  stop_grace_secs: number;
+}
+
+/** One site's processes, overrides and phase. Reply element of a
+ *  `"site_processes"` response. */
+export interface SiteProcessesEntry {
+  site: string;
+  /** The idle timeout in effect, in minutes. */
+  idle_timeout_minutes: number;
+  /** The site's override; absent means the global default applies. */
+  idle_timeout_override?: number;
+  /** Whether tunnel and LAN traffic may start processes, in effect. */
+  wake_on_shared: boolean;
+  /** The site's override; absent means the global default applies. */
+  wake_on_shared_override?: boolean;
+  phase: SiteProcessPhase;
+  last_error?: string;
+  processes: SiteProcessStatus[];
+}
+
+/** The global site-process defaults (mirrors `yerd_core::SiteProcessDefaults`). */
+export interface SiteProcessDefaults {
+  idle_minutes: number;
+  hold_secs: number;
+  failure_cooldown_secs: number;
+  run_timeout_secs: number;
+  alive_secs: number;
+  stop_grace_secs: number;
+  wake_on_shared: boolean;
+  /** MiB a process log may reach before it is rotated to `<name>.log.1`. */
+  log_max_mb: number;
+}
+
+/** One field of {@link SiteProcessDefaults}, named to reset it. */
+export type SiteProcessDefaultField = keyof SiteProcessDefaults;
+
+/** The defaults in effect plus the built-in values a reset restores. */
+export interface SiteProcessDefaultsState {
+  defaults: SiteProcessDefaults;
+  built_in: SiteProcessDefaults;
+}
+
+/** A Laravel Rust site's serving state (mirrors `yerd_ipc::LaravelRustStatus`). */
+export interface LaravelRustStatus {
+  site: string;
+  /** The loopback port Yerd proxies the site to. */
+  port: number;
+  /** Whether the site has the Yerd-managed `laravel-rust` process. */
+  managed: boolean;
+  /** The command that serves the site on its port when run by hand. */
+  manual_command: string;
+  /** Present when `src/app.rs` has no `trust_proxies` call: the line to add. */
+  trust_proxies_hint?: string;
+}
+
+/** A Laravel Go site's serving state (mirrors `yerd_ipc::LaravelGoStatus`). */
+export interface LaravelGoStatus {
+  site: string;
+  /** The loopback port Yerd proxies the site to. */
+  port: number;
+  /** Whether the site has the Yerd-managed `laravel-go` process. */
+  managed: boolean;
+  /** The command that serves the site on its port when run by hand. */
+  manual_command: string;
+  /** Present when `bootstrap/app.go` sets no `m.Proxies`: the line to add. */
+  trust_proxies_hint?: string;
+  /** Present when the Go the server would run is missing, too old or
+   *  unknown: the daemon's message, with the fix. */
+  go_problem?: string;
 }
 
 /**
@@ -622,13 +1137,31 @@ export interface ProjectConfig {
 export type Response =
   | { type: "pong" }
   | { type: "sites"; sites: SiteEntry[] }
+  | { type: "lan_site"; site: LanSite }
+  | { type: "lan_sites"; active: boolean; running: boolean; sites: LanSite[] }
+  | {
+      type: "remote_setup";
+      code: string;
+      url: string;
+      script_sha256: string;
+      expires_in_secs: number;
+    }
   | { type: "ok" }
   | { type: "error"; code: ErrorCode; message: string }
   | { type: "parked"; paths: string[] }
   | { type: "proxies"; proxies: ProxyEntry[]; rules: ProxyRuleEntry[] }
   | { type: "routes"; rules: RouteRuleEntry[] }
   | { type: "response_headers"; headers: ResponseHeaderEntry[] }
-  | ({ type: "project_config" } & ProjectConfig)
+  | ({ type: "project_config" } & ProjectConfigWire)
+  | ({ type: "migration_preview" } & MigrationPreviewWire)
+  | ({ type: "migration_candidates" } & MigrationCandidates)
+  | { type: "migration_plan"; plan: MigrationPlan }
+  | { type: "site_processes"; sites: SiteProcessesEntry[] }
+  | { type: "site_process_logs"; lines: string[] }
+  | ({ type: "site_process_defaults" } & SiteProcessDefaultsState)
+  | { type: "laravel_rust_status"; status: LaravelRustStatus }
+  | { type: "laravel_go_status"; status: LaravelGoStatus }
+  | { type: "adminer_url"; url: string }
   | {
       type: "info";
       dns_addr: string;
@@ -702,8 +1235,10 @@ export type Response =
   | { type: "wordpress_login_token"; token: string }
   | { type: "wordpress_admin_users"; users: WordPressAdminUser[] }
   | { type: "service_logs"; lines: string[] }
+  | { type: "php_logs"; lines: string[] }
   | { type: "service_overrides"; overrides: Record<string, string> }
   | { type: "databases"; databases: DatabaseSummary[] }
+  | { type: "db_snapshots"; snapshots: DbSnapshotSummary[]; keep: number }
   | { type: "buckets"; buckets: BucketSummary[] }
   | { type: "bucket_stats"; objects: number; bytes: number }
   | { type: "bucket_dropped"; objects_removed: number }
@@ -729,6 +1264,16 @@ export type Response =
       /** Resolved per-feature flags (every key present). */
       features: Record<string, boolean>;
     }
+  | {
+      type: "insights_status";
+      sites: string[];
+      thresholds: InsightsThresholds;
+      capture_enabled: boolean;
+      open_issues: number;
+    }
+  | { type: "insights_overview"; overview: InsightsOverview }
+  | { type: "insights_requests"; requests: InsightsRequestSummary[] }
+  | { type: "insights_request"; request: InsightsRequestDetail }
   | { type: "mails"; mails: MailSummary[] }
   | { type: "mail"; mail: MailDetail }
   | { type: "tools"; tools: ToolStatus[] }
@@ -793,7 +1338,7 @@ export type Response =
       /** Running a pre-release ahead of stable (stable would be a downgrade). */
       ahead_of_stable: boolean;
       /** Whether these figures are from a live fetch or a cached fallback. */
-      source: "live" | "cached";
+      source: "live" | "cached" | "unverified";
       /** Unix epoch (seconds) when this result was obtained, for a "last
        *  checked …" display. Absent/undefined when never checked. */
       checked_at_epoch?: number;
@@ -846,13 +1391,50 @@ export interface ToolStatus {
   external?: boolean;
   /**
    * Where the external tool was found on the user's PATH (e.g.
-   * `/opt/homebrew/bin/node`), when `external` is true. Not guaranteed to be
-   * absolute. Skipped on the wire (key absent, not null) when there's nothing
+   * `/opt/homebrew/bin/node`), when `external` is true. Also set when a copy
+   * older than the tool's minimum was found (then `external` is false and
+   * `external_version` says what was found). Not guaranteed to be absolute. Skipped on the wire (key absent, not null) when there's nothing
    * to report.
    */
   external_path?: string;
   /** Newer published version of a managed, installed tool; absent otherwise. */
   update_available?: string;
+  /**
+   * Versions of the other commands a tool bundles (e.g. `cargo` and `rustc`
+   * for rustup). Empty for most tools and skipped on the wire (hence optional).
+   */
+  components?: ToolComponent[];
+  /**
+   * Version of a copy found on the user's PATH, set only for tools whose
+   * version Yerd checks (only `go` today). Present with `external` false when
+   * the copy is older than the tool's minimum. Absent otherwise.
+   */
+  external_version?: string;
+  /**
+   * The web tool this tool is served as (only `adminer` today): its domain and
+   * the site or proxy shadowing it. Absent for every other tool.
+   */
+  web_tool?: WebToolStatus;
+  /** The default toolchain a detected rustup reports (`rustup default`), set
+   *  only when it isn't a stable channel (e.g. `1.85.0-aarch64-apple-darwin`),
+   *  so `rustup update stable` won't move it. Only on `rustup`. */
+  default_toolchain?: string | null;
+}
+
+/** crates/yerd-ipc/src/status.rs - WebToolStatus. */
+export interface WebToolStatus {
+  /** The full domain the tool answers, e.g. `adminer.test`. */
+  domain: string;
+  /** The site or proxy that claims this domain and wins over the tool. */
+  conflict: string | null;
+}
+
+/** crates/yerd-ipc/src/status.rs - ToolComponent. A command bundled with a tool. */
+export interface ToolComponent {
+  /** The command name, e.g. `cargo`. */
+  name: string;
+  /** Its reported version, or null when it couldn't be read. */
+  version: string | null;
 }
 
 // ── node versions (crates/yerd-ipc/src/node.rs, crates/yerd-core/src/node.rs) ──
@@ -955,6 +1537,18 @@ export interface Contributor {
 /** One user database in a SQL service (mirrors the daemon's `DatabaseSummary`). */
 export interface DatabaseSummary {
   name: string;
+}
+
+/** One database snapshot (mirrors the daemon's `DbSnapshotSummary`). */
+export interface DbSnapshotSummary {
+  /** The snapshot id (its file name without `.sql.gz`). */
+  id: string;
+  /** The user-given name, when the snapshot has one. */
+  name?: string;
+  /** Creation time, seconds since the Unix epoch (UTC). */
+  created_at: number;
+  /** Size of the compressed snapshot file in bytes. */
+  size_bytes: number;
 }
 
 /** One bucket in the S3 gateway (mirrors the daemon's `BucketSummary`). */
@@ -1064,6 +1658,7 @@ export interface SiteHostname {
 // Narrowed aliases for the variants the views actually read.
 export type InfoResponse = Extract<Response, { type: "info" }>;
 export type SitesResponse = Extract<Response, { type: "sites" }>;
+export type DbSnapshotsResponse = Extract<Response, { type: "db_snapshots" }>;
 export type ParkedResponse = Extract<Response, { type: "parked" }>;
 export type ProxiesResponse = Extract<Response, { type: "proxies" }>;
 export type RoutesResponse = Extract<Response, { type: "routes" }>;
@@ -1078,6 +1673,7 @@ export type AvailableServicesResponse = Extract<Response, { type: "available_ser
 export type ServiceLogsResponse = Extract<Response, { type: "service_logs" }>;
 export type DumpsResponse = Extract<Response, { type: "dumps" }>;
 export type DumpsStatusResponse = Extract<Response, { type: "dumps_status" }>;
+export type InsightsStatusResponse = Extract<Response, { type: "insights_status" }>;
 export type MailsResponse = Extract<Response, { type: "mails" }>;
 export type MailResponse = Extract<Response, { type: "mail" }>;
 export type NodeVersionsResponse = Extract<Response, { type: "node_versions" }>;
@@ -1147,12 +1743,27 @@ export type ElevateTarget = "trust" | "resolver" | "ports";
 export interface AutostartState {
   daemon: boolean;
   daemonSupported: boolean;
+  /**
+   * Linux only: the system configuration (for example NixOS) provides the
+   * `yerd.service` unit and decides whether it starts at login, so the toggle
+   * is read-only. `daemonSupported` is then false.
+   */
+  daemonSystemManaged: boolean;
   gui: boolean;
   guiMinimized: boolean;
   /** macOS only: registered but awaiting approval in System Settings → Login Items. */
   daemonPendingApproval: boolean;
   /** macOS only: the GUI login item is registered but awaiting approval in Login Items. */
   guiPendingApproval: boolean;
+}
+
+/**
+ * Daemon start/stop-with-the-app preferences, read by `get_app_lifecycle` and
+ * written by `set_start_daemon_with_app` / `set_stop_daemon_on_quit`.
+ */
+export interface AppLifecycle {
+  startDaemonWithApp: boolean;
+  stopDaemonOnQuit: boolean;
 }
 
 /** Host-detected IDE option returned by `get_installed_ides`. */

@@ -16,10 +16,11 @@ use yerd_ipc::{
 };
 
 use crate::cli::{
-    Command, DbAction, MailAction, NgrokAction, S3Action, ServiceAction, TunnelAction,
-    TunnelProviderArg, ZrokAction,
+    Command, DbAction, DbSnapshotAction, MailAction, NgrokAction, S3Action, ServiceAction,
+    TunnelAction, TunnelProviderArg, ZrokAction,
 };
 use crate::error::ClientError;
+use crate::i18n::{column_width, padded_cell};
 
 /// Map a parsed [`Command`] to the wire [`Request`], validating site names and
 /// PHP versions client-side.
@@ -38,28 +39,9 @@ pub fn to_request(cmd: &Command) -> Result<Request, ClientError> {
         },
         Command::Use {
             first,
-            version: None,
-        } => {
-            let version = parse_php(first)?;
-            if version.is_legacy() {
-                return Err(ClientError::Usage(format!(
-                    "PHP {version} is an out-of-support legacy version and cannot be the global \
-                     default (`yerd use`). It can still serve individual sites (`yerd use <site> \
-                     {version}`) and run via `php{version}`."
-                )));
-            }
-            Request::SetDefaultPhp { version }
-        }
-        Command::Use {
-            first,
-            version: Some(version),
-        } => {
-            validate_name(first)?;
-            Request::SetPhp {
-                name: first.clone(),
-                version: parse_php(version)?,
-            }
-        }
+            version,
+            default,
+        } => use_request(first, version.as_deref(), *default)?,
         Command::Set {
             target:
                 crate::cli::SetTarget::Php {
@@ -69,27 +51,13 @@ pub fn to_request(cmd: &Command) -> Result<Request, ClientError> {
                 },
         } => {
             validate_php_setting(setting, Some(value))?;
-            let settings = std::collections::BTreeMap::from([(setting.clone(), value.clone())]);
-            match only {
-                Some(v) => Request::SetPhpVersionSettings {
-                    version: parse_php(v)?,
-                    settings,
-                },
-                None => Request::SetPhpSettings { settings },
-            }
+            php_settings_request(setting, value.clone(), only.as_deref())?
         }
         Command::Unset {
             target: crate::cli::UnsetTarget::Php { setting, only },
         } => {
             validate_php_setting(setting, None)?;
-            let settings = std::collections::BTreeMap::from([(setting.clone(), String::new())]);
-            match only {
-                Some(v) => Request::SetPhpVersionSettings {
-                    version: parse_php(v)?,
-                    settings,
-                },
-                None => Request::SetPhpSettings { settings },
-            }
+            php_settings_request(setting, String::new(), only.as_deref())?
         }
         Command::Php {
             action: crate::cli::PhpAction::Ext { action },
@@ -100,47 +68,21 @@ pub fn to_request(cmd: &Command) -> Result<Request, ClientError> {
         Command::Php {
             action: crate::cli::PhpAction::Pool { action },
         } => php_pool_to_request(action)?,
+        Command::Php {
+            action: crate::cli::PhpAction::Logs { version, lines },
+        } => Request::PhpLogs {
+            version: parse_php(version)?,
+            lines: *lines,
+        },
         Command::Install {
             target: crate::cli::InstallTarget::Php { version, legacy },
-        } => {
-            let parsed = parse_php(version)?;
-            if parsed.is_legacy() && !*legacy {
-                return Err(ClientError::Usage(format!(
-                    "PHP {parsed} is an out-of-support legacy version. It may contain unpatched \
-                     security vulnerabilities, has no code coverage (phpcover) and no yerd-dumps, \
-                     and cannot be set as the default. Re-run with `--legacy` to install it \
-                     anyway: `yerd install php {parsed} --legacy`."
-                )));
-            }
-            Request::InstallPhp {
-                version: parsed,
-                confirm_legacy: *legacy,
-            }
-        }
+        } => install_php_request(version, *legacy)?,
         Command::Install {
             target: crate::cli::InstallTarget::Tool { id, version },
-        } => match version {
-            None => Request::InstallTool { tool: id.clone() },
-            Some(version) if id == "node" => {
-                yerd_core::node::validate_selector(version).map_err(ClientError::Usage)?;
-                Request::InstallNode {
-                    version: version.clone(),
-                }
-            }
-            Some(_) => {
-                return Err(ClientError::Usage(
-                    "only Node supports a tool version selector".to_owned(),
-                ))
-            }
-        },
+        } => install_tool_request(id, version.as_deref())?,
         Command::Restart {
             target: crate::cli::RestartTarget::Php { version },
-        } => match version {
-            Some(v) => Request::RestartPhp {
-                version: parse_php(v)?,
-            },
-            None => Request::RestartAllPhp,
-        },
+        } => restart_php_request(version.as_deref())?,
         Command::Restart {
             target: crate::cli::RestartTarget::Daemon,
         } => Request::RestartDaemon,
@@ -182,54 +124,11 @@ pub fn to_request(cmd: &Command) -> Result<Request, ClientError> {
             return Err(ClientError::Usage(
                 "go is handled locally, not over IPC".to_owned(),
             ));
-        Command::Node {
-            action: crate::cli::NodeAction::Use { version, site },
-        } => {
-            yerd_core::node::validate_selector(version).map_err(ClientError::Usage)?;
-            if let Some(site) = site {
-                validate_name(site)?;
-            }
-            Request::SetNodeVersion {
-                version: version.clone(),
-                site: site.clone(),
-            }
         }
-        Command::Node {
-            action: crate::cli::NodeAction::Unset { site },
-        } => {
-            validate_name(site)?;
-            Request::ClearNodeVersion { site: site.clone() }
-        }
-        Command::Node {
-            action: crate::cli::NodeAction::Uninstall { version },
-        } => {
-            if yerd_core::node::numeric_selector(version).map_or(true, |p| p.len() != 3) {
-                return Err(ClientError::Usage(format!(
-                    "expected an exact installed Node version such as 22.12.0, got {version:?}"
-                )));
-            }
-            Request::UninstallNode {
-                version: version.clone(),
-            }
-        }
-        Command::Node {
-            action: crate::cli::NodeAction::List,
-        } => {
-            return Err(ClientError::Usage(
-                "Node listing is handled locally".to_owned(),
-            ))
-        }
+        Command::Node { action } => node_request(action)?,
         Command::List {
             target: crate::cli::ListTarget::Php { check, available },
-        } => {
-            if *available {
-                Request::AvailablePhp
-            } else if *check {
-                Request::CheckPhpUpdates
-            } else {
-                Request::ListPhp
-            }
-        }
+        } => list_php_request(*check, *available),
         Command::List {
             target: crate::cli::ListTarget::Parked,
         } => Request::ListParked,
@@ -239,18 +138,7 @@ pub fn to_request(cmd: &Command) -> Result<Request, ClientError> {
             edge,
             stable,
             force,
-        } => {
-            if *yes || *edge || *stable || *force {
-                return Err(ClientError::Usage(
-                    "--yes/--edge/--stable/--force apply to `yerd update` (no subcommand); \
-                     `yerd update php` takes none of them"
-                        .to_owned(),
-                ));
-            }
-            Request::UpdatePhp {
-                version: version.as_deref().map(parse_php).transpose()?,
-            }
-        }
+        } => update_php_request(version.as_deref(), [*yes, *edge, *stable, *force])?,
         Command::Update {
             target: None,
             edge,
@@ -265,14 +153,12 @@ pub fn to_request(cmd: &Command) -> Result<Request, ClientError> {
         Command::Proxy { action } => proxy_request(action)?,
         Command::Route { action } => route_request(action)?,
         Command::Header { action } => header_request(action)?,
+        Command::Processes { action } => crate::processes_cmd::processes_request(action)?,
         Command::Tunnel { action } => tunnel_request(action)?,
         Command::Db { action } => db_request(action),
+        Command::Adminer { action } => adminer_request(action),
         Command::S3 { action } => s3_request(action),
-        Command::Mail { action } => match action {
-            MailAction::List => Request::ListMails,
-            MailAction::Show { id } => Request::GetMail { id: id.clone() },
-            MailAction::Clear => Request::ClearMails,
-        },
+        Command::Mail { action } => mail_request(action),
         // `lan status` is normally intercepted in `run()` for a LAN-focused
         // view; this arm keeps the mapping total and shares `Status`.
         Command::Status
@@ -301,7 +187,7 @@ pub fn to_request(cmd: &Command) -> Result<Request, ClientError> {
             validate_name(name)?;
             Request::SetWebRoot {
                 name: name.clone(),
-                path: if *auto { None } else { path.clone() },
+                path: path.clone().filter(|_| !*auto),
             }
         }
         Command::FrontController { name, state } => {
@@ -314,6 +200,11 @@ pub fn to_request(cmd: &Command) -> Result<Request, ClientError> {
         Command::Elevate { .. } | Command::Unelevate { .. } => {
             return Err(ClientError::Usage(
                 "elevate/unelevate are handled locally, not over IPC".to_owned(),
+            ));
+        }
+        Command::Tld { .. } => {
+            return Err(ClientError::Usage(
+                "tld is handled locally, not over IPC".to_owned(),
             ));
         }
         Command::Path { .. } => {
@@ -341,6 +232,11 @@ pub fn to_request(cmd: &Command) -> Result<Request, ClientError> {
                 "which is handled locally, not over IPC".to_owned(),
             ));
         }
+        Command::Tinker { .. } => {
+            return Err(ClientError::Usage(
+                "tinker streams a job, not a single IPC exchange".to_owned(),
+            ));
+        }
         Command::Mcp => {
             return Err(ClientError::Usage(
                 "mcp runs its own protocol loop, not a single IPC exchange".to_owned(),
@@ -349,6 +245,11 @@ pub fn to_request(cmd: &Command) -> Result<Request, ClientError> {
         Command::Init => {
             return Err(ClientError::Usage(
                 "init is handled locally, not over IPC".to_owned(),
+            ));
+        }
+        Command::Migrate { .. } => {
+            return Err(ClientError::Usage(
+                "migrate is handled locally, not over IPC".to_owned(),
             ));
         }
         Command::Link { .. } => {
@@ -362,12 +263,332 @@ pub fn to_request(cmd: &Command) -> Result<Request, ClientError> {
         Command::Lan {
             action: crate::cli::LanAction::Disable,
         } => Request::SetLanEnabled { enabled: false },
+        Command::Lan {
+            action: crate::cli::LanAction::Open { site },
+        } => Request::SetSiteLan {
+            site: site.clone(),
+            open: true,
+        },
+        Command::Lan {
+            action: crate::cli::LanAction::Close { site },
+        } => Request::SetSiteLan {
+            site: site.clone(),
+            open: false,
+        },
         Command::RemoteSetup => Request::MintRemoteSetupCode,
+        Command::Language { language } => language_request(*language).ok_or_else(|| {
+            ClientError::Usage("language without an argument is handled locally".to_owned())
+        })?,
         Command::Network {
             action: crate::cli::NetworkAction::Proxy { action },
         } => network_proxy_request(action),
         Command::Xdebug { action } => xdebug_request(action)?,
+        Command::LaravelRust { action } => laravel_rust_request(action)?,
+        Command::LaravelGo { action } => laravel_go_request(action)?,
     })
+}
+
+/// `yerd use <version>` sets the default PHP (never a legacy one); `yerd use
+/// <site> <version>` pins a site's PHP.
+fn use_request(first: &str, version: Option<&str>, default: bool) -> Result<Request, ClientError> {
+    if default {
+        if first.parse::<PhpVersion>().is_ok() {
+            return Err(ClientError::Usage(crate::t!(
+                "cli-map-use-default-needs-site",
+                version = first
+            )));
+        }
+        validate_name(first)?;
+        return Ok(Request::ClearPhp {
+            name: first.to_owned(),
+        });
+    }
+    let Some(version) = version else {
+        let version = parse_php(first)?;
+        if version.is_legacy() {
+            return Err(ClientError::Usage(crate::t!(
+                "cli-map-php-legacy-not-default",
+                version = version.to_string()
+            )));
+        }
+        return Ok(Request::SetDefaultPhp { version });
+    };
+    validate_name(first)?;
+    Ok(Request::SetPhp {
+        name: first.to_owned(),
+        version: parse_php(version)?,
+    })
+}
+
+/// Set one PHP setting globally, or for the `only` version.
+fn php_settings_request(
+    setting: &str,
+    value: String,
+    only: Option<&str>,
+) -> Result<Request, ClientError> {
+    let settings = std::collections::BTreeMap::from([(setting.to_owned(), value)]);
+    Ok(match only {
+        Some(v) => Request::SetPhpVersionSettings {
+            version: parse_php(v)?,
+            settings,
+        },
+        None => Request::SetPhpSettings { settings },
+    })
+}
+
+fn install_php_request(version: &str, legacy: bool) -> Result<Request, ClientError> {
+    let parsed = parse_php(version)?;
+    if parsed.is_legacy() && !legacy {
+        return Err(ClientError::Usage(crate::t!(
+            "cli-map-php-legacy-needs-flag",
+            version = parsed.to_string()
+        )));
+    }
+    Ok(Request::InstallPhp {
+        version: parsed,
+        confirm_legacy: legacy,
+    })
+}
+
+/// `yerd install <tool> [version]`: only Node takes a version.
+fn install_tool_request(id: &str, version: Option<&str>) -> Result<Request, ClientError> {
+    match version {
+        None => Ok(Request::InstallTool {
+            tool: id.to_owned(),
+        }),
+        Some(version) if id == "node" => {
+            yerd_core::node::validate_selector(version).map_err(ClientError::Usage)?;
+            Ok(Request::InstallNode {
+                version: version.to_owned(),
+            })
+        }
+        Some(_) => Err(ClientError::Usage(crate::t!(
+            "cli-map-tool-version-node-only"
+        ))),
+    }
+}
+
+fn restart_php_request(version: Option<&str>) -> Result<Request, ClientError> {
+    Ok(match version {
+        Some(v) => Request::RestartPhp {
+            version: parse_php(v)?,
+        },
+        None => Request::RestartAllPhp,
+    })
+}
+
+/// Map a `yerd node <action>` to its wire request; `list` is handled locally.
+fn node_request(action: &crate::cli::NodeAction) -> Result<Request, ClientError> {
+    use crate::cli::NodeAction;
+    match action {
+        NodeAction::Use { version, site } => {
+            yerd_core::node::validate_selector(version).map_err(ClientError::Usage)?;
+            if let Some(site) = site {
+                validate_name(site)?;
+            }
+            Ok(Request::SetNodeVersion {
+                version: version.clone(),
+                site: site.clone(),
+            })
+        }
+        NodeAction::Unset { site } => {
+            validate_name(site)?;
+            Ok(Request::ClearNodeVersion { site: site.clone() })
+        }
+        NodeAction::Uninstall { version } => {
+            if yerd_core::node::numeric_selector(version).map_or(true, |p| p.len() != 3) {
+                return Err(ClientError::Usage(crate::t!(
+                    "cli-map-node-exact-version",
+                    version = format!("{version:?}")
+                )));
+            }
+            Ok(Request::UninstallNode {
+                version: version.clone(),
+            })
+        }
+        NodeAction::List => Err(ClientError::Usage(
+            "Node listing is handled locally".to_owned(),
+        )),
+    }
+}
+
+fn list_php_request(check: bool, available: bool) -> Request {
+    if available {
+        Request::AvailablePhp
+    } else if check {
+        Request::CheckPhpUpdates
+    } else {
+        Request::ListPhp
+    }
+}
+
+/// `yerd update php [version]`, which takes none of the self-update `flags`.
+fn update_php_request(version: Option<&str>, flags: [bool; 4]) -> Result<Request, ClientError> {
+    if flags.contains(&true) {
+        return Err(ClientError::Usage(crate::t!("cli-map-update-php-no-flags")));
+    }
+    Ok(Request::UpdatePhp {
+        version: version.map(parse_php).transpose()?,
+    })
+}
+
+fn mail_request(action: &MailAction) -> Request {
+    match action {
+        MailAction::List => Request::ListMails,
+        MailAction::Show { id } => Request::GetMail { id: id.clone() },
+        MailAction::Clear => Request::ClearMails,
+    }
+}
+
+/// Map a `yerd adminer <action>` to its wire request. `domain` with no value
+/// reads the current domain from `ListTools`.
+#[must_use]
+pub fn adminer_request(action: &crate::cli::AdminerAction) -> Request {
+    use crate::cli::AdminerAction;
+    match action {
+        AdminerAction::Open { service, database } => Request::OpenAdminer {
+            service: service.clone(),
+            database: database.clone(),
+        },
+        AdminerAction::Domain {
+            domain: Some(domain),
+        } => Request::SetWebToolDomain {
+            tool: "adminer".to_owned(),
+            domain: domain.clone(),
+        },
+        AdminerAction::Domain { domain: None } => Request::ListTools,
+    }
+}
+
+/// The request `yerd language [<lang>]` sends: `SetLanguage` with an argument,
+/// none without one (the current language is read locally).
+#[must_use]
+pub fn language_request(arg: Option<crate::cli::LanguageArg>) -> Option<Request> {
+    arg.map(|l| Request::SetLanguage {
+        language: l.language(),
+    })
+}
+
+/// Map a `yerd laravel-go <action>` to its wire request.
+fn laravel_go_request(action: &crate::cli::LaravelGoAction) -> Result<Request, ClientError> {
+    use crate::cli::LaravelGoAction;
+    Ok(match action {
+        LaravelGoAction::On { site } | LaravelGoAction::Off { site } => {
+            validate_name(site)?;
+            Request::SetLaravelGoServer {
+                site: site.clone(),
+                enabled: matches!(action, LaravelGoAction::On { .. }),
+            }
+        }
+        LaravelGoAction::Status { site } => {
+            validate_name(site)?;
+            Request::LaravelGoStatus { site: site.clone() }
+        }
+        LaravelGoAction::New { .. } => {
+            return Err(ClientError::Usage(
+                "laravel-go new is handled locally, not over IPC".to_owned(),
+            ));
+        }
+    })
+}
+
+/// Map a `yerd laravel-rust <action>` to its wire request.
+fn laravel_rust_request(action: &crate::cli::LaravelRustAction) -> Result<Request, ClientError> {
+    use crate::cli::LaravelRustAction;
+    Ok(match action {
+        LaravelRustAction::On { site } | LaravelRustAction::Off { site } => {
+            validate_name(site)?;
+            Request::SetLaravelRustServer {
+                site: site.clone(),
+                enabled: matches!(action, LaravelRustAction::On { .. }),
+            }
+        }
+        LaravelRustAction::Status { site } => {
+            validate_name(site)?;
+            Request::LaravelRustStatus { site: site.clone() }
+        }
+        LaravelRustAction::New { .. } => {
+            return Err(ClientError::Usage(
+                "laravel-rust new is handled locally, not over IPC".to_owned(),
+            ));
+        }
+    })
+}
+
+/// The PHP version sent in a Laravel Rust or Go `CreateSite`. The daemon
+/// ignores it for those frameworks and registers the site with the configured default PHP,
+/// so the CLI needs no status round-trip to learn the default.
+pub const LARAVEL_RUST_UNUSED_PHP: PhpVersion = PhpVersion::new(8, 4);
+
+/// The usage error for a `yerd laravel-rust new` name the Laravel CLI or Yerd
+/// would refuse, so it is reported before anything is sent to the daemon.
+/// The wording matches the daemon's own check.
+#[must_use]
+pub fn laravel_rust_name_error(name: &str) -> Option<String> {
+    yerd_core::laravel_rust::app_name_error(name)
+}
+
+/// The usage error for a `yerd laravel-go new` name the Laravel CLI or Yerd
+/// would refuse, matching the daemon's own check.
+#[must_use]
+pub fn laravel_go_name_error(name: &str) -> Option<String> {
+    yerd_core::laravel_go::app_name_error(name)
+}
+
+fn wire_database(database: crate::cli::DatabaseArg) -> yerd_ipc::LaravelRustDatabase {
+    use crate::cli::DatabaseArg;
+    match database {
+        DatabaseArg::Sqlite => yerd_ipc::LaravelRustDatabase::Sqlite,
+        DatabaseArg::Postgres => yerd_ipc::LaravelRustDatabase::Postgres,
+        DatabaseArg::Mysql => yerd_ipc::LaravelRustDatabase::Mysql,
+    }
+}
+
+/// The `CreateSite` request for `yerd laravel-go new`, creating `name` inside
+/// `parent_dir`.
+#[must_use]
+pub fn laravel_go_create_request(
+    name: &str,
+    parent_dir: std::path::PathBuf,
+    database: crate::cli::DatabaseArg,
+    secure: bool,
+) -> Request {
+    Request::CreateSite {
+        spec: yerd_ipc::CreateSiteSpec {
+            name: name.to_owned(),
+            parent_dir,
+            php: LARAVEL_RUST_UNUSED_PHP,
+            secure,
+            framework: yerd_ipc::Framework::LaravelGo {
+                options: yerd_ipc::LaravelGoOptions {
+                    database: wire_database(database),
+                },
+            },
+        },
+    }
+}
+
+/// The `CreateSite` request for `yerd laravel-rust new`, creating `name`
+/// inside `parent_dir`.
+#[must_use]
+pub fn laravel_rust_create_request(
+    name: &str,
+    parent_dir: std::path::PathBuf,
+    database: crate::cli::DatabaseArg,
+    secure: bool,
+) -> Request {
+    let database = wire_database(database);
+    Request::CreateSite {
+        spec: yerd_ipc::CreateSiteSpec {
+            name: name.to_owned(),
+            parent_dir,
+            php: LARAVEL_RUST_UNUSED_PHP,
+            secure,
+            framework: yerd_ipc::Framework::LaravelRust {
+                options: yerd_ipc::LaravelRustOptions { database },
+            },
+        },
+    }
 }
 
 /// Map a `yerd xdebug <action>` to its wire request. `status` reads the state
@@ -456,31 +677,49 @@ fn network_proxy_request(action: &crate::cli::OutboundProxyAction) -> Request {
 /// Human view of [`Response::NetworkSettings`]: the mode, the proxy in use
 /// (redacted) with its source, and the bypass list.
 fn format_network_settings(s: &yerd_ipc::NetworkSettings) -> String {
-    let mut out = format!("mode: {}", s.mode.as_str());
+    let mut out = crate::t!("cli-map-network-mode", mode = s.mode.as_str());
     if s.http_proxy.is_some() || s.https_proxy.is_some() {
+        let same = crate::t!("cli-map-network-same-as-http");
         let _ = write!(
             out,
-            "\nmanual: http {} / https {}",
-            s.http_proxy.as_deref().unwrap_or("-"),
-            s.https_proxy.as_deref().unwrap_or("same as http")
+            "\n{}",
+            crate::t!(
+                "cli-map-network-manual",
+                http = s.http_proxy.as_deref().unwrap_or("-"),
+                https = s.https_proxy.as_deref().unwrap_or(&same)
+            )
         );
     }
     match &s.effective {
         Some(e) if e.http_proxy.is_some() || e.https_proxy.is_some() => {
+            let direct = crate::t!("cli-map-network-direct");
             let _ = write!(
                 out,
-                "\nin use: http {} / https {} (from {})",
-                e.http_proxy.as_deref().unwrap_or("direct"),
-                e.https_proxy.as_deref().unwrap_or("direct"),
-                e.source.label()
+                "\n{}",
+                crate::t!(
+                    "cli-map-network-in-use",
+                    http = e.http_proxy.as_deref().unwrap_or(&direct),
+                    https = e.https_proxy.as_deref().unwrap_or(&direct),
+                    source = e.source.label()
+                )
             );
-            let _ = write!(out, "\nbypass: {}", e.bypass.join(", "));
+            let _ = write!(
+                out,
+                "\n{}",
+                crate::t!("cli-map-network-bypass", list = e.bypass.join(", "))
+            );
         }
-        Some(_) => out.push_str("\nin use: direct (no proxy)"),
+        Some(_) => {
+            let _ = write!(out, "\n{}", crate::t!("cli-map-network-in-use-direct"));
+        }
         None => {}
     }
     if !s.no_proxy.is_empty() {
-        let _ = write!(out, "\nyour bypass entries: {}", s.no_proxy.join(", "));
+        let _ = write!(
+            out,
+            "\n{}",
+            crate::t!("cli-map-network-your-bypass", list = s.no_proxy.join(", "))
+        );
     }
     out
 }
@@ -488,14 +727,15 @@ fn format_network_settings(s: &yerd_ipc::NetworkSettings) -> String {
 /// Human view of [`Response::NetworkTest`]; a failed test exits 1.
 fn format_network_test(r: &yerd_ipc::NetworkTestResult) -> Rendered {
     let route = match &r.via {
-        Some(via) => format!("via {via} ({})", r.source.label()),
-        None => "direct".to_owned(),
+        Some(via) => crate::t!("cli-map-network-via", via = via, source = r.source.label()),
+        None => crate::t!("cli-map-network-direct"),
     };
     let status = r.status.map_or_else(String::new, |s| format!(" HTTP {s}"));
     if r.ok {
         Rendered::ok(format!("ok: {}{status} {route}", r.url))
     } else {
-        let reason = r.error.as_deref().unwrap_or("request failed");
+        let failed = crate::t!("cli-map-network-request-failed");
+        let reason = r.error.as_deref().unwrap_or(&failed);
         Rendered::err(format!("failed: {}{status} {route}: {reason}", r.url))
     }
 }
@@ -515,6 +755,9 @@ fn service_request(action: &ServiceAction) -> Request {
         ServiceAction::ChangeVersion { service, version } => Request::ChangeServiceVersion {
             service: service.clone(),
             version: version.clone(),
+        },
+        ServiceAction::Update { service } => Request::UpdateService {
+            service: service.clone(),
         },
         ServiceAction::Uninstall {
             service,
@@ -603,15 +846,18 @@ fn service_override_to_request(action: &ServiceAction) -> Result<Request, Client
         .split_once(':')
         .map_or(service.as_str(), |(ty, _)| ty);
     let Some(dialect) = yerd_core::service_directives::dialect_for(type_id) else {
-        return Err(ClientError::Usage(format!(
-            "{service} does not support configuration overrides"
+        return Err(ClientError::Usage(crate::t!(
+            "cli-map-service-no-overrides",
+            service = service
         )));
     };
     yerd_core::service_directives::validate_name(key)
         .map_err(|e| ClientError::Usage(e.to_string()))?;
     if let Some(hint) = yerd_core::service_directives::reserved(dialect, key) {
-        return Err(ClientError::Usage(format!(
-            "{key} is managed by Yerd: {hint}"
+        return Err(ClientError::Usage(crate::t!(
+            "cli-map-managed-by-yerd",
+            key = key,
+            hint = hint.to_string()
         )));
     }
     if let Some(v) = value {
@@ -711,8 +957,10 @@ fn proxy_request(action: &crate::cli::ProxyAction) -> Result<Request, ClientErro
                     url: url.clone(),
                 }
             } else if second.starts_with('/') {
-                return Err(ClientError::Usage(format!(
-                    "missing upstream URL for rule {first}{second}: usage is yerd proxy edit <site> <prefix> <url>"
+                return Err(ClientError::Usage(crate::t!(
+                    "cli-map-proxy-edit-missing-url",
+                    site = first,
+                    prefix = second
                 )));
             } else {
                 validate_target_name(first)?;
@@ -804,8 +1052,9 @@ fn header_request(action: &crate::cli::HeaderAction) -> Result<Request, ClientEr
 /// exit-2 error before connecting. The daemon is authoritative.
 fn validate_prefix(prefix: &str) -> Result<(), ClientError> {
     if !prefix.starts_with('/') {
-        return Err(ClientError::Usage(format!(
-            "invalid path prefix {prefix:?}: must begin with '/'"
+        return Err(ClientError::Usage(crate::t!(
+            "cli-map-invalid-prefix",
+            prefix = format!("{prefix:?}")
         )));
     }
     Ok(())
@@ -817,23 +1066,29 @@ fn validate_prefix(prefix: &str) -> Result<(), ClientError> {
 /// `[a-z0-9.*-]`, at least two labels, non-empty labels, and `*` only as the
 /// leftmost label.
 fn validate_domain(domain: &str) -> Result<(), ClientError> {
-    let bad = |msg: &str| ClientError::Usage(format!("invalid domain {domain:?}: {msg}"));
+    let bad = |reason: String| {
+        ClientError::Usage(crate::t!(
+            "cli-map-invalid-domain",
+            domain = format!("{domain:?}"),
+            reason = reason
+        ))
+    };
     if domain.is_empty() {
-        return Err(bad("must not be empty"));
+        return Err(bad(crate::t!("cli-map-domain-empty")));
     }
     let lowered = domain.to_ascii_lowercase();
     let trimmed = lowered.strip_suffix('.').unwrap_or(&lowered);
     let labels: Vec<&str> = trimmed.split('.').collect();
     if labels.len() < 2 {
-        return Err(bad("must be a full domain including the TLD"));
+        return Err(bad(crate::t!("cli-map-domain-needs-tld")));
     }
     for (i, label) in labels.iter().enumerate() {
         if label.is_empty() {
-            return Err(bad("contains an empty label"));
+            return Err(bad(crate::t!("cli-map-domain-empty-label")));
         }
         if *label == "*" {
             if i != 0 {
-                return Err(bad("'*' is only allowed as the leftmost label"));
+                return Err(bad(crate::t!("cli-map-domain-wildcard-leftmost")));
             }
             continue;
         }
@@ -841,7 +1096,7 @@ fn validate_domain(domain: &str) -> Result<(), ClientError> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         {
-            return Err(bad("labels may only contain [a-z0-9-] (or a leading '*')"));
+            return Err(bad(crate::t!("cli-map-domain-bad-chars")));
         }
     }
     Ok(())
@@ -866,7 +1121,7 @@ fn tunnel_request(action: &TunnelAction) -> Result<Request, ClientError> {
             site: site.clone(),
             provider: provider.map(TunnelProviderArg::provider),
         },
-        TunnelAction::Status => Request::TunnelStatus,
+        TunnelAction::Status { .. } => Request::TunnelStatus,
         TunnelAction::Login => Request::CloudflaredLogin,
         TunnelAction::Create { name } => Request::CreateNamedTunnel { name: name.clone() },
         TunnelAction::Delete { name } => Request::DeleteNamedTunnel { name: name.clone() },
@@ -905,7 +1160,7 @@ fn tunnel_request(action: &TunnelAction) -> Result<Request, ClientError> {
         } => {
             let token = token
                 .clone()
-                .ok_or_else(|| ClientError::Usage("token required".to_owned()))?;
+                .ok_or_else(|| ClientError::Usage(crate::t!("cli-map-token-required")))?;
             return tunnel_secret_request(action, token);
         }
         TunnelAction::Ngrok {
@@ -989,15 +1244,15 @@ pub fn check_provider_start(
 /// running that couldn't be identified.
 #[must_use]
 pub fn cleanup_unknown_message() -> String {
-    "a Cloudflare quick link may have been started and still be public - check `yerd tunnel status` and stop it with `yerd tunnel stop <site> --provider cloudflare`".to_owned()
+    crate::t!("cli-map-cleanup-unknown")
 }
 
 /// The error shown when the running daemon can't share through `provider`.
 #[must_use]
 pub fn unsupported_provider_message(provider: TunnelProvider) -> String {
-    format!(
-        "The running Yerd daemon doesn't support {} sharing yet - restart Yerd and try again",
-        provider.display_name()
+    crate::t!(
+        "cli-map-unsupported-provider",
+        provider = provider.display_name()
     )
 }
 
@@ -1005,15 +1260,13 @@ pub fn unsupported_provider_message(provider: TunnelProvider) -> String {
 /// stopped, naming the command that stops it by hand.
 #[must_use]
 pub fn cleanup_failed_message(site: &str) -> String {
-    format!(
-        "{site} may still be public through its Cloudflare quick link - stop it with `yerd tunnel stop {site} --provider cloudflare`"
-    )
+    crate::t!("cli-map-cleanup-failed", site = site)
 }
 
 /// The stderr prompt for a token-taking tunnel action whose token was
 /// omitted, so the CLI reads it from stdin; `None` for every other action.
 #[must_use]
-pub fn stdin_secret_prompt(action: &TunnelAction) -> Option<&'static str> {
+pub fn stdin_secret_prompt(action: &TunnelAction) -> Option<String> {
     match action {
         TunnelAction::Ngrok {
             action:
@@ -1021,12 +1274,103 @@ pub fn stdin_secret_prompt(action: &TunnelAction) -> Option<&'static str> {
                     token: None,
                     clear: false,
                 },
-        } => Some("Paste your ngrok authtoken: "),
+        } => Some(crate::t!("cli-map-prompt-ngrok-token")),
         TunnelAction::Zrok {
             action: ZrokAction::Enable { token: None },
-        } => Some("Paste your zrok account token: "),
+        } => Some(crate::t!("cli-map-prompt-zrok-token")),
         _ => None,
     }
+}
+
+/// The message id of the licence notice to print before a command that
+/// installs a service whose engine carries one (`MongoDB`'s SSPL line):
+/// `service install`, `service change-version`, `service update` and
+/// `service add`. `None` for everything else.
+#[must_use]
+pub(crate) fn license_notice_id(cmd: &Command) -> Option<&'static str> {
+    let Command::Service { action } = cmd else {
+        return None;
+    };
+    let id = match action {
+        ServiceAction::Install { service, .. }
+        | ServiceAction::ChangeVersion { service, .. }
+        | ServiceAction::Update { service } => service,
+        ServiceAction::Add { type_id, .. } => type_id,
+        _ => return None,
+    };
+    yerd_services::ServiceRegistry::builtin()
+        .get(id)
+        .and_then(|d| d.license_notice_id())
+}
+
+/// Whether `service change-version` on `service` needs the version it replaces
+/// to word its note: engines whose data lives per release line.
+#[must_use]
+pub(crate) fn change_version_needs_previous(service: &str) -> bool {
+    yerd_services::ServiceRegistry::builtin()
+        .get(service)
+        .is_some_and(|d| d.datadir_scope() == yerd_services::DatadirScope::ReleaseLine)
+}
+
+/// The version a `service change-version` replaces, read from a
+/// `ListServices` reply: the selected version, else the newest installed.
+#[must_use]
+pub(crate) fn current_service_version(resp: &Response, service: &str) -> Option<String> {
+    let Response::Services { services } = resp else {
+        return None;
+    };
+    let status = services.iter().find(|s| s.service == service)?;
+    status.selected_version.clone().or_else(|| {
+        status
+            .installed_versions
+            .iter()
+            .filter_map(|v| v.parse::<yerd_services::ServiceVersion>().ok())
+            .max()
+            .map(|v| v.as_str().to_owned())
+    })
+}
+
+/// The line printed after a successful `service update` of `service`. It names
+/// no version: `yerd services` shows the one now installed.
+#[must_use]
+pub(crate) fn service_updated_note(service: &str) -> String {
+    crate::t!("cli-map-service-updated", service = service)
+}
+
+/// The note printed after a successful `service change-version` of `service`
+/// from `previous` to `target`: Meilisearch's index warning, or, for an engine
+/// with a data directory per release line, where the old line's data went when
+/// the switch crosses lines. `None` when there is nothing to say.
+#[must_use]
+pub(crate) fn change_version_note(
+    service: &str,
+    previous: Option<&str>,
+    target: &str,
+) -> Option<String> {
+    if service == "meilisearch" {
+        return Some(format!(
+            "warning: {}",
+            crate::t!("cli-map-meilisearch-note")
+        ));
+    }
+    if !change_version_needs_previous(service) {
+        return None;
+    }
+    let def = yerd_services::ServiceRegistry::builtin().get(service)?;
+    let old: yerd_services::ServiceVersion = previous?.parse().ok()?;
+    let new: yerd_services::ServiceVersion = target.parse().ok()?;
+    let (old, new) = (old.release_line(), new.release_line());
+    (old != new).then(|| {
+        format!(
+            "note: {}",
+            crate::t!(
+                "cli-map-release-line-note",
+                name = def.display_name(),
+                new = new.to_string(),
+                old = old.to_string()
+            )
+        )
+    })
 }
 
 /// The request for a token-taking tunnel action given its token, whether it
@@ -1045,9 +1389,7 @@ pub fn tunnel_secret_request(action: &TunnelAction, token: String) -> Result<Req
         TunnelAction::Zrok {
             action: ZrokAction::Enable { .. },
         } => Ok(Request::EnableZrok { token }),
-        _ => Err(ClientError::Usage(
-            "this tunnel action takes no token".to_owned(),
-        )),
+        _ => Err(ClientError::Usage(crate::t!("cli-map-no-token-action"))),
     }
 }
 
@@ -1055,7 +1397,7 @@ fn s3_request(action: &S3Action) -> Request {
     match action {
         S3Action::Buckets => Request::ListBuckets,
         S3Action::CreateBucket { name } => Request::CreateBucket { name: name.clone() },
-        S3Action::DropBucket { name } => Request::DropBucket { name: name.clone() },
+        S3Action::DropBucket { name, yes: _ } => Request::DropBucket { name: name.clone() },
         S3Action::BucketStats { name } => Request::BucketStats { name: name.clone() },
         S3Action::Creds { show_secret } => Request::S3Credentials {
             show_secret: *show_secret,
@@ -1072,7 +1414,11 @@ fn db_request(action: &DbAction) -> Request {
             service: service.clone(),
             name: name.clone(),
         },
-        DbAction::Drop { service, name } => Request::DropDatabase {
+        DbAction::Drop {
+            service,
+            name,
+            yes: _,
+        } => Request::DropDatabase {
             service: service.clone(),
             name: name.clone(),
         },
@@ -1089,17 +1435,228 @@ fn db_request(action: &DbAction) -> Request {
             service,
             name,
             path,
+            yes: _,
+            no_snapshot,
         } => Request::RestoreDatabase {
             service: service.clone(),
             name: name.clone(),
             path: path.clone(),
+            replace: true,
+            skip_snapshot: *no_snapshot,
         },
+        DbAction::Import {
+            service,
+            name,
+            path,
+        } => Request::ImportDatabase {
+            service: service.clone(),
+            name: name.clone(),
+            path: path.clone(),
+        },
+        DbAction::Snapshot { action } => db_snapshot_request(action),
+    }
+}
+
+fn db_snapshot_request(action: &DbSnapshotAction) -> Request {
+    match action {
+        DbSnapshotAction::Create {
+            service,
+            name,
+            snapshot_name,
+        } => Request::CreateDbSnapshot {
+            service: service.clone(),
+            name: name.clone(),
+            snapshot_name: snapshot_name.clone(),
+        },
+        DbSnapshotAction::List { service, name } => Request::ListDbSnapshots {
+            service: service.clone(),
+            name: name.clone(),
+        },
+        DbSnapshotAction::Restore {
+            service,
+            name,
+            id,
+            yes: _,
+            no_snapshot,
+        } => Request::RestoreDbSnapshot {
+            service: service.clone(),
+            name: name.clone(),
+            id: id.clone(),
+            skip_snapshot: *no_snapshot,
+        },
+        DbSnapshotAction::Delete {
+            service,
+            name,
+            id,
+            yes: _,
+        } => Request::DeleteDbSnapshot {
+            service: service.clone(),
+            name: name.clone(),
+            id: id.clone(),
+        },
+        DbSnapshotAction::Keep { count } => Request::SetDbSnapshotKeep { keep: *count },
+    }
+}
+
+/// A destructive command that must be confirmed before its request is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confirmation<'a> {
+    /// `db restore` / `db snapshot restore`.
+    Restore {
+        /// Database being replaced.
+        db: &'a str,
+        /// Whether a safety snapshot of its current state is saved first.
+        snapshot: bool,
+    },
+    /// `db drop`.
+    Drop {
+        /// Database being dropped.
+        db: &'a str,
+    },
+    /// `db snapshot delete`.
+    DeleteSnapshot {
+        /// Database the snapshot belongs to.
+        db: &'a str,
+        /// Snapshot id being deleted.
+        id: &'a str,
+    },
+    /// `s3 drop-bucket`.
+    DropBucket {
+        /// Bucket being deleted with every object in it.
+        bucket: &'a str,
+    },
+}
+
+impl Confirmation<'_> {
+    /// The translated question asked on a terminal before the command runs.
+    #[must_use]
+    pub fn prompt(&self) -> String {
+        match self {
+            Self::Restore { db, snapshot: true } => {
+                crate::t!("cli-lib-db-restore-confirm", name = format!("{db:?}"))
+            }
+            Self::Restore {
+                db,
+                snapshot: false,
+            } => crate::t!(
+                "cli-lib-db-restore-confirm-no-snapshot",
+                name = format!("{db:?}")
+            ),
+            Self::Drop { db } => crate::t!("cli-lib-db-drop-confirm", name = format!("{db:?}")),
+            Self::DeleteSnapshot { db, id } => crate::t!(
+                "cli-lib-db-snapshot-delete-confirm",
+                id = format!("{id:?}"),
+                name = format!("{db:?}")
+            ),
+            Self::DropBucket { bucket } => {
+                crate::t!(
+                    "cli-lib-s3-drop-bucket-confirm",
+                    name = format!("{bucket:?}")
+                )
+            }
+        }
+    }
+
+    /// The translated refusal printed when there is no terminal to ask on.
+    #[must_use]
+    pub fn refusal(&self) -> String {
+        match self {
+            Self::Restore { .. } => crate::t!("cli-lib-db-restore-needs-yes"),
+            Self::Drop { .. } => crate::t!("cli-lib-db-drop-needs-yes"),
+            Self::DeleteSnapshot { .. } => crate::t!("cli-lib-db-snapshot-delete-needs-yes"),
+            Self::DropBucket { .. } => crate::t!("cli-lib-s3-drop-bucket-needs-yes"),
+        }
+    }
+}
+
+/// The destructive command the user must confirm, when they have not passed
+/// `--yes`. `None` for every other command.
+#[must_use]
+pub fn confirmation(command: &Command) -> Option<Confirmation<'_>> {
+    match command {
+        Command::Db {
+            action:
+                DbAction::Restore {
+                    name,
+                    yes: false,
+                    no_snapshot,
+                    ..
+                }
+                | DbAction::Snapshot {
+                    action:
+                        DbSnapshotAction::Restore {
+                            name,
+                            yes: false,
+                            no_snapshot,
+                            ..
+                        },
+                },
+        } => Some(Confirmation::Restore {
+            db: name.as_str(),
+            snapshot: !*no_snapshot,
+        }),
+        Command::Db {
+            action: DbAction::Drop {
+                name, yes: false, ..
+            },
+        } => Some(Confirmation::Drop { db: name.as_str() }),
+        Command::Db {
+            action:
+                DbAction::Snapshot {
+                    action:
+                        DbSnapshotAction::Delete {
+                            name,
+                            id,
+                            yes: false,
+                            ..
+                        },
+                },
+        } => Some(Confirmation::DeleteSnapshot {
+            db: name.as_str(),
+            id: id.as_str(),
+        }),
+        Command::S3 {
+            action: S3Action::DropBucket { name, yes: false },
+        } => Some(Confirmation::DropBucket {
+            bucket: name.as_str(),
+        }),
+        _ => None,
+    }
+}
+
+/// The translated noun naming a database job command in follow messages
+/// (snapshot create, snapshot restore, import). `None` for every other command,
+/// which runs as a single request.
+#[must_use]
+pub fn db_job_noun(command: &Command) -> Option<String> {
+    match command {
+        Command::Db {
+            action:
+                DbAction::Snapshot {
+                    action: DbSnapshotAction::Create { .. },
+                },
+        } => Some(crate::t!("cli-map-db-job-snapshot")),
+        Command::Db {
+            action:
+                DbAction::Snapshot {
+                    action: DbSnapshotAction::Restore { .. },
+                },
+        } => Some(crate::t!("cli-map-db-job-restore")),
+        Command::Db {
+            action: DbAction::Import { .. },
+        } => Some(crate::t!("cli-map-db-job-import")),
+        _ => None,
     }
 }
 
 fn parse_php(s: &str) -> Result<PhpVersion, ClientError> {
-    s.parse::<PhpVersion>()
-        .map_err(|e| ClientError::Usage(format!("invalid PHP version {s:?}: {e}")))
+    s.parse::<PhpVersion>().map_err(|e| {
+        ClientError::Usage(crate::t!(
+            "cli-map-invalid-php-version",
+            input = format!("{s:?}"),
+            error = e.to_string()
+        ))
+    })
 }
 
 /// Map a `yerd php ext` action to its wire request, validating the version and
@@ -1116,7 +1673,7 @@ fn php_ext_to_request(action: &crate::cli::PhpExtAction) -> Result<Request, Clie
             let v = parse_php(version)?;
             let path_str = path
                 .to_str()
-                .ok_or_else(|| ClientError::Usage("extension path must be valid UTF-8".to_owned()))?
+                .ok_or_else(|| ClientError::Usage(crate::t!("cli-map-ext-path-utf8")))?
                 .to_owned();
             let derived = name
                 .clone()
@@ -1148,8 +1705,10 @@ fn php_ini_to_request(action: &crate::cli::PhpIniAction) -> Result<Request, Clie
         yerd_core::php_directives::validate_name(name)
             .map_err(|e| ClientError::Usage(e.to_string()))?;
         if let Some(hint) = yerd_core::php_directives::reserved(name) {
-            return Err(ClientError::Usage(format!(
-                "{name} is managed by Yerd: {hint}"
+            return Err(ClientError::Usage(crate::t!(
+                "cli-map-managed-by-yerd",
+                key = name,
+                hint = hint.to_string()
             )));
         }
         if let Some(v) = value {
@@ -1268,8 +1827,9 @@ pub fn render_domains(
 
     if let Some(f) = filter {
         if selected.is_empty() {
-            return Rendered::err(format!(
-                "no site named {f:?} (a proxy's domains are listed by `yerd proxy list`)"
+            return Rendered::err(crate::t!(
+                "cli-map-domains-no-site",
+                name = format!("{f:?}")
             ));
         }
     }
@@ -1293,7 +1853,7 @@ pub fn render_domains(
     }
 
     if selected.is_empty() {
-        return Rendered::ok("No sites yet.".to_owned());
+        return Rendered::ok(crate::t!("cli-map-domains-none"));
     }
     let mut out = String::new();
     for e in selected {
@@ -1302,7 +1862,7 @@ pub fn render_domains(
             .iter()
             .map(|d| {
                 if *d == primary {
-                    format!("{d} (primary)")
+                    crate::t!("cli-map-primary-suffix", domain = d)
                 } else {
                     d.clone()
                 }
@@ -1311,7 +1871,11 @@ pub fn render_domains(
             .join(", ");
         let _ = write!(out, "{}: {list}", e.site.name());
         if let Some(by) = &e.apex_shadowed_by {
-            let _ = write!(out, "  [apex shadowed by {by}]");
+            let _ = write!(
+                out,
+                "  [{}]",
+                crate::t!("cli-map-apex-shadowed-by", by = by)
+            );
         }
         out.push('\n');
     }
@@ -1343,33 +1907,61 @@ fn format_update_status(
     ahead_of_stable: bool,
     source: UpdateSource,
 ) -> String {
-    let unknown = "unknown";
-    let mut out = String::new();
-    let _ = writeln!(out, "Current:       {current}");
-    let _ = writeln!(out, "Latest stable: {}", latest_stable.unwrap_or(unknown));
-    let _ = writeln!(out, "Latest edge:   {}", latest_edge.unwrap_or(unknown));
-    let _ = writeln!(out, "Channel:       {}", channel_str(channel));
+    let unknown = crate::t!("cli-map-unknown");
     let status = match (available, target) {
-        (true, Some(t)) => format!("update available: {t}"),
-        _ if ahead_of_stable => "up to date (on a pre-release ahead of stable)".to_owned(),
-        _ => "up to date".to_owned(),
+        (true, Some(t)) => crate::t!("cli-map-update-available", version = t),
+        _ if ahead_of_stable => crate::t!("cli-map-update-up-to-date-prerelease"),
+        _ => crate::t!("cli-map-update-up-to-date"),
     };
-    let _ = writeln!(out, "Status:        {status}");
     let src = match source {
-        UpdateSource::Cached => "cached (offline - last known values)",
-        _ => "live",
+        UpdateSource::Cached => crate::t!("cli-map-update-source-cached"),
+        UpdateSource::Unverified => crate::t!("cli-map-update-source-unverified"),
+        _ => crate::t!("cli-map-update-source-live"),
     };
-    let _ = write!(out, "Source:        {src}");
-    out
+    aligned_rows(
+        &[
+            (crate::t!("cli-map-update-current"), current.to_owned()),
+            (
+                crate::t!("cli-map-update-latest-stable"),
+                latest_stable.unwrap_or(&unknown).to_owned(),
+            ),
+            (
+                crate::t!("cli-map-update-latest-edge"),
+                latest_edge.unwrap_or(&unknown).to_owned(),
+            ),
+            (
+                crate::t!("cli-map-update-channel"),
+                channel_str(channel).to_owned(),
+            ),
+            (crate::t!("cli-map-update-status"), status),
+            (crate::t!("cli-map-update-source"), src),
+        ],
+        1,
+    )
+}
+
+/// Rows of `label value`, with `gap` spaces after the widest label.
+fn aligned_rows(rows: &[(String, String)], gap: usize) -> String {
+    let width = rows
+        .iter()
+        .map(|(label, _)| column_width(label))
+        .max()
+        .unwrap_or(0)
+        + gap;
+    rows.iter()
+        .map(|(label, value)| format!("{}{value}", padded_cell(label, width)))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Validate a PHP setting name (always) and value (when setting, not unsetting)
 /// client-side, so a typo is a clean usage error before connecting.
 fn validate_php_setting(setting: &str, value: Option<&str>) -> Result<(), ClientError> {
     if !yerd_core::php_settings::is_supported(setting) {
-        return Err(ClientError::Usage(format!(
-            "unknown PHP setting {setting:?}; supported: {}",
-            yerd_core::php_settings::supported_names().join(", ")
+        return Err(ClientError::Usage(crate::t!(
+            "cli-map-unknown-php-setting",
+            setting = format!("{setting:?}"),
+            supported = yerd_core::php_settings::supported_names().join(", ")
         )));
     }
     if let Some(v) = value {
@@ -1384,7 +1976,13 @@ fn validate_php_setting(setting: &str, value: Option<&str>) -> Result<(), Client
 pub(crate) fn validate_name(name: &str) -> Result<(), ClientError> {
     Site::linked(name, "/", PhpVersion::new(8, 3))
         .map(|_| ())
-        .map_err(|e| ClientError::Usage(format!("invalid site name {name:?}: {e}")))
+        .map_err(|e| {
+            ClientError::Usage(crate::t!(
+                "cli-map-invalid-site-name",
+                name = format!("{name:?}"),
+                error = e.to_string()
+            ))
+        })
 }
 
 /// Validate a name that may denote either a site or a whole-host proxy, for the
@@ -1396,7 +1994,13 @@ pub(crate) fn validate_name(name: &str) -> Result<(), ClientError> {
 pub(crate) fn validate_target_name(name: &str) -> Result<(), ClientError> {
     yerd_core::validate_proxy_name(name)
         .map(|_| ())
-        .map_err(|e| ClientError::Usage(format!("invalid site or proxy name {name:?}: {e}")))
+        .map_err(|e| {
+            ClientError::Usage(crate::t!(
+                "cli-map-invalid-target-name",
+                name = format!("{name:?}"),
+                error = e.to_string()
+            ))
+        })
 }
 
 /// The result of rendering a response: text to print and a process exit code.
@@ -1431,13 +2035,23 @@ impl Rendered {
 /// The installed Node releases left after an uninstall, newest first.
 fn format_node_versions(installed: &[yerd_ipc::NodeRelease]) -> String {
     if installed.is_empty() {
-        return "no Node releases installed".to_owned();
+        return crate::t!("cli-map-node-none");
     }
     let lines: Vec<String> = installed
         .iter()
-        .map(|n| format!("{}{}", n.version, if n.default { " (default)" } else { "" }))
+        .map(|n| {
+            if n.default {
+                crate::t!("cli-map-default-suffix", value = n.version.as_str())
+            } else {
+                n.version.clone()
+            }
+        })
         .collect();
-    format!("installed Node releases:\n{}", lines.join("\n"))
+    format!(
+        "{}\n{}",
+        crate::t!("cli-map-node-installed"),
+        lines.join("\n")
+    )
 }
 
 /// Turn a blocking install request into its streamed job equivalent, so the
@@ -1461,13 +2075,7 @@ pub fn streamed_install(req: Request) -> Request {
 pub fn render(resp: &Response, json: bool) -> Rendered {
     let code = doctor_exit_code(resp);
     if json {
-        let body = serde_json::to_string_pretty(resp)
-            .unwrap_or_else(|e| format!("{{\"error\":\"serialize failed: {e}\"}}"));
-        return Rendered {
-            stdout: body,
-            stderr: String::new(),
-            code,
-        };
+        return render_json(resp, code);
     }
     match resp {
         Response::Pong => Rendered::ok("pong".to_owned()),
@@ -1524,69 +2132,41 @@ pub fn render(resp: &Response, json: bool) -> Rendered {
         Response::AvailableServices { services } => {
             Rendered::ok(format_available_services(services))
         }
-        Response::AddableServices { types } => Rendered::ok(
-            types
-                .iter()
-                .map(|t| {
-                    let installed = if t.already_installed {
-                        " (installed)"
-                    } else {
-                        ""
-                    };
-                    format!("{} - {}{installed}", t.type_id, t.display_name)
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
+        Response::AddableServices { types } => Rendered::ok(format_addable_services(types)),
         Response::ServiceInstanceId { id } => Rendered::ok(id.clone()),
-        Response::ServiceLogs { lines } => Rendered::ok(if lines.is_empty() {
-            "no log output".to_owned()
-        } else {
-            lines.join("\n")
-        }),
-        Response::ServiceOverrides { overrides } => Rendered::ok(if overrides.is_empty() {
-            "no overrides".to_owned()
-        } else {
-            overrides
-                .iter()
-                .map(|(k, v)| format!("{k} = {v}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        }),
-        Response::Databases { databases } => Rendered::ok(if databases.is_empty() {
-            "no databases".to_owned()
-        } else {
-            databases
-                .iter()
-                .map(|d| d.name.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        }),
-        Response::Buckets { buckets } => Rendered::ok(if buckets.is_empty() {
-            "no buckets".to_owned()
-        } else {
-            buckets
-                .iter()
-                .map(|b| b.name.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        }),
-        Response::BucketStats { objects, bytes } => Rendered::ok(format!(
-            "{objects} objects, {} ({bytes} bytes)",
-            fmt_bytes(*bytes)
+        Response::ServiceLogs { lines } | Response::PhpLogs { lines } => {
+            Rendered::ok(format_log_lines(lines))
+        }
+        Response::ServiceOverrides { overrides } => Rendered::ok(format_overrides(overrides)),
+        Response::Databases { databases } => Rendered::ok(format_database_names(databases)),
+        Response::DbSnapshots { snapshots, keep } => {
+            Rendered::ok(format_db_snapshots(snapshots, *keep))
+        }
+        Response::Buckets { buckets } => Rendered::ok(format_bucket_names(buckets)),
+        Response::BucketStats { objects, bytes } => Rendered::ok(crate::t!(
+            "cli-map-bucket-stats",
+            objects = *objects,
+            size = fmt_bytes(*bytes),
+            bytes = *bytes
         )),
-        Response::BucketDropped { objects_removed } => Rendered::ok(format!(
-            "deleted bucket - {objects_removed} objects removed"
+        Response::BucketDropped { objects_removed } => Rendered::ok(crate::t!(
+            "cli-map-bucket-dropped",
+            objects = *objects_removed
         )),
         Response::S3Credentials {
             endpoint,
             access_key,
             secret_key,
         } => Rendered::ok(format!(
-            "endpoint: {endpoint}\naccess key: {access_key}\nsecret key: {}",
-            secret_key
-                .as_deref()
-                .unwrap_or("(hidden - pass --show-secret)")
+            "{}\n{}\n{}",
+            crate::t!("cli-map-s3-endpoint", endpoint = endpoint),
+            crate::t!("cli-map-s3-access-key", key = access_key),
+            crate::t!(
+                "cli-map-s3-secret-key",
+                key = secret_key
+                    .clone()
+                    .unwrap_or_else(|| crate::t!("cli-map-s3-secret-hidden"))
+            )
         )),
         Response::Mails { mails } => Rendered::ok(format_mails(mails)),
         Response::Mail { mail } => Rendered::ok(format_mail(mail)),
@@ -1632,8 +2212,86 @@ pub fn render(resp: &Response, json: bool) -> Rendered {
         Response::NodeVersions { installed } => Rendered::ok(format_node_versions(installed)),
         Response::NetworkSettings { settings } => Rendered::ok(format_network_settings(settings)),
         Response::NetworkTest { result } => format_network_test(result),
-        _ => Rendered::err("unexpected response from daemon".to_owned()),
+        Response::SiteProcesses { sites } => {
+            Rendered::ok(crate::processes_cmd::format_site_processes(sites, None))
+        }
+        Response::SiteProcessLogs { lines } => {
+            Rendered::ok(crate::processes_cmd::format_logs(lines))
+        }
+        Response::SiteProcessDefaults { defaults, built_in } => {
+            Rendered::ok(crate::processes_cmd::format_defaults(defaults, built_in))
+        }
+        Response::LaravelRustStatus { status } => Rendered::ok(format_laravel_rust_status(status)),
+        Response::LaravelGoStatus { status } => Rendered::ok(format_laravel_go_status(status)),
+        Response::AdminerUrl { url } => Rendered::ok(url.clone()),
+        _ => Rendered::err(crate::t!("cli-map-unexpected-response")),
     }
+}
+
+fn render_json(resp: &Response, code: u8) -> Rendered {
+    let body = serde_json::to_string_pretty(resp)
+        .unwrap_or_else(|e| format!("{{\"error\":\"serialize failed: {e}\"}}"));
+    Rendered {
+        stdout: body,
+        stderr: String::new(),
+        code,
+    }
+}
+
+fn format_addable_services(types: &[yerd_ipc::AddableServiceType]) -> String {
+    types
+        .iter()
+        .map(|t| {
+            let name = if t.already_installed {
+                crate::t!("cli-map-installed-suffix", value = t.display_name.as_str())
+            } else {
+                t.display_name.clone()
+            };
+            format!("{} - {name}", t.type_id)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_log_lines(lines: &[String]) -> String {
+    if lines.is_empty() {
+        crate::t!("cli-map-no-log-output")
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn format_overrides(overrides: &std::collections::BTreeMap<String, String>) -> String {
+    if overrides.is_empty() {
+        return crate::t!("cli-map-no-overrides");
+    }
+    overrides
+        .iter()
+        .map(|(k, v)| format!("{k} = {v}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_database_names(databases: &[yerd_ipc::DatabaseSummary]) -> String {
+    if databases.is_empty() {
+        return crate::t!("cli-map-no-databases");
+    }
+    databases
+        .iter()
+        .map(|d| d.name.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_bucket_names(buckets: &[yerd_ipc::BucketSummary]) -> String {
+    if buckets.is_empty() {
+        return crate::t!("cli-map-no-buckets");
+    }
+    buckets
+        .iter()
+        .map(|b| b.name.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Render the reply to `yerd xdebug on|off|status`: one row per installed PHP
@@ -1658,38 +2316,44 @@ pub fn render_xdebug_status(resp: &Response, json: bool) -> Rendered {
         return render(resp, json);
     }
     if installed.is_empty() {
-        return Rendered::ok(format!(
-            "no PHP versions installed (default: {default}) - `yerd install php {default}`"
+        return Rendered::ok(crate::t!(
+            "cli-map-php-none-installed",
+            default = default.to_string()
         ));
     }
     let labels: Vec<String> = installed
         .iter()
         .map(|v| {
             if v == default {
-                format!("{v} (default)")
+                crate::t!("cli-map-default-suffix", value = v.to_string())
             } else {
                 v.to_string()
             }
         })
         .collect();
-    let width = labels.iter().map(String::len).max().unwrap_or(0);
+    let width = labels.iter().map(|l| column_width(l)).max().unwrap_or(0);
     let mut out = String::new();
     for (v, label) in installed.iter().zip(&labels) {
         let available = xdebug_versions.contains(v);
         let state = match xdebug.get(v) {
-            Some(s) if s.enabled && available => {
-                format!("on   modes: {}  start: {}", s.mode_value(), s.start)
-            }
-            Some(s) if s.enabled => "on (not available on this platform, not loaded)".to_owned(),
-            _ if available => "off".to_owned(),
-            _ => "not available".to_owned(),
+            Some(s) if s.enabled && available => crate::t!(
+                "cli-map-xdebug-on-modes",
+                modes = s.mode_value(),
+                start = s.start.to_string()
+            ),
+            Some(s) if s.enabled => crate::t!("cli-map-xdebug-on-not-loaded"),
+            _ if available => crate::t!("cli-map-xdebug-off"),
+            _ => crate::t!("cli-map-xdebug-not-available"),
         };
-        let _ = writeln!(out, "PHP {label:<width$}  {state}");
+        let _ = writeln!(out, "PHP {}  {state}", padded_cell(label, width));
     }
     let _ = write!(
         out,
-        "\nYour IDE should listen on port {} by default (match any `xdebug.client_port` override).",
-        yerd_core::php_xdebug::CLIENT_PORT
+        "\n{}",
+        crate::t!(
+            "cli-map-xdebug-ide-port",
+            port = yerd_core::php_xdebug::CLIENT_PORT.to_string()
+        )
     );
     Rendered::ok(out)
 }
@@ -1731,35 +2395,52 @@ fn select_routes<'a>(
 /// fields and renders as a single line. A service-managed path rule is suffixed
 /// `(managed by <service>)`.
 fn format_proxies(proxies: &[yerd_ipc::ProxyEntry], rules: &[yerd_ipc::ProxyRuleEntry]) -> String {
-    use std::fmt::Write as _;
     if proxies.is_empty() && rules.is_empty() {
-        return "no proxies configured".to_owned();
+        return crate::t!("cli-map-proxies-none");
     }
     let mut out = String::new();
     if !proxies.is_empty() {
-        out.push_str("Whole-host proxies:\n");
-        for p in proxies {
-            let scheme = if p.secure { "https" } else { "http" };
-            let _ = writeln!(out, "  {} ({scheme}) -> {}", p.name, p.target);
-            if !p.domains.is_empty() {
-                let _ = writeln!(out, "    domains: {}", format_proxy_domains(p));
-            }
-        }
+        write_whole_host_proxies(&mut out, proxies);
     }
     if !rules.is_empty() {
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str("Path rules:\n");
-        for r in rules {
-            let _ = write!(out, "  {} {} -> {}", r.site, r.prefix, r.target);
-            if let Some(service) = &r.managed_by {
-                let _ = write!(out, " (managed by {service})");
-            }
-            out.push('\n');
-        }
+        write_proxy_rules(&mut out, rules);
     }
     out.trim_end().to_owned()
+}
+
+fn write_whole_host_proxies(out: &mut String, proxies: &[yerd_ipc::ProxyEntry]) {
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "{}", crate::t!("cli-map-proxies-whole-host"));
+    for p in proxies {
+        let scheme = if p.secure { "https" } else { "http" };
+        let _ = writeln!(out, "  {} ({scheme}) -> {}", p.name, p.target);
+        if !p.domains.is_empty() {
+            let _ = writeln!(
+                out,
+                "    {}",
+                crate::t!("cli-map-proxies-domains", list = format_proxy_domains(p))
+            );
+        }
+    }
+}
+
+fn write_proxy_rules(out: &mut String, rules: &[yerd_ipc::ProxyRuleEntry]) {
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "{}", crate::t!("cli-map-proxies-path-rules"));
+    for r in rules {
+        let _ = write!(out, "  {} {} -> {}", r.site, r.prefix, r.target);
+        if let Some(service) = &r.managed_by {
+            let _ = write!(
+                out,
+                " {}",
+                crate::t!("cli-map-managed-by", service = service)
+            );
+        }
+        out.push('\n');
+    }
 }
 
 /// Comma-separated effective domain list for a proxy, with the primary marked -
@@ -1770,7 +2451,7 @@ fn format_proxy_domains(proxy: &yerd_ipc::ProxyEntry) -> String {
         .iter()
         .map(|d| {
             if proxy.primary_domain.as_ref() == Some(d) {
-                format!("{d} (primary)")
+                crate::t!("cli-map-primary-suffix", domain = d)
             } else {
                 d.clone()
             }
@@ -1821,11 +2502,11 @@ fn format_response_headers(
     let selected = select_response_headers(headers, filter);
     if selected.is_empty() {
         return match filter {
-            Some(site) => format!("no response headers configured for {site}"),
-            None => "no response headers configured".to_owned(),
+            Some(site) => crate::t!("cli-map-headers-none-for", site = site),
+            None => crate::t!("cli-map-headers-none"),
         };
     }
-    let mut out = String::from("Response headers:\n");
+    let mut out = format!("{}\n", crate::t!("cli-map-headers-title"));
     for h in selected {
         let _ = writeln!(out, "  {} {}: {}", h.site, h.name, h.value);
     }
@@ -1838,11 +2519,11 @@ fn format_routes(rules: &[yerd_ipc::RouteRuleEntry], filter: Option<&str>) -> St
     let selected = select_routes(rules, filter);
     if selected.is_empty() {
         return match filter {
-            Some(site) => format!("no routing rules configured for {site}"),
-            None => "no routing rules configured".to_owned(),
+            Some(site) => crate::t!("cli-map-routes-none-for", site = site),
+            None => crate::t!("cli-map-routes-none"),
         };
     }
-    let mut out = String::from("Routing rules:\n");
+    let mut out = format!("{}\n", crate::t!("cli-map-routes-title"));
     for r in selected {
         let _ = writeln!(out, "  {} {} -> {}", r.site, r.prefix, r.target);
     }
@@ -1866,70 +2547,236 @@ pub fn doctor_exit_code(resp: &Response) -> u8 {
     }
 }
 
+/// A cell of a tab-separated table. Column headers and status values stay
+/// English in every language so scripts can match on them; free text in a
+/// table still follows the user's language.
+macro_rules! en {
+    ($id:literal $(, $k:ident = $v:expr)* $(,)?) => {
+        yerd_i18n::tr!(yerd_core::Language::En, $id $(, $k = $v)*)
+    };
+}
+
+/// Renders `yerd db snapshot list`: an English tab-separated table (scripts can
+/// match it) with CREATED in UTC, then a translated keep-count footer.
+fn format_db_snapshots(snapshots: &[yerd_ipc::DbSnapshotSummary], keep: u32) -> String {
+    if snapshots.is_empty() {
+        return crate::t!("cli-map-no-snapshots");
+    }
+    let mut out = [
+        en!("cli-map-col-id"),
+        en!("cli-map-col-name"),
+        en!("cli-map-col-created"),
+        en!("cli-map-col-size"),
+    ]
+    .join("\t");
+    for snap in snapshots {
+        out.push('\n');
+        out.push_str(
+            &[
+                snap.id.clone(),
+                snap.name.clone().unwrap_or_else(|| "-".to_owned()),
+                yerd_services::snapshot::format_utc_display(snap.created_at),
+                fmt_bytes(snap.size_bytes),
+            ]
+            .join("\t"),
+        );
+    }
+    out.push_str("\n\n");
+    out.push_str(&crate::t!("cli-map-snapshot-keep", count = keep));
+    out
+}
+
 /// Renders the `yerd sites` table. The optional WORDPRESS and DOMAIN columns are
 /// added only when at least one listed site needs them, so the common case's
 /// table stays unchanged; full per-site domain lists live in `yerd domain list`.
 fn format_sites(sites: &[SiteEntry]) -> String {
     if sites.is_empty() {
-        return "no sites".to_owned();
+        return crate::t!("cli-map-sites-none");
     }
     let show_wordpress = sites.iter().any(|entry| entry.is_wordpress);
     let show_domain = sites
         .iter()
         .any(|e| e.primary_domain.is_some() || e.apex_shadowed_by.is_some());
-    let mut out = String::from("NAME\tKIND\tPHP\tSECURE\tSERVED\tDOCROOT\tFRONT-CTRL");
+    let mut columns = vec![
+        en!("cli-map-col-name"),
+        en!("cli-map-col-kind"),
+        en!("cli-map-col-php"),
+        en!("cli-map-col-secure"),
+        en!("cli-map-col-served"),
+        en!("cli-map-col-docroot"),
+        en!("cli-map-col-front-ctrl"),
+    ];
     if show_domain {
-        out.push_str("\tDOMAIN");
+        columns.push(en!("cli-map-col-domain"));
     }
     if show_wordpress {
-        out.push_str("\tWORDPRESS");
+        columns.push(en!("cli-map-col-wordpress"));
     }
+    let mut out = columns.join("\t");
     for entry in sites {
-        let s = &entry.site;
-        let kind = match s.kind() {
-            SiteKind::Parked => "parked",
-            SiteKind::Linked => "linked",
-        };
-        let served = if s.web_subpath().as_os_str().is_empty() {
-            "/".to_owned()
+        write_site_row(&mut out, entry, show_domain, show_wordpress);
+    }
+    out
+}
+
+fn write_site_row(out: &mut String, entry: &SiteEntry, show_domain: bool, show_wordpress: bool) {
+    let s = &entry.site;
+    let kind = match s.kind() {
+        SiteKind::Parked => en!("cli-map-site-parked"),
+        SiteKind::Linked => en!("cli-map-site-linked"),
+    };
+    let app = entry
+        .framework
+        .and_then(yerd_core::laravel_app::AppFramework::of);
+    let php = match app {
+        Some(framework) => framework.server_process_name().to_owned(),
+        None if entry.php_pinned => s.php().to_string(),
+        None => en!("cli-map-default-suffix", value = s.php().to_string()),
+    };
+    let _ = write!(
+        out,
+        "\n{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        s.name(),
+        kind,
+        php,
+        s.secure(),
+        site_served_column(entry, app.is_some()),
+        s.document_root().display(),
+        site_front_column(entry, app.is_some())
+    );
+    if show_domain {
+        let _ = write!(out, "\t{}", site_domain_column(entry));
+    }
+    if show_wordpress {
+        let wp = if entry.is_wordpress {
+            en!("cli-map-yes")
         } else {
-            s.web_subpath().display().to_string()
+            "-".to_owned()
         };
-        let front = if entry.uses_front_controller {
-            "index.php"
-        } else {
-            "direct"
-        };
+        let _ = write!(out, "\t{wp}");
+    }
+}
+
+fn site_served_column(entry: &SiteEntry, is_app: bool) -> String {
+    let subpath = entry.site.web_subpath();
+    if is_app {
+        "-".to_owned()
+    } else if subpath.as_os_str().is_empty() {
+        "/".to_owned()
+    } else {
+        subpath.display().to_string()
+    }
+}
+
+fn site_front_column(entry: &SiteEntry, is_app: bool) -> String {
+    if is_app {
+        "-".to_owned()
+    } else if entry.uses_front_controller {
+        "index.php".to_owned()
+    } else {
+        en!("cli-map-site-direct")
+    }
+}
+
+fn site_domain_column(entry: &SiteEntry) -> String {
+    match (&entry.primary_domain, &entry.apex_shadowed_by) {
+        (_, Some(by)) => crate::t!("cli-map-apex-shadowed-by", by = by),
+        (Some(p), None) => p.clone(),
+        (None, None) => "-".to_owned(),
+    }
+}
+
+/// Renders `yerd laravel-rust status`: the port, who runs the app, and the
+/// `trust_proxies` warning when `src/app.rs` lacks the call.
+fn format_laravel_rust_status(status: &yerd_ipc::LaravelRustStatus) -> String {
+    let mut out = format!(
+        "{}\n",
+        crate::t!(
+            "cli-map-laravel-rust-app-on",
+            site = status.site.as_str(),
+            port = status.port.to_string()
+        )
+    );
+    out.push_str(&app_runner_text(
+        status.managed,
+        yerd_core::laravel_rust::SERVER_PROCESS,
+        &format!("yerd laravel-rust off {}", status.site),
+        &status.manual_command,
+        &format!("yerd laravel-rust on {}", status.site),
+    ));
+    if let Some(snippet) = &status.trust_proxies_hint {
         let _ = write!(
             out,
-            "\n{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            s.name(),
-            kind,
-            s.php(),
-            s.secure(),
-            served,
-            s.document_root().display(),
-            front
+            "\n\nwarning: {}\n  {snippet}",
+            crate::t!("cli-map-laravel-rust-trust-proxies")
         );
-        if show_domain {
-            let domain = match (&entry.primary_domain, &entry.apex_shadowed_by) {
-                (_, Some(by)) => format!("apex shadowed by {by}"),
-                (Some(p), None) => p.clone(),
-                (None, None) => "-".to_owned(),
-            };
-            let _ = write!(out, "\t{domain}");
-        }
-        if show_wordpress {
-            let wp = if entry.is_wordpress { "yes" } else { "-" };
-            let _ = write!(out, "\t{wp}");
-        }
+    }
+    out
+}
+
+/// Who runs a Laravel Rust or Go app: Yerd on demand (`managed`), naming the
+/// process and the opt-out command, or the user, naming how to start it and
+/// the opt-in command.
+fn app_runner_text(
+    managed: bool,
+    process: &str,
+    off_command: &str,
+    manual_command: &str,
+    on_command: &str,
+) -> String {
+    if managed {
+        crate::t!(
+            "cli-map-app-managed",
+            process = process,
+            command = off_command
+        )
+    } else {
+        format!(
+            "{}\n  {manual_command}\n{}",
+            crate::t!("cli-map-app-unmanaged-start"),
+            crate::t!("cli-map-app-unmanaged-let", command = on_command)
+        )
+    }
+}
+
+/// Renders `yerd laravel-go status`: any Go problem first, then the port, who
+/// runs the app, and the `m.Proxies` warning when `bootstrap/app.go` lacks it.
+fn format_laravel_go_status(status: &yerd_ipc::LaravelGoStatus) -> String {
+    let mut out = format!(
+        "{}\n",
+        crate::t!(
+            "cli-map-laravel-go-app-on",
+            site = status.site.as_str(),
+            port = status.port.to_string()
+        )
+    );
+    if let Some(problem) = &status.go_problem {
+        let _ = writeln!(
+            out,
+            "{}\n",
+            crate::t!("cli-map-laravel-go-problem", problem = problem.as_str())
+        );
+    }
+    out.push_str(&app_runner_text(
+        status.managed,
+        yerd_core::laravel_app::AppFramework::Go.server_process_name(),
+        &format!("yerd laravel-go off {}", status.site),
+        &status.manual_command,
+        &format!("yerd laravel-go on {}", status.site),
+    ));
+    if let Some(snippet) = &status.trust_proxies_hint {
+        let _ = write!(
+            out,
+            "\n\nwarning: {}\n  {snippet}",
+            crate::t!("cli-map-laravel-go-trust-proxies")
+        );
     }
     out
 }
 
 fn format_parked(paths: &[String]) -> String {
     if paths.is_empty() {
-        return "no parked folders".to_owned();
+        return crate::t!("cli-map-parked-none");
     }
     paths.join("\n")
 }
@@ -1945,26 +2792,22 @@ fn format_parked(paths: &[String]) -> String {
 fn format_remote_setup(url: &str, script_sha256: &str, expires_in_secs: u64) -> String {
     let mins = expires_in_secs / 60;
     format!(
-        "Run this on the OTHER device (needs sudo, curl, and openssl):\n\
+        "{}\n\
          \n\
          \x20 curl -fsS --retry 3 -o yerd-setup.sh '{url}' && [ \"$(openssl dgst -sha256 -r yerd-setup.sh | cut -d' ' -f1)\" = \"{script_sha256}\" ] && sudo bash yerd-setup.sh\n\
          \n\
-         How it works: it downloads Yerd's self-contained installer over HTTP, checks\n\
-         its SHA-256 matches the one ON THIS SCREEN (the trust anchor), then runs it -\n\
-         installing the embedded CA (system store plus Firefox/Chromium/Brave on Linux)\n\
-         and pointing .test at this host. If the hash does not match, the '&&' chain\n\
-         stops before sudo runs. The code expires in {mins} minutes and is single-use.\n\
-         The hash is what makes this safe - do not skip it. To undo on the device\n\
-         later:  sudo bash yerd-setup.sh uninstall"
+         {}",
+        crate::t!("cli-map-remote-setup-intro"),
+        crate::t!("cli-map-remote-setup-how", minutes = mins)
     )
 }
 
-fn format_service_state(s: ServiceRunState) -> &'static str {
+fn format_service_state(s: ServiceRunState) -> String {
     match s {
-        ServiceRunState::Running => "running",
-        ServiceRunState::Stopped => "stopped",
-        ServiceRunState::Failed => "failed",
-        _ => "unknown",
+        ServiceRunState::Running => en!("cli-map-state-running"),
+        ServiceRunState::Stopped => en!("cli-map-state-stopped"),
+        ServiceRunState::Failed => en!("cli-map-state-failed"),
+        _ => en!("cli-map-unknown"),
     }
 }
 
@@ -1978,12 +2821,17 @@ fn flatten_cell(s: &str) -> String {
 /// Render `yerd mail list` - a tab-separated table of captured emails.
 fn format_mails(mails: &[yerd_ipc::MailSummary]) -> String {
     if mails.is_empty() {
-        return "no captured emails".to_owned();
+        return crate::t!("cli-map-mails-none");
     }
-    let mut out = String::from("ID\tFROM\tSUBJECT");
+    let mut out = [
+        en!("cli-map-col-id"),
+        en!("cli-map-col-from"),
+        en!("cli-map-col-subject"),
+    ]
+    .join("\t");
     for m in mails {
         let subject = if m.subject.is_empty() {
-            "(no subject)".to_owned()
+            crate::t!("cli-map-mail-no-subject")
         } else {
             flatten_cell(&m.subject)
         };
@@ -1995,30 +2843,45 @@ fn format_mails(mails: &[yerd_ipc::MailSummary]) -> String {
 /// Render `yerd mail show <id>` - headers followed by the text body (falling
 /// back to a note when only an HTML body is present).
 fn format_mail(mail: &yerd_ipc::MailDetail) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "From:    {}", mail.from);
-    let _ = writeln!(out, "To:      {}", mail.to.join(", "));
-    let _ = writeln!(out, "Subject: {}", mail.subject);
-    out.push('\n');
+    let mut out = aligned_rows(
+        &[
+            (crate::t!("cli-map-mail-from"), mail.from.clone()),
+            (crate::t!("cli-map-mail-to"), mail.to.join(", ")),
+            (crate::t!("cli-map-mail-subject"), mail.subject.clone()),
+        ],
+        1,
+    );
+    out.push_str("\n\n");
     match (&mail.text_body, &mail.html_body) {
         (Some(text), _) => out.push_str(text),
-        (None, Some(_)) => out.push_str("(HTML-only message - open it in the GUI viewer)"),
-        (None, None) => out.push_str("(empty message)"),
+        (None, Some(_)) => out.push_str(&crate::t!("cli-map-mail-html-only")),
+        (None, None) => out.push_str(&crate::t!("cli-map-mail-empty")),
     }
     out
 }
 
 fn format_services(services: &[ServiceStatus]) -> String {
     if services.is_empty() {
-        return "no services".to_owned();
+        return crate::t!("cli-map-services-none");
     }
-    let mut out = String::from("SERVICE\tSTATE\tPORT\tVERSION\tENABLED\tINSTALLED");
+    let mut out = [
+        en!("cli-map-col-service"),
+        en!("cli-map-col-state"),
+        en!("cli-map-col-port"),
+        en!("cli-map-col-version"),
+        en!("cli-map-col-enabled"),
+        en!("cli-map-col-installed"),
+        en!("cli-map-col-update"),
+    ]
+    .join("\t");
     for s in services {
         if s.installed_versions.is_empty() {
             let _ = write!(
                 out,
-                "\n{}\tnot installed\t-\t-\t{}\t-",
-                s.service, s.enabled
+                "\n{}\t{}\t-\t-\t{}\t-\t-",
+                s.service,
+                en!("cli-map-not-installed"),
+                s.enabled
             );
             continue;
         }
@@ -2029,65 +2892,163 @@ fn format_services(services: &[ServiceStatus]) -> String {
             .unwrap_or("-");
         let _ = write!(
             out,
-            "\n{}\t{}\t{}\t{}\t{}\t{}",
+            "\n{}\t{}\t{}\t{}\t{}\t{}\t{}",
             s.service,
             format_service_state(s.state),
             s.port,
             version,
             s.enabled,
-            s.installed_versions.join(",")
+            s.installed_versions.join(","),
+            s.update_available.as_deref().unwrap_or("-")
         );
     }
     out
+}
+
+/// The oldest version of a tool that counts when found on the user's `PATH`,
+/// mirroring the daemon's check (`yerdd::tools::go::MIN_VERSION`).
+fn tool_min_version(id: &str) -> Option<&'static str> {
+    (id == "go").then_some("1.27")
 }
 
 /// Render `yerd tools` as a tab-separated table (tool, status, commands, location).
 fn format_tools(tools: &[ToolStatus]) -> String {
     if tools.is_empty() {
-        return "no tools".to_owned();
+        return crate::t!("cli-map-tools-none");
     }
-    let mut out = String::from("TOOL\tSTATUS\tCOMMANDS\tLOCATION");
+    let mut out = [
+        en!("cli-map-col-tool"),
+        en!("cli-map-col-status"),
+        en!("cli-map-col-commands"),
+        en!("cli-map-col-location"),
+    ]
+    .join("\t");
     for t in tools {
-        let status = if t.installed {
-            t.version.as_deref().unwrap_or("installed")
-        } else if t.external {
-            t.version.as_deref().unwrap_or("external")
+        let base = tool_base_status(t);
+        let status = if t.installed && !t.components.is_empty() {
+            let parts: Vec<String> = t
+                .components
+                .iter()
+                .map(|c| format!("{} {}", c.name, c.version.as_deref().unwrap_or("-")))
+                .collect();
+            format!("{base} ({})", parts.join(", "))
         } else {
-            "not installed"
+            base
         };
         let location = t.external_path.as_deref().unwrap_or("-");
+        let commands = if t.binaries.is_empty() {
+            "-".to_owned()
+        } else {
+            t.binaries.join(",")
+        };
+        let _ = write!(out, "\n{}\t{}\t{}\t{}", t.id, status, commands, location);
+    }
+    out
+}
+
+/// `yerd tunnel status --qr`: the usual tunnel table, then each share's public
+/// URL with a QR code under it. `--json` and any other reply render as usual.
+#[must_use]
+pub fn render_tunnels_with_qr(resp: &Response, json: bool) -> Rendered {
+    let mut rendered = render(resp, json);
+    if let (false, Response::Tunnels { tunnels, .. }) = (json, resp) {
+        rendered.stdout.push_str(&format_tunnel_qrs(tunnels));
+    }
+    rendered
+}
+
+/// A QR code per share with a URL. A failed share is skipped: its URL is from
+/// the last run and leads nowhere, and the desktop app hides its code too.
+fn format_tunnel_qrs(tunnels: &[TunnelInfo]) -> String {
+    let mut out = String::new();
+    for t in tunnels {
+        if t.state == TunnelRunState::Failed {
+            continue;
+        }
+        let Some(url) = t.url.as_deref() else {
+            continue;
+        };
+        let Some(qr) = crate::qr::indented(url, 2) else {
+            continue;
+        };
         let _ = write!(
             out,
-            "\n{}\t{}\t{}\t{}",
-            t.id,
-            status,
-            t.binaries.join(","),
-            location
+            "\n\n{} ({}): {url}\n{qr}",
+            t.site,
+            t.provider.display_name()
         );
     }
     out
 }
 
+/// A tool's status cell before any component versions: its installed version,
+/// an external install, or a too-old copy found on `PATH`.
+fn tool_base_status(t: &ToolStatus) -> String {
+    if t.installed {
+        return t
+            .version
+            .clone()
+            .unwrap_or_else(|| en!("cli-map-tool-installed"));
+    }
+    if t.external {
+        return t.external_version.as_deref().map_or_else(
+            || en!("cli-map-tool-external"),
+            |v| en!("cli-map-tool-external-version", version = v),
+        );
+    }
+    if t.external_path.is_none() {
+        return en!("cli-map-not-installed");
+    }
+    let found = t.external_version.as_deref().map_or_else(
+        || en!("cli-map-tool-found"),
+        |v| en!("cli-map-tool-found-version", version = v),
+    );
+    match tool_min_version(&t.id) {
+        Some(min) => en!(
+            "cli-map-tool-not-installed-found-needs",
+            found = found,
+            min = min
+        ),
+        None => en!("cli-map-tool-not-installed-found", found = found),
+    }
+}
+
 fn format_tunnels(tunnels: &[TunnelInfo], cloudflared: &CloudflaredStatus) -> String {
     let cf = if cloudflared.installed {
         cloudflared.version.as_deref().map_or_else(
-            || "cloudflared: installed".to_owned(),
+            || format!("cloudflared: {}", crate::t!("cli-map-tool-installed")),
             |v| format!("cloudflared: {v}"),
         )
     } else {
-        "cloudflared: not installed (run `yerd install tool cloudflared`)".to_owned()
+        format!(
+            "cloudflared: {}",
+            crate::t!("cli-map-tunnels-cloudflared-missing")
+        )
     };
     if tunnels.is_empty() {
-        return format!("{cf}\nno active tunnels");
+        return format!("{cf}\n{}", crate::t!("cli-map-tunnels-none"));
     }
-    let mut out = format!("{cf}\n\nSITE\tPROVIDER\tSTATE\tURL");
+    let mut out = format!(
+        "{cf}\n\n{}",
+        [
+            en!("cli-map-col-site"),
+            en!("cli-map-col-provider"),
+            en!("cli-map-col-state"),
+            en!("cli-map-col-url"),
+        ]
+        .join("\t")
+    );
     for t in tunnels {
         let target = t.url.as_deref().or(t.hostname.as_deref()).unwrap_or("-");
-        let protected = if t.protected { "\t(password)" } else { "" };
-        let static_domain = if t.static_domain {
-            " (static domain)"
+        let protected = if t.protected {
+            format!("\t{}", en!("cli-map-tunnel-password"))
         } else {
-            ""
+            String::new()
+        };
+        let static_domain = if t.static_domain {
+            format!(" {}", en!("cli-map-tunnel-static-domain"))
+        } else {
+            String::new()
         };
         let _ = write!(
             out,
@@ -2113,51 +3074,22 @@ fn format_tunnel_providers(
     providers: &[yerd_ipc::TunnelProviderStatus],
     default_provider: yerd_core::tunnel_provider::TunnelProvider,
 ) -> String {
-    use yerd_core::tunnel_provider::{ProviderReadiness, TunnelProvider};
-    let mut out = String::from("PROVIDER\tSTATUS\tBINARY\tSETTINGS");
+    use yerd_core::tunnel_provider::ProviderReadiness;
+    let mut out = [
+        en!("cli-map-col-provider"),
+        en!("cli-map-col-status"),
+        en!("cli-map-col-binary"),
+        en!("cli-map-col-settings"),
+    ]
+    .join("\t");
     for p in providers {
         let status = match p.readiness {
-            ProviderReadiness::Ready => "ready",
-            ProviderReadiness::NeedsSetup => "needs setup",
-            ProviderReadiness::NotInstalled => "not installed",
+            ProviderReadiness::Ready => en!("cli-map-provider-ready"),
+            ProviderReadiness::NeedsSetup => en!("cli-map-provider-needs-setup"),
+            ProviderReadiness::NotInstalled => en!("cli-map-not-installed"),
         };
-        let bin_name = match p.provider {
-            TunnelProvider::Cloudflare => "cloudflared",
-            TunnelProvider::Ngrok => "ngrok",
-            TunnelProvider::Zrok => "zrok2",
-        };
-        let mut binary = match (&p.source, &p.version) {
-            (None, _) => "-".to_owned(),
-            (Some(_), Some(v)) => format!("{bin_name} {v}"),
-            (Some(_), None) => bin_name.to_owned(),
-        };
-        match (&p.source, &p.path) {
-            (Some(yerd_ipc::CloudflaredSource::System), Some(path)) => {
-                let _ = write!(binary, " (PATH {path})");
-            }
-            (Some(yerd_ipc::CloudflaredSource::System), None) => binary.push_str(" (PATH)"),
-            (Some(_), _) => binary.push_str(" (Yerd)"),
-            (None, _) => {}
-        }
-        if let Some(update) = &p.update_available {
-            let _ = write!(binary, " - update {update} in Tooling");
-        }
-        let settings = match p.provider {
-            TunnelProvider::Cloudflare if p.configured => "account connected".to_owned(),
-            TunnelProvider::Cloudflare => "no account".to_owned(),
-            TunnelProvider::Ngrok => {
-                let token = p
-                    .authtoken_hint
-                    .as_deref()
-                    .map_or_else(|| "no token".to_owned(), |h| format!("token {h}"));
-                match &p.domain {
-                    Some(domain) => format!("{token}, domain {domain}"),
-                    None => token,
-                }
-            }
-            TunnelProvider::Zrok if p.configured => "enabled".to_owned(),
-            TunnelProvider::Zrok => "not enabled".to_owned(),
-        };
+        let binary = provider_binary(p);
+        let settings = provider_settings(p);
         let _ = write!(
             out,
             "\n{}\t{status}\t{binary}\t{settings}",
@@ -2166,22 +3098,83 @@ fn format_tunnel_providers(
     }
     let _ = write!(
         out,
-        "\n\ndefault for new shares: {}",
-        default_provider.display_name()
+        "\n\n{}",
+        crate::t!(
+            "cli-map-provider-default",
+            provider = default_provider.display_name()
+        )
     );
     out
+}
+
+/// The provider's binary cell: name and version, where it was found, and any
+/// available update.
+fn provider_binary(p: &yerd_ipc::TunnelProviderStatus) -> String {
+    use yerd_core::tunnel_provider::TunnelProvider;
+    let bin_name = match p.provider {
+        TunnelProvider::Cloudflare => "cloudflared",
+        TunnelProvider::Ngrok => "ngrok",
+        TunnelProvider::Zrok => "zrok2",
+    };
+    let mut binary = match (&p.source, &p.version) {
+        (None, _) => "-".to_owned(),
+        (Some(_), Some(v)) => format!("{bin_name} {v}"),
+        (Some(_), None) => bin_name.to_owned(),
+    };
+    match (&p.source, &p.path) {
+        (Some(yerd_ipc::CloudflaredSource::System), Some(path)) => {
+            let _ = write!(binary, " (PATH {path})");
+        }
+        (Some(yerd_ipc::CloudflaredSource::System), None) => binary.push_str(" (PATH)"),
+        (Some(_), _) => binary.push_str(" (Yerd)"),
+        (None, _) => {}
+    }
+    if let Some(update) = &p.update_available {
+        let _ = write!(
+            binary,
+            " - {}",
+            crate::t!("cli-map-provider-update", version = update.as_str())
+        );
+    }
+    binary
+}
+
+fn provider_settings(p: &yerd_ipc::TunnelProviderStatus) -> String {
+    use yerd_core::tunnel_provider::TunnelProvider;
+    match p.provider {
+        TunnelProvider::Cloudflare if p.configured => {
+            crate::t!("cli-map-provider-account-connected")
+        }
+        TunnelProvider::Cloudflare => crate::t!("cli-map-provider-no-account"),
+        TunnelProvider::Ngrok => {
+            let token = p.authtoken_hint.as_deref().map_or_else(
+                || crate::t!("cli-map-provider-no-token"),
+                |h| crate::t!("cli-map-provider-token", hint = h),
+            );
+            match &p.domain {
+                Some(domain) => crate::t!(
+                    "cli-map-provider-token-domain",
+                    token = token,
+                    domain = domain.as_str()
+                ),
+                None => token,
+            }
+        }
+        TunnelProvider::Zrok if p.configured => crate::t!("cli-map-provider-enabled"),
+        TunnelProvider::Zrok => crate::t!("cli-map-provider-not-enabled"),
+    }
 }
 
 /// The human state label. Every reported failure is being retried: the daemon
 /// removes a quick share whose first start fails rather than reporting it, so a
 /// failed tunnel of either kind reads as retrying.
-fn tunnel_state_label(t: &TunnelInfo) -> &'static str {
+fn tunnel_state_label(t: &TunnelInfo) -> String {
     match t.state {
-        TunnelRunState::Running => "online",
-        TunnelRunState::Failed => "failed, retrying",
-        TunnelRunState::Connecting => "connecting",
-        TunnelRunState::Reconnecting => "reconnecting",
-        _ => "unknown",
+        TunnelRunState::Running => en!("cli-map-tunnel-online"),
+        TunnelRunState::Failed => en!("cli-map-tunnel-retrying"),
+        TunnelRunState::Connecting => en!("cli-map-tunnel-connecting"),
+        TunnelRunState::Reconnecting => en!("cli-map-tunnel-reconnecting"),
+        _ => en!("cli-map-unknown"),
     }
 }
 
@@ -2191,21 +3184,34 @@ fn format_named_tunnels(
     zone: Option<&str>,
 ) -> String {
     let mut out = if tunnels.is_empty() {
-        "no named tunnels".to_owned()
+        crate::t!("cli-map-named-tunnels-none")
     } else {
-        let mut s = String::from("NAME\tUUID");
+        let mut s = [en!("cli-map-col-name"), "UUID".to_owned()].join("\t");
         for t in tunnels {
             let _ = write!(s, "\n{}\t{}", t.name, t.uuid);
         }
         s
     };
     if let Some(zone) = zone {
-        let _ = write!(out, "\n\nauthorized domain: {zone}");
+        let _ = write!(
+            out,
+            "\n\n{}",
+            crate::t!("cli-map-named-tunnels-zone", zone = zone)
+        );
     }
     if !sites.is_empty() {
-        out.push_str("\n\nEXPOSED SITE\tHOSTNAME");
+        let _ = write!(
+            out,
+            "\n\n{}\t{}",
+            en!("cli-map-col-exposed-site"),
+            en!("cli-map-col-hostname")
+        );
         for s in sites {
-            let protected = if s.protected { "\t(password)" } else { "" };
+            let protected = if s.protected {
+                format!("\t{}", en!("cli-map-tunnel-password"))
+            } else {
+                String::new()
+            };
             let _ = write!(out, "\n{}\t{}{}", s.site, s.hostname, protected);
         }
     }
@@ -2214,9 +3220,14 @@ fn format_named_tunnels(
 
 fn format_available_services(services: &[ServiceAvailability]) -> String {
     if services.is_empty() {
-        return "no services available".to_owned();
+        return crate::t!("cli-map-services-none-available");
     }
-    let mut out = String::from("SERVICE\tAVAILABLE\tINSTALLED");
+    let mut out = [
+        en!("cli-map-col-service"),
+        en!("cli-map-col-available"),
+        en!("cli-map-col-installed"),
+    ]
+    .join("\t");
     for s in services {
         let available = if s.available.is_empty() {
             "-".to_owned()
@@ -2245,72 +3256,102 @@ fn format_php_versions(
     directives: &std::collections::BTreeMap<PhpVersion, std::collections::BTreeMap<String, String>>,
     pool: &std::collections::BTreeMap<PhpVersion, std::collections::BTreeMap<String, String>>,
 ) -> String {
-    let versions = if installed.is_empty() {
-        format!("no PHP versions installed (default: {default}) - `yerd install php {default}`")
+    let mut out = if installed.is_empty() {
+        crate::t!("cli-map-php-none-installed", default = default.to_string())
     } else {
         installed
             .iter()
-            .map(|v| {
-                let mut line = if *v == default {
-                    format!("{v} (default)")
-                } else {
-                    v.to_string()
-                };
-                if let Some(u) = updates.iter().find(|u| u.version == *v) {
-                    let _ = write!(line, " - update available: {} → {}", u.installed, u.latest);
-                }
-                line
-            })
+            .map(|v| php_version_line(*v, default, updates))
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let mut out = versions;
     if !settings.is_empty() {
-        out.push_str("\n\nsettings:");
+        let _ = write!(out, "\n\n{}", crate::t!("cli-map-php-settings"));
         for (k, v) in settings {
             let _ = write!(out, "\n  {k} = {v}");
         }
     }
     for v in installed {
-        let overrides = version_settings.get(v);
-        let dirs = directives.get(v);
         let _ = write!(out, "\n\nPHP {v}:");
-        if let Some(map) = overrides {
-            for (k, val) in map {
-                let _ = write!(
-                    out,
-                    "\n  {k} = {val}  (overrides {})",
-                    global_of(settings, k)
-                );
-            }
-        }
-        if let Some(map) = dirs {
-            for (k, val) in map {
-                let _ = write!(out, "\n  {k} = {val}");
-            }
-        }
-        let default = yerd_core::php_pool::DEFAULT_MAX_CHILDREN;
-        match yerd_core::php_pool::override_max_children(pool.get(v)) {
-            Some(n) => {
-                let _ = write!(
-                    out,
-                    "\n  pm.max_children = {n}  (overrides default {default})"
-                );
-            }
-            None => {
-                let _ = write!(out, "\n  pm.max_children = {default}  (default)");
-            }
-        }
+        write_php_version_config(
+            &mut out,
+            settings,
+            version_settings.get(v),
+            directives.get(v),
+            pool.get(v),
+        );
     }
     out
+}
+
+fn php_version_line(v: PhpVersion, default: PhpVersion, updates: &[yerd_ipc::PhpUpdate]) -> String {
+    let mut line = if v == default {
+        crate::t!("cli-map-default-suffix", value = v.to_string())
+    } else {
+        v.to_string()
+    };
+    if let Some(u) = updates.iter().find(|u| u.version == v) {
+        let _ = write!(
+            line,
+            " - {}",
+            crate::t!(
+                "cli-map-php-update-available",
+                installed = u.installed.clone(),
+                latest = u.latest.clone()
+            )
+        );
+    }
+    line
+}
+
+/// One installed version's block: its overrides of the global settings, its
+/// directives, and its effective `pm.max_children`.
+fn write_php_version_config(
+    out: &mut String,
+    settings: &std::collections::BTreeMap<String, String>,
+    overrides: Option<&std::collections::BTreeMap<String, String>>,
+    dirs: Option<&std::collections::BTreeMap<String, String>>,
+    pool: Option<&std::collections::BTreeMap<String, String>>,
+) {
+    for (k, val) in overrides.into_iter().flatten() {
+        let _ = write!(
+            out,
+            "\n  {k} = {val}  {}",
+            crate::t!("cli-map-php-overrides", value = global_of(settings, k))
+        );
+    }
+    for (k, val) in dirs.into_iter().flatten() {
+        let _ = write!(out, "\n  {k} = {val}");
+    }
+    let default = yerd_core::php_pool::DEFAULT_MAX_CHILDREN;
+    match yerd_core::php_pool::override_max_children(pool) {
+        Some(n) => {
+            let _ = write!(
+                out,
+                "\n  pm.max_children = {n}  {}",
+                crate::t!(
+                    "cli-map-php-overrides-default",
+                    default = default.to_string()
+                )
+            );
+        }
+        None => {
+            let _ = write!(
+                out,
+                "\n  pm.max_children = {default}  {}",
+                crate::t!("cli-map-default-tag")
+            );
+        }
+    }
 }
 
 /// The global value a per-version override shadows, for display; "PHP default"
 /// when the setting isn't set globally.
 fn global_of(settings: &std::collections::BTreeMap<String, String>, key: &str) -> String {
-    settings
-        .get(key)
-        .map_or_else(|| "PHP default".to_owned(), |v| format!("global {v}"))
+    settings.get(key).map_or_else(
+        || crate::t!("cli-map-php-default"),
+        |v| crate::t!("cli-map-php-global", value = v),
+    )
 }
 
 /// Render the installable versions, tagging the ones already installed. Legacy
@@ -2322,11 +3363,11 @@ fn format_available_php(
     legacy: &[PhpVersion],
 ) -> String {
     if available.is_empty() && legacy.is_empty() {
-        return "no installable PHP versions found for this platform".to_owned();
+        return crate::t!("cli-map-php-none-available");
     }
     let tag = |v: &PhpVersion| {
         if installed.contains(v) {
-            format!("{v} (installed)")
+            crate::t!("cli-map-installed-suffix", value = v.to_string())
         } else {
             v.to_string()
         }
@@ -2336,7 +3377,7 @@ fn format_available_php(
         if !out.is_empty() {
             out.push_str("\n\n");
         }
-        out.push_str("Legacy (out of support - no coverage, no dumps, cannot be default):\n");
+        let _ = writeln!(out, "{}", crate::t!("cli-map-php-legacy-heading"));
         out.push_str(&legacy.iter().map(&tag).collect::<Vec<_>>().join("\n"));
     }
     out
@@ -2349,7 +3390,7 @@ fn format_php_extensions(
 ) -> String {
     use std::fmt::Write as _;
     if by_version.is_empty() {
-        return "no custom PHP extensions registered".to_owned();
+        return crate::t!("cli-map-php-ext-none");
     }
     let mut out = String::new();
     for (v, exts) in by_version {
@@ -2360,7 +3401,11 @@ fn format_php_extensions(
             } else {
                 "extension"
             };
-            let missing = if e.present { "" } else { "  (missing!)" };
+            let missing = if e.present {
+                String::new()
+            } else {
+                format!("  {}", crate::t!("cli-map-php-ext-missing"))
+            };
             let _ = writeln!(out, "  {} [{kind}] {}{missing}", e.name, e.path);
         }
     }
@@ -2368,118 +3413,201 @@ fn format_php_extensions(
 }
 
 /// Render a [`StatusReport`] as a human-readable block.
+#[allow(clippy::too_many_lines)]
 fn format_status(r: &StatusReport) -> String {
     use std::fmt::Write;
+    let daemon = crate::t!("cli-map-status-label-daemon");
+    let version_label = crate::t!("cli-map-status-label-version");
+    let tld = crate::t!("cli-map-status-label-tld");
+    let http = crate::t!("cli-map-status-label-http");
+    let https = crate::t!("cli-map-status-label-https");
+    let ports = crate::t!("cli-map-status-label-ports");
+    let dns = crate::t!("cli-map-status-label-dns");
+    let ca = crate::t!("cli-map-status-label-ca");
+    let resolver = crate::t!("cli-map-status-label-resolver");
+    let load = crate::t!("cli-map-status-label-load");
+    let sites = crate::t!("cli-map-status-label-sites");
+    let php = crate::t!("cli-map-status-label-php");
+    let width = [
+        &daemon,
+        &version_label,
+        &tld,
+        &http,
+        &https,
+        &ports,
+        &dns,
+        &ca,
+        &resolver,
+        &load,
+        &sites,
+        &php,
+    ]
+    .iter()
+    .map(|l| column_width(l))
+    .max()
+    .unwrap_or(0)
+        + 2;
+    let row = |label: &str, value: &str| format!("{}{value}", padded_cell(label, width));
     let mut s = String::new();
     let rss = r
         .daemon_rss_bytes
         .map(|b| format!(", rss {}", fmt_bytes(b)))
         .unwrap_or_default();
-    let _ = writeln!(
-        s,
-        "daemon    running (pid {}, up {}{})",
-        r.daemon_pid,
-        fmt_duration(r.uptime_secs),
-        rss
+    let running = crate::t!(
+        "cli-map-status-daemon-running",
+        pid = r.daemon_pid.to_string(),
+        uptime = fmt_duration(r.uptime_secs),
+        rss = rss
     );
+    let _ = writeln!(s, "{}", row(&daemon, &running));
     let version = if r.daemon_version.is_empty() {
-        "unknown"
+        crate::t!("cli-map-unknown")
     } else {
-        &r.daemon_version
+        r.daemon_version.clone()
     };
-    let _ = writeln!(s, "version   {version}");
-    let _ = writeln!(s, "tld       .{}", r.tld);
+    let _ = writeln!(s, "{}", row(&version_label, &version));
+    let _ = writeln!(s, "{}", row(&tld, &format!(".{}", r.tld)));
     let redirected = r.port_redirect == Some(true);
     if let Some(u) = r.web_unbound {
         let _ = writeln!(
             s,
-            "http      not serving - couldn't bind {} (run `yerd doctor`)",
-            u.http
+            "{}",
+            row(
+                &http,
+                &crate::t!("cli-map-status-http-unbound", port = u.http.to_string())
+            )
         );
-        let _ = writeln!(s, "https     not serving - couldn't bind {}", u.https);
+        let _ = writeln!(
+            s,
+            "{}",
+            row(
+                &https,
+                &crate::t!("cli-map-status-https-unbound", port = u.https.to_string())
+            )
+        );
     } else {
-        let _ = writeln!(s, "http      {}", fmt_port(r.http, redirected));
-        let _ = writeln!(s, "https     {}", fmt_port(r.https, redirected));
+        let _ = writeln!(s, "{}", row(&http, &fmt_port(r.http, redirected)));
+        let _ = writeln!(s, "{}", row(&https, &fmt_port(r.https, redirected)));
     }
     if r.foreign_web_listener == Some(true) {
         let _ = writeln!(
             s,
-            "ports     conflict: another process is using 80/443 (run `yerd doctor`)"
+            "{}",
+            row(&ports, &crate::t!("cli-map-status-ports-conflict"))
         );
     }
     if let Some(line) = redirect_stale_line(r) {
-        let _ = writeln!(s, "{line}");
+        let _ = writeln!(s, "{}", row(&ports, &line));
     }
     if let Some(port) = r.dns_unbound {
         let _ = writeln!(
             s,
-            "dns       not resolving - couldn't bind port {port} (run `yerd doctor`)"
+            "{}",
+            row(
+                &dns,
+                &crate::t!("cli-map-status-dns-unbound", port = port.to_string())
+            )
         );
     } else {
-        let _ = writeln!(s, "dns       {}", r.dns_addr);
+        let _ = writeln!(s, "{}", row(&dns, &r.dns_addr.to_string()));
     }
     let _ = writeln!(
         s,
-        "ca        trusted: {}  ({})",
-        fmt_tristate(r.ca.trusted_system),
-        r.ca.path.display()
+        "{}",
+        row(
+            &ca,
+            &crate::t!(
+                "cli-map-status-ca-trusted",
+                trusted = fmt_tristate(r.ca.trusted_system),
+                path = r.ca.path.display().to_string()
+            )
+        )
     );
     let _ = writeln!(
         s,
-        "resolver  installed: {}",
-        fmt_tristate(r.resolver_installed)
+        "{}",
+        row(
+            &resolver,
+            &crate::t!(
+                "cli-map-status-resolver-installed",
+                installed = fmt_tristate(r.resolver_installed)
+            )
+        )
     );
-    if r.resolver_installed == Some(false) && r.web_unbound.is_none() {
-        let port = if r.http.bound == 80 {
-            String::new()
-        } else {
-            format!(":{}", r.http.bound)
-        };
-        let _ = writeln!(
-            s,
-            "          → not installed: reach sites at http://localhost{port}/~<name>.{}",
-            r.tld
-        );
+    if let Some(hint) = resolver_hint(r) {
+        let _ = writeln!(s, "{}", row("", &format!("→ {hint}")));
     }
     if let Some([one, five, fifteen]) = r.load_avg {
         let _ = writeln!(
             s,
-            "load      {} {} {}",
-            fmt_centi(one),
-            fmt_centi(five),
-            fmt_centi(fifteen)
+            "{}",
+            row(
+                &load,
+                &format!(
+                    "{} {} {}",
+                    fmt_centi(one),
+                    fmt_centi(five),
+                    fmt_centi(fifteen)
+                )
+            )
         );
     }
     let _ = writeln!(
         s,
-        "sites     {} parked, {} linked, {} secured",
-        r.sites.parked, r.sites.linked, r.sites.secured
+        "{}",
+        row(
+            &sites,
+            &crate::t!(
+                "cli-map-status-sites",
+                parked = r.sites.parked,
+                linked = r.sites.linked,
+                secured = r.sites.secured
+            )
+        )
     );
 
     if r.php.is_empty() {
-        let _ = write!(s, "\nphp       none installed");
+        let _ = write!(s, "\n{}", row(&php, &crate::t!("cli-map-status-php-none")));
         return s;
     }
-    let _ = write!(s, "\nphp");
+    let _ = write!(s, "\n{php}");
     for p in &r.php {
         let _ = write!(s, "{}", format_php_pool_line(p, r.default_php));
     }
     s
 }
 
+/// The hint to install the resolver, shown when it is missing and the web
+/// listeners are bound.
+fn resolver_hint(r: &StatusReport) -> Option<String> {
+    if r.resolver_installed != Some(false) || r.web_unbound.is_some() {
+        return None;
+    }
+    let port = if r.http.bound == 80 {
+        String::new()
+    } else {
+        format!(":{}", r.http.bound)
+    };
+    Some(crate::t!(
+        "cli-map-status-resolver-hint",
+        port = port,
+        tld = r.tld.as_str()
+    ))
+}
+
 /// Render one PHP pool's status line (leading `"\n  "`), used by [`format_status`].
 fn format_php_pool_line(p: &PhpPoolStatus, default_php: PhpVersion) -> String {
     use std::fmt::Write;
     let default = if p.version == default_php {
-        " (default)"
+        format!(" {}", crate::t!("cli-map-default-tag"))
     } else {
-        ""
+        String::new()
     };
     let state = match p.state {
-        PoolRunState::Running => "running",
-        PoolRunState::Stopped => "stopped",
-        PoolRunState::Failed => "failed",
-        _ => "?",
+        PoolRunState::Running => crate::t!("cli-map-state-running"),
+        PoolRunState::Stopped => crate::t!("cli-map-state-stopped"),
+        PoolRunState::Failed => crate::t!("cli-map-state-failed"),
+        _ => "?".to_owned(),
     };
     let mut line = format!("\n  {}{default}  {state}", p.version);
     if let Some(pid) = p.pid {
@@ -2501,7 +3629,7 @@ fn format_php_pool_line(p: &PhpPoolStatus, default_php: PhpVersion) -> String {
 fn format_doctor(items: &[Diagnosis]) -> String {
     use std::fmt::Write;
     if items.is_empty() {
-        return "no findings".to_owned();
+        return crate::t!("cli-map-doctor-no-findings");
     }
     let mut s = String::new();
     for (i, d) in items.iter().enumerate() {
@@ -2524,16 +3652,16 @@ fn format_fix(report: &FixReport) -> String {
     use std::fmt::Write;
     let mut s = String::new();
     if report.performed.is_empty() {
-        s.push_str("no automatic fixes were applicable");
+        s.push_str(&crate::t!("cli-map-doctor-no-fixes"));
     } else {
-        s.push_str("applied fixes:");
+        s.push_str(&crate::t!("cli-map-doctor-applied-fixes"));
         for f in &report.performed {
             let mark = if f.ok { "✓" } else { "✗" };
             let _ = write!(s, "\n  {mark} {}", f.message);
         }
     }
     if !report.manual.is_empty() {
-        s.push_str("\n\nstill needs attention:");
+        let _ = write!(s, "\n\n{}", crate::t!("cli-map-doctor-needs-attention"));
         for d in &report.manual {
             let _ = write!(s, "\n  {} {}", severity_mark(d.severity), d.title);
             if let Some(remedy) = &d.remedy {
@@ -2555,41 +3683,38 @@ fn severity_mark(sev: Severity) -> &'static str {
 
 fn fmt_port(p: PortStatus, redirected: bool) -> String {
     if p.fell_back {
-        let tag = if redirected { "redirected" } else { "fallback" };
+        let tag = if redirected {
+            crate::t!("cli-map-port-redirected")
+        } else {
+            crate::t!("cli-map-port-fallback")
+        };
         format!("{} → {} ({tag})", p.requested, p.bound)
     } else {
         p.bound.to_string()
     }
 }
 
-fn fmt_tristate(b: Option<bool>) -> &'static str {
+fn fmt_tristate(b: Option<bool>) -> String {
     match b {
-        Some(true) => "yes",
-        Some(false) => "no",
-        None => "unknown",
+        Some(true) => crate::t!("cli-map-yes"),
+        Some(false) => crate::t!("cli-map-no"),
+        None => crate::t!("cli-map-unknown"),
     }
 }
 
-/// A `ports` status line when an installed macOS port forwarder targets a port the
-/// daemon is no longer serving. The host (loopback) case takes precedence and
-/// names both elevate commands; a LAN-only mismatch (host fine) names the LAN
-/// step. `None` when nothing is stale. Mirrors the doctor's stale findings.
+/// The `ports` status message when an installed macOS port forwarder targets a
+/// port the daemon is no longer serving. The host (loopback) case takes
+/// precedence and names both elevate commands; a LAN-only mismatch (host fine)
+/// names the LAN step. `None` when nothing is stale. Mirrors the doctor's stale
+/// findings.
 fn redirect_stale_line(r: &StatusReport) -> Option<String> {
     let mismatched =
         |t: yerd_ipc::PortRedirectTargets| t.http != r.http.bound || t.https != r.https.bound;
     if r.port_redirect_targets.is_some_and(mismatched) {
-        return Some(
-            "ports     stale redirect: forwarder targets a dead port (run `sudo yerd elevate ports`, \
-             then `sudo yerd elevate lan` if LAN is on; see `yerd doctor`)"
-                .to_owned(),
-        );
+        return Some(crate::t!("cli-map-status-stale-redirect"));
     }
     if r.lan_enabled && r.lan_redirect_targets.is_some_and(mismatched) {
-        return Some(
-            "ports     stale LAN redirect: other devices reach a dead port (run \
-             `sudo yerd elevate lan`; see `yerd doctor`)"
-                .to_owned(),
-        );
+        return Some(crate::t!("cli-map-status-stale-lan-redirect"));
     }
     None
 }
@@ -2636,6 +3761,41 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use yerd_ipc::ErrorCode;
+
+    #[test]
+    fn license_notice_is_only_shown_for_mongodb_installs() {
+        use clap::Parser as _;
+        let notice = Some(yerd_services::mongodb::MONGODB_LICENSE_NOTICE_ID);
+        for (args, want) in [
+            (
+                vec!["yerd", "service", "install", "mongodb", "8.0.38"],
+                notice,
+            ),
+            (
+                vec!["yerd", "service", "change-version", "mongodb", "7.0.48"],
+                notice,
+            ),
+            (vec!["yerd", "service", "add", "--type", "mongodb"], notice),
+            (vec!["yerd", "service", "update", "mongodb"], notice),
+            (vec!["yerd", "service", "update", "redis"], None),
+            (vec!["yerd", "service", "install", "mysql", "8.4"], None),
+            (
+                vec!["yerd", "service", "change-version", "mysql", "9.1"],
+                None,
+            ),
+            (vec!["yerd", "service", "add", "--type", "mysql"], None),
+            (
+                vec![
+                    "yerd", "service", "add", "--type", "reverb", "--site", "blog",
+                ],
+                None,
+            ),
+            (vec!["yerd", "service", "start", "mongodb"], None),
+        ] {
+            let cli = crate::cli::Cli::try_parse_from(&args).unwrap();
+            assert_eq!(license_notice_id(&cli.command), want, "{args:?}");
+        }
+    }
 
     #[test]
     fn format_tunnels_renders_each_run_state() {
@@ -2930,6 +4090,41 @@ mod tests {
             hostname: None,
             ..tunnel_info(yerd_ipc::TunnelKind::Quick, TunnelRunState::Running)
         }
+    }
+
+    #[test]
+    fn tunnel_status_qr_appends_a_code_per_share_url() {
+        let mut live = share("app", TunnelProvider::Cloudflare);
+        live.url = Some("https://abc.trycloudflare.com".into());
+        let pending = share("blog", TunnelProvider::Ngrok);
+        let mut failed = share("shop", TunnelProvider::Cloudflare);
+        failed.url = Some("https://stale.trycloudflare.com".into());
+        failed.state = TunnelRunState::Failed;
+        let resp = Response::Tunnels {
+            tunnels: vec![live, pending, failed],
+            cloudflared: installed_cloudflared(),
+        };
+        let plain = render(&resp, false).stdout;
+        let with_qr = render_tunnels_with_qr(&resp, false).stdout;
+        assert!(with_qr.starts_with(&plain));
+        let extra = &with_qr[plain.len()..];
+        assert!(
+            extra.contains("app (Cloudflare): https://abc.trycloudflare.com\n"),
+            "{extra}"
+        );
+        assert!(
+            !extra.contains("blog"),
+            "a share without a URL gets no code"
+        );
+        assert!(
+            !extra.contains("stale"),
+            "a failed share's stale URL gets no code"
+        );
+        assert!(extra.contains('\u{2588}'));
+        assert_eq!(
+            render_tunnels_with_qr(&resp, true).stdout,
+            render(&resp, true).stdout
+        );
     }
 
     #[test]
@@ -3403,9 +4598,61 @@ mod tests {
             Request::Status
         );
         assert_eq!(
+            to_request(&Command::Lan {
+                action: LanAction::Open {
+                    site: "shop".into()
+                }
+            })
+            .unwrap(),
+            Request::SetSiteLan {
+                site: "shop".into(),
+                open: true
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Lan {
+                action: LanAction::Close {
+                    site: "shop".into()
+                }
+            })
+            .unwrap(),
+            Request::SetSiteLan {
+                site: "shop".into(),
+                open: false
+            }
+        );
+        assert_eq!(
             to_request(&Command::RemoteSetup).unwrap(),
             Request::MintRemoteSetupCode
         );
+    }
+
+    #[test]
+    fn language_maps_to_set_language_only_with_an_argument() {
+        use crate::cli::LanguageArg;
+        for (arg, expected) in [
+            (LanguageArg::En, yerd_core::Language::En),
+            (LanguageArg::Fr, yerd_core::Language::Fr),
+            (LanguageArg::Es, yerd_core::Language::Es),
+            (LanguageArg::Nl, yerd_core::Language::Nl),
+            (LanguageArg::De, yerd_core::Language::De),
+            (LanguageArg::Zh, yerd_core::Language::Zh),
+        ] {
+            let want = Request::SetLanguage { language: expected };
+            assert_eq!(language_request(Some(arg)), Some(want.clone()));
+            assert_eq!(
+                to_request(&Command::Language {
+                    language: Some(arg)
+                })
+                .unwrap(),
+                want
+            );
+        }
+        assert_eq!(language_request(None), None);
+        assert!(matches!(
+            to_request(&Command::Language { language: None }),
+            Err(ClientError::Usage(_))
+        ));
     }
 
     #[test]
@@ -3479,6 +4726,7 @@ mod tests {
         );
         assert_eq!(
             to_request(&Command::Use {
+                default: false,
                 first: "foo".into(),
                 version: Some("8.4".into())
             })
@@ -3490,6 +4738,7 @@ mod tests {
         );
         assert_eq!(
             to_request(&Command::Use {
+                default: false,
                 first: "8.5".into(),
                 version: None
             })
@@ -3497,6 +4746,15 @@ mod tests {
             Request::SetDefaultPhp {
                 version: PhpVersion::new(8, 5)
             }
+        );
+        assert_eq!(
+            to_request(&Command::Use {
+                first: "foo".into(),
+                version: None,
+                default: true,
+            })
+            .unwrap(),
+            Request::ClearPhp { name: "foo".into() }
         );
         assert_eq!(
             to_request(&Command::Set {
@@ -3810,6 +5068,7 @@ mod tests {
     #[test]
     fn rejects_bad_version_and_name_before_connect() {
         match to_request(&Command::Use {
+            default: false,
             first: "foo".into(),
             version: Some("not-a-version".into()),
         }) {
@@ -3817,6 +5076,7 @@ mod tests {
             other => panic!("expected Usage error, got {other:?}"),
         }
         match to_request(&Command::Use {
+            default: false,
             first: "not-a-version".into(),
             version: None,
         }) {
@@ -4066,6 +5326,26 @@ mod tests {
     }
 
     #[test]
+    fn renders_update_status_unverified_source() {
+        let resp = Response::UpdateStatus {
+            current: "2.0.0".into(),
+            latest_stable: Some("2.0.5".into()),
+            latest_edge: None,
+            channel: Channel::Stable,
+            available: true,
+            target: Some("2.0.5".into()),
+            ahead_of_stable: false,
+            source: UpdateSource::Unverified,
+            checked_at_epoch: None,
+        };
+        let out = render(&resp, false).stdout;
+        assert!(
+            out.contains("Source:        cached (the update manifest failed its signature check"),
+            "{out}"
+        );
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn renders_human_responses_and_exit_codes() {
         assert_eq!(render(&Response::Pong, false).stdout, "pong");
@@ -4088,6 +5368,10 @@ mod tests {
                         external: false,
                         external_path: None,
                         update_available: None,
+                        components: Vec::new(),
+                        external_version: None,
+                        web_tool: None,
+                        default_toolchain: None,
                     },
                     ToolStatus {
                         id: "bun".into(),
@@ -4098,6 +5382,89 @@ mod tests {
                         external: true,
                         external_path: Some("/opt/homebrew/bin/bun".into()),
                         update_available: None,
+                        components: Vec::new(),
+                        external_version: None,
+                        web_tool: None,
+                        default_toolchain: None,
+                    },
+                    ToolStatus {
+                        id: "rustup".into(),
+                        display_name: "rustup".into(),
+                        installed: true,
+                        version: Some("1.29.0".into()),
+                        binaries: vec!["rustup".into(), "cargo".into(), "rustc".into()],
+                        external: false,
+                        external_path: None,
+                        update_available: None,
+                        components: vec![
+                            yerd_ipc::ToolComponent {
+                                name: "cargo".into(),
+                                version: Some("1.96.0".into()),
+                            },
+                            yerd_ipc::ToolComponent {
+                                name: "rustc".into(),
+                                version: None,
+                            },
+                        ],
+                        external_version: None,
+                        web_tool: None,
+                        default_toolchain: None,
+                    },
+                    ToolStatus {
+                        id: "go".into(),
+                        display_name: "Go".into(),
+                        installed: false,
+                        version: None,
+                        binaries: vec!["go".into(), "gofmt".into()],
+                        external: true,
+                        external_path: Some("/usr/local/go/bin/go".into()),
+                        update_available: None,
+                        components: Vec::new(),
+                        external_version: Some("1.27.4".into()),
+                        web_tool: None,
+                        default_toolchain: None,
+                    },
+                    ToolStatus {
+                        id: "go".into(),
+                        display_name: "Go".into(),
+                        installed: false,
+                        version: None,
+                        binaries: vec!["go".into(), "gofmt".into()],
+                        external: false,
+                        external_path: Some("/opt/go/bin/go".into()),
+                        update_available: None,
+                        components: Vec::new(),
+                        external_version: Some("1.26.1".into()),
+                        web_tool: None,
+                        default_toolchain: None,
+                    },
+                    ToolStatus {
+                        id: "go".into(),
+                        display_name: "Go".into(),
+                        installed: false,
+                        version: None,
+                        binaries: vec!["go".into(), "gofmt".into()],
+                        external: false,
+                        external_path: Some("/srv/go/bin/go".into()),
+                        update_available: None,
+                        components: Vec::new(),
+                        external_version: None,
+                        web_tool: None,
+                        default_toolchain: None,
+                    },
+                    ToolStatus {
+                        id: "laravel-cli".into(),
+                        display_name: "Laravel CLI".into(),
+                        installed: true,
+                        version: Some("0.5.0".into()),
+                        binaries: Vec::new(),
+                        external: false,
+                        external_path: None,
+                        update_available: None,
+                        components: Vec::new(),
+                        external_version: None,
+                        web_tool: None,
+                        default_toolchain: None,
                     },
                 ],
             },
@@ -4108,12 +5475,30 @@ mod tests {
         assert!(tools.stdout.contains("npm"));
         assert!(tools.stdout.contains("external"));
         assert!(tools.stdout.contains("/opt/homebrew/bin/bun"));
+        assert!(tools
+            .stdout
+            .contains("rustup\t1.29.0 (cargo 1.96.0, rustc -)\trustup,cargo,rustc\t-"));
+        assert!(tools.stdout.contains("node\tv24.17.0\tnode,npm,npx\t-"));
+        assert!(tools
+            .stdout
+            .contains("bun\texternal\tbun,bunx\t/opt/homebrew/bin/bun\n"));
+        assert!(tools
+            .stdout
+            .contains("go\texternal 1.27.4\tgo,gofmt\t/usr/local/go/bin/go"));
+        assert!(tools
+            .stdout
+            .contains("go\tnot installed (found 1.26.1, needs 1.27+)\tgo,gofmt\t/opt/go/bin/go"));
+        assert!(tools
+            .stdout
+            .contains("go\tnot installed (found, needs 1.27+)\tgo,gofmt\t/srv/go/bin/go"));
+        assert!(tools.stdout.contains("laravel-cli\t0.5.0\t-\t-"));
         assert_eq!(tools.code, 0);
 
         let site = Site::linked("foo", "/srv/foo", PhpVersion::new(8, 3)).unwrap();
         let listed = render(
             &Response::Sites {
                 sites: vec![SiteEntry {
+                    php_pinned: false,
                     site,
                     is_wordpress: false,
                     primary_domain: None,
@@ -4124,6 +5509,7 @@ mod tests {
                     favourite: false,
                     framework: None,
                     added_at: None,
+                    lan_port: None,
                 }],
             },
             false,
@@ -4149,6 +5535,7 @@ mod tests {
         let with_wp = render(
             &Response::Sites {
                 sites: vec![SiteEntry {
+                    php_pinned: false,
                     site: blog,
                     is_wordpress: true,
                     primary_domain: None,
@@ -4159,6 +5546,7 @@ mod tests {
                     favourite: false,
                     framework: None,
                     added_at: None,
+                    lan_port: None,
                 }],
             },
             false,
@@ -4506,8 +5894,56 @@ mod tests {
     }
 
     #[test]
+    fn use_default_with_a_version_points_to_both_forms() {
+        match to_request(&Command::Use {
+            default: true,
+            first: "8.5".into(),
+            version: None,
+        }) {
+            Err(ClientError::Usage(msg)) => {
+                assert!(msg.contains("yerd use <site> --default"), "{msg}");
+                assert!(msg.contains("yerd use 8.5"), "{msg}");
+            }
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sites_php_cell_marks_an_unpinned_site_as_default() {
+        let cases: &[(bool, &str)] = &[
+            (true, "\nfoo\tlinked\t8.3\tfalse\t"),
+            (false, "\nfoo\tlinked\t8.3 (default)\tfalse\t"),
+        ];
+        for (pinned, want) in cases {
+            let mut site = Site::linked("foo", "/srv/foo", PhpVersion::new(8, 3)).unwrap();
+            site.set_php_pinned(*pinned);
+            let listed = render(
+                &Response::Sites {
+                    sites: vec![SiteEntry {
+                        php_pinned: *pinned,
+                        site,
+                        is_wordpress: false,
+                        primary_domain: None,
+                        domains: vec![],
+                        apex_shadowed_by: None,
+                        uses_front_controller: true,
+                        is_laravel: false,
+                        favourite: false,
+                        framework: None,
+                        added_at: None,
+                        lan_port: None,
+                    }],
+                },
+                false,
+            );
+            assert!(listed.stdout.contains(want), "{pinned}: {}", listed.stdout);
+        }
+    }
+
+    #[test]
     fn use_rejects_legacy_default() {
         match to_request(&Command::Use {
+            default: false,
             first: "7.4".into(),
             version: None,
         }) {
@@ -4583,6 +6019,7 @@ mod tests {
                 browser_trust: None,
             },
             resolver_installed: None,
+            resolver_points_to: None,
             port_redirect: None,
             foreign_web_listener: None,
             resolver_backup: None,
@@ -4619,6 +6056,10 @@ mod tests {
             lan_redirect_targets: None,
             legacy_pf_redirect: None,
             node_updates: 0,
+            tool_updates: 0,
+            service_updates: 0,
+            tools_checked_at: None,
+            language: Some(yerd_core::Language::En),
         }
     }
 
@@ -4786,6 +6227,7 @@ mod tests {
     #[test]
     fn render_domains_marks_primary_and_shadow() {
         let e = SiteEntry {
+            php_pinned: false,
             site: Site::linked("blog", "/srv/blog", PhpVersion::new(8, 3)).unwrap(),
             is_wordpress: false,
             primary_domain: Some("corp.test".into()),
@@ -4796,6 +6238,7 @@ mod tests {
             favourite: false,
             framework: None,
             added_at: None,
+            lan_port: None,
         };
         let r = render_domains(&[e], "test", None, false);
         assert!(r.stdout.contains("corp.test (primary)"));
@@ -4806,6 +6249,7 @@ mod tests {
     #[test]
     fn render_domains_synthesizes_default_domain() {
         let e = SiteEntry {
+            php_pinned: false,
             site: Site::linked("foo", "/srv/foo", PhpVersion::new(8, 3)).unwrap(),
             is_wordpress: false,
             primary_domain: None,
@@ -4816,6 +6260,7 @@ mod tests {
             favourite: false,
             framework: None,
             added_at: None,
+            lan_port: None,
         };
         let r = render_domains(&[e], "test", None, false);
         assert!(r.stdout.contains("foo.test (primary)"));
@@ -5030,6 +6475,379 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&err.stdout).unwrap();
         assert_eq!(v["type"], "error");
         assert_eq!(err.code, 1);
+    }
+
+    #[test]
+    fn maps_laravel_rust_commands() {
+        use crate::cli::LaravelRustAction;
+        let cases = [
+            (
+                LaravelRustAction::On {
+                    site: "rusty".into(),
+                },
+                Request::SetLaravelRustServer {
+                    site: "rusty".into(),
+                    enabled: true,
+                },
+            ),
+            (
+                LaravelRustAction::Off {
+                    site: "rusty".into(),
+                },
+                Request::SetLaravelRustServer {
+                    site: "rusty".into(),
+                    enabled: false,
+                },
+            ),
+            (
+                LaravelRustAction::Status {
+                    site: "rusty".into(),
+                },
+                Request::LaravelRustStatus {
+                    site: "rusty".into(),
+                },
+            ),
+        ];
+        for (action, want) in cases {
+            assert_eq!(to_request(&Command::LaravelRust { action }).unwrap(), want);
+        }
+        assert!(to_request(&Command::LaravelRust {
+            action: LaravelRustAction::On {
+                site: "bad name".into(),
+            },
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn laravel_rust_new_is_local_and_builds_the_create_request() {
+        use crate::cli::{DatabaseArg, LaravelRustAction};
+        let err = to_request(&Command::LaravelRust {
+            action: LaravelRustAction::New {
+                name: "blog".into(),
+                path: None,
+                database: DatabaseArg::Sqlite,
+                secure: false,
+            },
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("handled locally"), "{err}");
+
+        for (name, ok) in [
+            ("blog", true),
+            ("Blog-2", true),
+            ("my_app", false),
+            ("3d", false),
+            ("", false),
+            ("blog-", false),
+        ] {
+            assert_eq!(laravel_rust_name_error(name).is_none(), ok, "{name}");
+        }
+        assert_eq!(
+            laravel_rust_name_error(&format!("a{}", "b".repeat(63))).as_deref(),
+            Some("site name exceeds 63 bytes")
+        );
+
+        let cases = [
+            (DatabaseArg::Sqlite, yerd_ipc::LaravelRustDatabase::Sqlite),
+            (
+                DatabaseArg::Postgres,
+                yerd_ipc::LaravelRustDatabase::Postgres,
+            ),
+            (DatabaseArg::Mysql, yerd_ipc::LaravelRustDatabase::Mysql),
+        ];
+        for (arg, database) in cases {
+            for secure in [false, true] {
+                assert_eq!(
+                    laravel_rust_create_request(
+                        "blog",
+                        std::path::PathBuf::from("/srv/sites"),
+                        arg,
+                        secure
+                    ),
+                    Request::CreateSite {
+                        spec: yerd_ipc::CreateSiteSpec {
+                            name: "blog".into(),
+                            parent_dir: std::path::PathBuf::from("/srv/sites"),
+                            php: LARAVEL_RUST_UNUSED_PHP,
+                            secure,
+                            framework: yerd_ipc::Framework::LaravelRust {
+                                options: yerd_ipc::LaravelRustOptions { database },
+                            },
+                        },
+                    },
+                    "{arg:?} {secure}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn laravel_go_new_is_local_and_builds_the_create_request() {
+        use crate::cli::{DatabaseArg, LaravelGoAction};
+        let err = to_request(&Command::LaravelGo {
+            action: LaravelGoAction::New {
+                name: "blog".into(),
+                path: None,
+                database: DatabaseArg::Sqlite,
+                secure: false,
+            },
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("handled locally"), "{err}");
+
+        assert!(laravel_go_name_error("blog").is_none());
+        assert!(laravel_go_name_error("3d")
+            .is_some_and(|e| e.starts_with("Laravel Go app names must start with a letter")));
+
+        assert_eq!(
+            laravel_go_create_request(
+                "blog",
+                std::path::PathBuf::from("/srv/sites"),
+                DatabaseArg::Mysql,
+                true
+            ),
+            Request::CreateSite {
+                spec: yerd_ipc::CreateSiteSpec {
+                    name: "blog".into(),
+                    parent_dir: std::path::PathBuf::from("/srv/sites"),
+                    php: LARAVEL_RUST_UNUSED_PHP,
+                    secure: true,
+                    framework: yerd_ipc::Framework::LaravelGo {
+                        options: yerd_ipc::LaravelGoOptions {
+                            database: yerd_ipc::LaravelRustDatabase::Mysql,
+                        },
+                    },
+                },
+            }
+        );
+    }
+
+    fn laravel_rust_status(managed: bool, hint: bool) -> Response {
+        Response::LaravelRustStatus {
+            status: yerd_ipc::LaravelRustStatus {
+                site: "rusty".into(),
+                port: 8100,
+                managed,
+                manual_command: "SERVER_HOST=127.0.0.1 SERVER_PORT=8100 npm run dev".into(),
+                trust_proxies_hint: hint
+                    .then(|| yerd_core::laravel_rust::TRUST_PROXIES_SNIPPET.to_owned()),
+            },
+        }
+    }
+
+    #[test]
+    fn renders_laravel_rust_status() {
+        let managed = render(&laravel_rust_status(true, false), false);
+        assert_eq!(managed.code, 0);
+        assert!(
+            managed.stdout.contains("127.0.0.1:8100"),
+            "{}",
+            managed.stdout
+        );
+        assert!(
+            managed.stdout.contains("process laravel-rust"),
+            "{}",
+            managed.stdout
+        );
+        assert!(
+            !managed.stdout.contains("SERVER_PORT"),
+            "{}",
+            managed.stdout
+        );
+        assert!(!managed.stdout.contains("warning"), "{}", managed.stdout);
+        for needle in ["npm install", "yerd laravel-rust off rusty"] {
+            assert!(managed.stdout.contains(needle), "{}", managed.stdout);
+        }
+
+        let manual = render(&laravel_rust_status(false, true), false);
+        assert!(
+            manual
+                .stdout
+                .contains("  SERVER_HOST=127.0.0.1 SERVER_PORT=8100 npm run dev"),
+            "{}",
+            manual.stdout
+        );
+        assert!(
+            manual.stdout.contains("yerd laravel-rust on rusty"),
+            "{}",
+            manual.stdout
+        );
+        assert!(
+            manual.stdout.contains("warning: src/app.rs"),
+            "{}",
+            manual.stdout
+        );
+        assert!(
+            manual
+                .stdout
+                .contains(yerd_core::laravel_rust::TRUST_PROXIES_SNIPPET),
+            "{}",
+            manual.stdout
+        );
+
+        let json = render(&laravel_rust_status(false, true), true);
+        let v: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+        assert_eq!(v["type"], "laravel_rust_status");
+        assert_eq!(v["status"]["port"], 8100);
+        assert_eq!(v["status"]["managed"], false);
+    }
+
+    #[test]
+    fn sites_table_labels_a_laravel_rust_site() {
+        let site = Site::parked("rusty", "/srv/rusty", PhpVersion::new(8, 3)).unwrap();
+        let out = render(
+            &Response::Sites {
+                sites: vec![SiteEntry {
+                    php_pinned: false,
+                    site,
+                    is_wordpress: false,
+                    primary_domain: None,
+                    domains: vec![],
+                    apex_shadowed_by: None,
+                    uses_front_controller: true,
+                    is_laravel: false,
+                    favourite: false,
+                    framework: Some(yerd_core::SiteFramework::LaravelRust),
+                    added_at: None,
+                    lan_port: None,
+                }],
+            },
+            false,
+        )
+        .stdout;
+        assert!(
+            out.contains("\nrusty\tparked\tlaravel-rust\tfalse\t-\t/srv/rusty\t-"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn laravel_rust_status_render_is_unchanged() {
+        let managed = render(&laravel_rust_status(true, true), false).stdout;
+        assert_eq!(
+            managed.trim_end(),
+            "rusty: Laravel Rust app on 127.0.0.1:8100\nYerd runs `npm run dev` on the first request (process laravel-rust), after a one-time `npm install` when node_modules is missing. Run it yourself instead: yerd laravel-rust off rusty\n\nwarning: src/app.rs has no trust_proxies call, so the app will not trust Yerd's X-Forwarded-* headers (HTTPS and host). Add:\n  middleware.trust_proxies([\"127.0.0.1\", \"::1\"]);"
+        );
+    }
+
+    #[test]
+    fn maps_laravel_go_commands() {
+        use crate::cli::LaravelGoAction;
+        let cases = [
+            (
+                LaravelGoAction::On {
+                    site: "shop".into(),
+                },
+                Request::SetLaravelGoServer {
+                    site: "shop".into(),
+                    enabled: true,
+                },
+            ),
+            (
+                LaravelGoAction::Off {
+                    site: "shop".into(),
+                },
+                Request::SetLaravelGoServer {
+                    site: "shop".into(),
+                    enabled: false,
+                },
+            ),
+            (
+                LaravelGoAction::Status {
+                    site: "shop".into(),
+                },
+                Request::LaravelGoStatus {
+                    site: "shop".into(),
+                },
+            ),
+        ];
+        for (action, want) in cases {
+            assert_eq!(to_request(&Command::LaravelGo { action }).unwrap(), want);
+        }
+        assert!(to_request(&Command::LaravelGo {
+            action: LaravelGoAction::On {
+                site: "bad name".into(),
+            },
+        })
+        .is_err());
+    }
+
+    fn laravel_go_status(managed: bool, hint: bool, problem: Option<&str>) -> Response {
+        Response::LaravelGoStatus {
+            status: yerd_ipc::LaravelGoStatus {
+                site: "shop".into(),
+                port: 8101,
+                managed,
+                manual_command: "SERVER_HOST=127.0.0.1 SERVER_PORT=8101 npm run dev".into(),
+                trust_proxies_hint: hint
+                    .then(|| yerd_core::laravel_go::TRUST_PROXIES_SNIPPET.to_owned()),
+                go_problem: problem.map(str::to_owned),
+            },
+        }
+    }
+
+    #[test]
+    fn renders_laravel_go_status() {
+        let managed = render(&laravel_go_status(true, false, None), false).stdout;
+        assert_eq!(
+            managed.trim_end(),
+            "shop: Laravel Go app on 127.0.0.1:8101\nYerd runs `npm run dev` on the first request (process laravel-go), after a one-time `npm install` when node_modules is missing. Run it yourself instead: yerd laravel-go off shop"
+        );
+
+        let manual = render(&laravel_go_status(false, true, None), false).stdout;
+        assert!(
+            manual.contains("  SERVER_HOST=127.0.0.1 SERVER_PORT=8101 npm run dev\nor let Yerd run it: yerd laravel-go on shop"),
+            "{manual}"
+        );
+        assert!(
+            manual.contains("\n\nwarning: bootstrap/app.go doesn't set m.Proxies, so the app ignores Yerd's X-Forwarded-* headers and builds http:// URLs on HTTPS. Add inside the Middleware func:\n  m.Proxies = []string{\"127.0.0.1\", \"::1\"}"),
+            "{manual}"
+        );
+        assert!(!manual.contains("Go needs attention"), "{manual}");
+
+        let problem = "Go 1.26.1 installed at /usr/local/bin/go, needs 1.27 or newer. Run `yerd install tool go`, or click Install Go on the Go card in Yerd's Tooling; Yerd's Go goes ahead of it on the PATH.";
+        let blocked = render(&laravel_go_status(true, false, Some(problem)), false).stdout;
+        let lines: Vec<&str> = blocked.lines().collect();
+        assert_eq!(lines[0], "shop: Laravel Go app on 127.0.0.1:8101");
+        assert_eq!(lines[1], format!("Go needs attention: {problem}"));
+        assert!(lines[1].contains("`yerd install tool go`"));
+        assert_eq!(lines[2], "");
+
+        let json = render(&laravel_go_status(false, true, Some(problem)), true);
+        let v: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+        assert_eq!(v["type"], "laravel_go_status");
+        assert_eq!(v["status"]["port"], 8101);
+        assert_eq!(v["status"]["go_problem"], problem);
+    }
+
+    #[test]
+    fn sites_table_labels_a_laravel_go_site() {
+        let site = Site::parked("shop", "/srv/shop", PhpVersion::new(8, 3)).unwrap();
+        let out = render(
+            &Response::Sites {
+                sites: vec![SiteEntry {
+                    php_pinned: false,
+                    site,
+                    is_wordpress: false,
+                    primary_domain: None,
+                    domains: vec![],
+                    apex_shadowed_by: None,
+                    uses_front_controller: true,
+                    is_laravel: false,
+                    favourite: false,
+                    framework: Some(yerd_core::SiteFramework::LaravelGo),
+                    added_at: None,
+                    lan_port: None,
+                }],
+            },
+            false,
+        )
+        .stdout;
+        assert!(
+            out.contains("\nshop\tparked\tlaravel-go\tfalse\t-\t/srv/shop\t-"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -5513,6 +7331,17 @@ mod tests {
         );
         assert_eq!(
             to_request(&Command::Service {
+                action: ServiceAction::Update {
+                    service: "redis".into(),
+                }
+            })
+            .unwrap(),
+            Request::UpdateService {
+                service: "redis".into(),
+            }
+        );
+        assert_eq!(
+            to_request(&Command::Service {
                 action: ServiceAction::Uninstall {
                     service: "mariadb".into(),
                     version: "11".into(),
@@ -5778,6 +7607,16 @@ mod tests {
             (
                 S3Action::DropBucket {
                     name: "assets".into(),
+                    yes: false,
+                },
+                Request::DropBucket {
+                    name: "assets".into(),
+                },
+            ),
+            (
+                S3Action::DropBucket {
+                    name: "assets".into(),
+                    yes: true,
                 },
                 Request::DropBucket {
                     name: "assets".into(),
@@ -5832,19 +7671,22 @@ mod tests {
                 name: "app".into()
             }
         );
-        assert_eq!(
-            to_request(&Command::Db {
-                action: DbAction::Drop {
+        for yes in [false, true] {
+            assert_eq!(
+                to_request(&Command::Db {
+                    action: DbAction::Drop {
+                        service: "mysql".into(),
+                        name: "app".into(),
+                        yes
+                    }
+                })
+                .unwrap(),
+                Request::DropDatabase {
                     service: "mysql".into(),
                     name: "app".into()
                 }
-            })
-            .unwrap(),
-            Request::DropDatabase {
-                service: "mysql".into(),
-                name: "app".into()
-            }
-        );
+            );
+        }
         assert_eq!(
             to_request(&Command::Db {
                 action: DbAction::Backup {
@@ -5865,15 +7707,425 @@ mod tests {
                 action: DbAction::Restore {
                     service: "mysql".into(),
                     name: "app".into(),
-                    path: PathBuf::from("dump.sql")
+                    path: PathBuf::from("dump.sql"),
+                    yes: true,
+                    no_snapshot: false
                 }
             })
             .unwrap(),
             Request::RestoreDatabase {
                 service: "mysql".into(),
                 name: "app".into(),
-                path: PathBuf::from("dump.sql")
+                path: PathBuf::from("dump.sql"),
+                replace: true,
+                skip_snapshot: false
             }
+        );
+        assert_eq!(
+            to_request(&Command::Db {
+                action: DbAction::Import {
+                    service: "mysql".into(),
+                    name: "app".into(),
+                    path: PathBuf::from("dump.sql.gz")
+                }
+            })
+            .unwrap(),
+            Request::ImportDatabase {
+                service: "mysql".into(),
+                name: "app".into(),
+                path: PathBuf::from("dump.sql.gz")
+            }
+        );
+    }
+
+    #[test]
+    fn maps_db_restore_no_snapshot_to_skip_snapshot() {
+        assert_eq!(
+            to_request(&Command::Db {
+                action: DbAction::Restore {
+                    service: "mysql".into(),
+                    name: "app".into(),
+                    path: PathBuf::from("dump.sql"),
+                    yes: false,
+                    no_snapshot: true
+                }
+            })
+            .unwrap(),
+            Request::RestoreDatabase {
+                service: "mysql".into(),
+                name: "app".into(),
+                path: PathBuf::from("dump.sql"),
+                replace: true,
+                skip_snapshot: true
+            }
+        );
+    }
+
+    fn snapshot_cmd(action: crate::cli::DbSnapshotAction) -> Command {
+        Command::Db {
+            action: DbAction::Snapshot { action },
+        }
+    }
+
+    #[test]
+    fn maps_every_db_snapshot_action() {
+        use crate::cli::DbSnapshotAction;
+        let cases = [
+            (
+                DbSnapshotAction::Create {
+                    service: "mysql".into(),
+                    name: "app".into(),
+                    snapshot_name: None,
+                },
+                Request::CreateDbSnapshot {
+                    service: "mysql".into(),
+                    name: "app".into(),
+                    snapshot_name: None,
+                },
+            ),
+            (
+                DbSnapshotAction::Create {
+                    service: "postgres".into(),
+                    name: "app".into(),
+                    snapshot_name: Some("before".into()),
+                },
+                Request::CreateDbSnapshot {
+                    service: "postgres".into(),
+                    name: "app".into(),
+                    snapshot_name: Some("before".into()),
+                },
+            ),
+            (
+                DbSnapshotAction::List {
+                    service: "mysql".into(),
+                    name: "app".into(),
+                },
+                Request::ListDbSnapshots {
+                    service: "mysql".into(),
+                    name: "app".into(),
+                },
+            ),
+            (
+                DbSnapshotAction::Restore {
+                    service: "mysql".into(),
+                    name: "app".into(),
+                    id: "20261209T143005000Z".into(),
+                    yes: false,
+                    no_snapshot: false,
+                },
+                Request::RestoreDbSnapshot {
+                    service: "mysql".into(),
+                    name: "app".into(),
+                    id: "20261209T143005000Z".into(),
+                    skip_snapshot: false,
+                },
+            ),
+            (
+                DbSnapshotAction::Restore {
+                    service: "mysql".into(),
+                    name: "app".into(),
+                    id: "20261209T143005000Z".into(),
+                    yes: true,
+                    no_snapshot: true,
+                },
+                Request::RestoreDbSnapshot {
+                    service: "mysql".into(),
+                    name: "app".into(),
+                    id: "20261209T143005000Z".into(),
+                    skip_snapshot: true,
+                },
+            ),
+            (
+                DbSnapshotAction::Delete {
+                    service: "mysql".into(),
+                    name: "app".into(),
+                    id: "20261209T143005000Z".into(),
+                    yes: false,
+                },
+                Request::DeleteDbSnapshot {
+                    service: "mysql".into(),
+                    name: "app".into(),
+                    id: "20261209T143005000Z".into(),
+                },
+            ),
+            (
+                DbSnapshotAction::Delete {
+                    service: "mysql".into(),
+                    name: "app".into(),
+                    id: "20261209T143005000Z".into(),
+                    yes: true,
+                },
+                Request::DeleteDbSnapshot {
+                    service: "mysql".into(),
+                    name: "app".into(),
+                    id: "20261209T143005000Z".into(),
+                },
+            ),
+            (
+                DbSnapshotAction::Keep { count: 5 },
+                Request::SetDbSnapshotKeep { keep: 5 },
+            ),
+        ];
+        for (action, want) in cases {
+            assert_eq!(to_request(&snapshot_cmd(action)).unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn confirmation_only_for_destructive_commands_without_yes() {
+        use crate::cli::DbSnapshotAction;
+        let restore = |yes, no_snapshot| Command::Db {
+            action: DbAction::Restore {
+                service: "mysql".into(),
+                name: "app".into(),
+                path: PathBuf::from("dump.sql"),
+                yes,
+                no_snapshot,
+            },
+        };
+        let snap_restore = |yes, no_snapshot| {
+            snapshot_cmd(DbSnapshotAction::Restore {
+                service: "mysql".into(),
+                name: "blog".into(),
+                id: "20261209T143005000Z".into(),
+                yes,
+                no_snapshot,
+            })
+        };
+        let drop = |yes| Command::Db {
+            action: DbAction::Drop {
+                service: "mysql".into(),
+                name: "app".into(),
+                yes,
+            },
+        };
+        let snap_delete = |yes| {
+            snapshot_cmd(DbSnapshotAction::Delete {
+                service: "mysql".into(),
+                name: "blog".into(),
+                id: "20261209T143005000Z".into(),
+                yes,
+            })
+        };
+        let import = Command::Db {
+            action: DbAction::Import {
+                service: "mysql".into(),
+                name: "app".into(),
+                path: PathBuf::from("dump.sql"),
+            },
+        };
+        let create = Command::Db {
+            action: DbAction::Create {
+                service: "mysql".into(),
+                name: "app".into(),
+            },
+        };
+        let cases = [
+            (
+                restore(false, false),
+                Some(Confirmation::Restore {
+                    db: "app",
+                    snapshot: true,
+                }),
+            ),
+            (
+                restore(false, true),
+                Some(Confirmation::Restore {
+                    db: "app",
+                    snapshot: false,
+                }),
+            ),
+            (restore(true, false), None),
+            (
+                snap_restore(false, false),
+                Some(Confirmation::Restore {
+                    db: "blog",
+                    snapshot: true,
+                }),
+            ),
+            (
+                snap_restore(false, true),
+                Some(Confirmation::Restore {
+                    db: "blog",
+                    snapshot: false,
+                }),
+            ),
+            (snap_restore(true, true), None),
+            (drop(false), Some(Confirmation::Drop { db: "app" })),
+            (drop(true), None),
+            (
+                snap_delete(false),
+                Some(Confirmation::DeleteSnapshot {
+                    db: "blog",
+                    id: "20261209T143005000Z",
+                }),
+            ),
+            (snap_delete(true), None),
+            (import, None),
+            (create, None),
+            (Command::Ping, None),
+        ];
+        for (command, want) in &cases {
+            assert_eq!(confirmation(command), *want, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn confirmation_for_s3_drop_bucket_only_without_yes() {
+        use crate::cli::S3Action;
+        let drop_bucket = |yes| Command::S3 {
+            action: S3Action::DropBucket {
+                name: "media".into(),
+                yes,
+            },
+        };
+        let create_bucket = Command::S3 {
+            action: S3Action::CreateBucket {
+                name: "media".into(),
+            },
+        };
+        assert_eq!(
+            confirmation(&drop_bucket(false)),
+            Some(Confirmation::DropBucket { bucket: "media" })
+        );
+        assert_eq!(confirmation(&drop_bucket(true)), None);
+        assert_eq!(confirmation(&create_bucket), None);
+    }
+
+    #[test]
+    fn confirmation_prompts_name_the_target() {
+        let restore = Confirmation::Restore {
+            db: "app",
+            snapshot: true,
+        };
+        let restore_no_snapshot = Confirmation::Restore {
+            db: "app",
+            snapshot: false,
+        };
+        let drop = Confirmation::Drop { db: "app" };
+        let delete = Confirmation::DeleteSnapshot {
+            db: "blog",
+            id: "20261209T143005000Z",
+        };
+        assert_eq!(
+            restore.prompt(),
+            "Replace database \"app\"? If it exists, its current state is saved as a snapshot first, then it is dropped and recreated before the restore. Type 'yes' to confirm:"
+        );
+        assert_eq!(
+            restore_no_snapshot.prompt(),
+            "Replace database \"app\"? It is dropped and recreated before the restore, and no snapshot of its current state is taken. Type 'yes' to confirm:"
+        );
+        for c in [restore, restore_no_snapshot] {
+            assert_eq!(
+                c.refusal(),
+                "refusing to replace a database without confirmation; re-run with --yes to proceed non-interactively"
+            );
+        }
+        assert!(drop.prompt().contains("\"app\""));
+        assert!(drop.refusal().contains("--yes"));
+        assert!(delete.prompt().contains("\"blog\""));
+        assert!(delete.prompt().contains("\"20261209T143005000Z\""));
+        assert!(delete.refusal().contains("--yes"));
+        assert_ne!(drop.refusal(), restore.refusal());
+        assert_ne!(delete.refusal(), drop.refusal());
+        let drop_bucket = Confirmation::DropBucket { bucket: "media" };
+        assert_eq!(
+            drop_bucket.prompt(),
+            "Delete bucket \"media\" and every object in it? This can't be undone. Type 'yes' to confirm:"
+        );
+        assert_eq!(
+            drop_bucket.refusal(),
+            "refusing to delete a bucket without confirmation; re-run with --yes to proceed non-interactively"
+        );
+    }
+
+    #[test]
+    fn db_job_noun_marks_only_the_job_commands() {
+        use crate::cli::DbSnapshotAction;
+        let create = snapshot_cmd(DbSnapshotAction::Create {
+            service: "mysql".into(),
+            name: "app".into(),
+            snapshot_name: None,
+        });
+        let restore = snapshot_cmd(DbSnapshotAction::Restore {
+            service: "mysql".into(),
+            name: "app".into(),
+            id: "20261209T143005000Z".into(),
+            yes: true,
+            no_snapshot: false,
+        });
+        let import = Command::Db {
+            action: DbAction::Import {
+                service: "mysql".into(),
+                name: "app".into(),
+                path: PathBuf::from("dump.sql"),
+            },
+        };
+        assert!(db_job_noun(&create).is_some());
+        assert!(db_job_noun(&restore).is_some());
+        assert!(db_job_noun(&import).is_some());
+        for sync in [
+            snapshot_cmd(DbSnapshotAction::List {
+                service: "mysql".into(),
+                name: "app".into(),
+            }),
+            snapshot_cmd(DbSnapshotAction::Keep { count: 3 }),
+            Command::Db {
+                action: DbAction::Restore {
+                    service: "mysql".into(),
+                    name: "app".into(),
+                    path: PathBuf::from("dump.sql"),
+                    yes: false,
+                    no_snapshot: false,
+                },
+            },
+        ] {
+            assert_eq!(db_job_noun(&sync), None);
+        }
+    }
+
+    #[test]
+    fn renders_db_snapshots() {
+        let empty = render(
+            &Response::DbSnapshots {
+                snapshots: vec![],
+                keep: 10,
+            },
+            false,
+        );
+        assert_eq!(empty.stdout, "no snapshots");
+
+        let listed = render(
+            &Response::DbSnapshots {
+                snapshots: vec![
+                    yerd_ipc::DbSnapshotSummary {
+                        id: "20261209T143005000Z-seed".into(),
+                        name: Some("seed".into()),
+                        created_at: 1_796_826_605,
+                        size_bytes: 2048,
+                    },
+                    yerd_ipc::DbSnapshotSummary {
+                        id: "20261209T143004000Z".into(),
+                        name: None,
+                        created_at: 1_796_826_604,
+                        size_bytes: 512,
+                    },
+                ],
+                keep: 7,
+            },
+            false,
+        );
+        assert_eq!(listed.code, 0);
+        let lines: Vec<&str> = listed.stdout.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "ID\tNAME\tCREATED\tSIZE",
+                "20261209T143005000Z-seed\tseed\t2026-12-09 14:30:05\t2 KiB",
+                "20261209T143004000Z\t-\t2026-12-09 14:30:04\t512 B",
+                "",
+                "keeping the 7 newest unnamed snapshot(s) per database; named snapshots are never pruned",
+            ]
         );
     }
 
@@ -6055,10 +8307,18 @@ mod tests {
                 target: Some(crate::cli::ElevateTarget::Trust),
             },
             Command::Unelevate {
-                target: Some(crate::cli::ElevateTarget::Resolver),
+                target: Some(crate::cli::UnelevateTarget::Resolver),
             },
             Command::Path {
                 action: crate::cli::PathAction::Install,
+            },
+            Command::Tld {
+                action: crate::cli::TldAction::Set {
+                    name: "yerd".to_owned(),
+                },
+            },
+            Command::Tld {
+                action: crate::cli::TldAction::Reset,
             },
             Command::Daemon {
                 action: crate::cli::DaemonAction::Install,
@@ -6073,8 +8333,20 @@ mod tests {
                 tool: crate::cli::WhichTool::Php,
                 site: None,
             },
+            Command::Tinker {
+                site: None,
+                execute: "1".into(),
+            },
             Command::Mcp,
             Command::Init,
+            Command::Migrate {
+                tool: crate::cli::MigrateTool::Lerd,
+                yes: false,
+            },
+            Command::Migrate {
+                tool: crate::cli::MigrateTool::Valet,
+                yes: false,
+            },
             Command::Link {
                 name_or_path: None,
                 path: None,
@@ -6111,6 +8383,8 @@ mod tests {
             site: None,
             error: None,
             supports_overrides: false,
+            update_available: None,
+            stale_entry: false,
         }
     }
 
@@ -6130,6 +8404,22 @@ mod tests {
         assert!(installed.stdout.contains("redis\trunning\t6379"));
         assert!(installed.stdout.contains("\t8\t"), "{}", installed.stdout);
         assert!(installed.stdout.contains("7,8"));
+        assert!(installed.stdout.contains("\tINSTALLED\tUPDATE"));
+        assert!(installed.stdout.ends_with("7,8\t-"), "{}", installed.stdout);
+
+        let mut outdated = service_status(vec!["9.1.0".into()]);
+        outdated.update_available = Some("9.1.1".into());
+        let updatable = render(
+            &Response::Services {
+                services: vec![outdated],
+            },
+            false,
+        );
+        assert!(
+            updatable.stdout.ends_with("\t9.1.0\t9.1.1"),
+            "{}",
+            updatable.stdout
+        );
 
         let not_installed = render(
             &Response::Services {
@@ -6164,6 +8454,107 @@ mod tests {
     }
 
     #[test]
+    fn change_version_note_per_engine() {
+        let cases: &[(&str, Option<&str>, &str, Option<&str>)] = &[
+            (
+                "mongodb",
+                Some("8.0.38"),
+                "8.2.1",
+                Some(
+                    "note: MongoDB 8.2 uses its own data directory (empty unless you've run 8.2 \
+                     before); your 8.0 data stays in data-8.0 and comes back if you switch back \
+                     to 8.0.",
+                ),
+            ),
+            (
+                "mongodb",
+                Some("8.2.1"),
+                "7.0.48",
+                Some(
+                    "note: MongoDB 7.0 uses its own data directory (empty unless you've run 7.0 \
+                     before); your 8.2 data stays in data-8.2 and comes back if you switch back \
+                     to 8.2.",
+                ),
+            ),
+            ("mongodb", Some("8.0.38"), "8.0.40", None),
+            ("mongodb", None, "8.2.1", None),
+            ("mongodb", Some("not a version!"), "8.2.1", None),
+            ("postgres", Some("17.6"), "18.4", None),
+            ("redis", Some("7.4.0"), "8.0.0", None),
+        ];
+        for (service, previous, target, want) in cases {
+            assert_eq!(
+                change_version_note(service, *previous, target).as_deref(),
+                *want,
+                "{service} {previous:?} -> {target}"
+            );
+        }
+        assert!(change_version_note("meilisearch", None, "1.11.0")
+            .unwrap()
+            .contains("Meilisearch indexes do not transfer"));
+    }
+
+    #[test]
+    fn change_version_needs_previous_only_for_release_line_engines() {
+        for (service, want) in [
+            ("mongodb", true),
+            ("postgres", false),
+            ("meilisearch", false),
+            ("nope", false),
+        ] {
+            assert_eq!(change_version_needs_previous(service), want, "{service}");
+        }
+    }
+
+    #[test]
+    fn current_service_version_prefers_selected_then_newest_installed() {
+        let status = |installed: &[&str], selected: Option<&str>| {
+            let mut s = service_status(installed.iter().map(|v| (*v).to_owned()).collect());
+            s.service = "mongodb".into();
+            s.selected_version = selected.map(str::to_owned);
+            s
+        };
+        let cases: &[(Response, &str, Option<&str>)] = &[
+            (
+                Response::Services {
+                    services: vec![status(&["8.0.38", "8.2.1"], Some("8.0.38"))],
+                },
+                "mongodb",
+                Some("8.0.38"),
+            ),
+            (
+                Response::Services {
+                    services: vec![status(&["8.0.38", "8.10.1", "8.2.1"], None)],
+                },
+                "mongodb",
+                Some("8.10.1"),
+            ),
+            (
+                Response::Services {
+                    services: vec![status(&[], None)],
+                },
+                "mongodb",
+                None,
+            ),
+            (
+                Response::Services {
+                    services: vec![status(&["8.0.38"], None)],
+                },
+                "redis",
+                None,
+            ),
+            (Response::Ok, "mongodb", None),
+        ];
+        for (resp, service, want) in cases {
+            assert_eq!(
+                current_service_version(resp, service).as_deref(),
+                *want,
+                "{service} {resp:?}"
+            );
+        }
+    }
+
+    #[test]
     fn renders_available_services() {
         let empty = render(&Response::AvailableServices { services: vec![] }, false);
         assert_eq!(empty.stdout, "no services available");
@@ -6175,11 +8566,13 @@ mod tests {
                         service: "redis".into(),
                         available: vec!["7".into(), "8".into()],
                         installed: vec!["8".into()],
+                        latest: vec![],
                     },
                     ServiceAvailability {
                         service: "mysql".into(),
                         available: vec![],
                         installed: vec![],
+                        latest: vec![],
                     },
                 ],
             },
@@ -6203,6 +8596,47 @@ mod tests {
         );
         assert_eq!(lines.stdout, "line one\nline two");
         assert_eq!(lines.code, 0);
+    }
+
+    #[test]
+    fn renders_php_logs() {
+        let empty = render(&Response::PhpLogs { lines: vec![] }, false);
+        assert_eq!(empty.stdout, "no log output");
+
+        let lines = render(
+            &Response::PhpLogs {
+                lines: vec!["NOTICE: ready".into(), "PHP Fatal error: boom".into()],
+            },
+            false,
+        );
+        assert_eq!(lines.stdout, "NOTICE: ready\nPHP Fatal error: boom");
+        assert_eq!(lines.code, 0);
+    }
+
+    #[test]
+    fn php_logs_maps_to_the_request_and_rejects_a_bad_version() {
+        assert_eq!(
+            to_request(&Command::Php {
+                action: crate::cli::PhpAction::Logs {
+                    version: "8.3".into(),
+                    lines: 50,
+                },
+            })
+            .unwrap(),
+            Request::PhpLogs {
+                version: PhpVersion::new(8, 3),
+                lines: 50,
+            }
+        );
+        assert!(matches!(
+            to_request(&Command::Php {
+                action: crate::cli::PhpAction::Logs {
+                    version: "eight".into(),
+                    lines: 50,
+                },
+            }),
+            Err(ClientError::Usage(_))
+        ));
     }
 
     #[test]
@@ -6406,6 +8840,23 @@ mod tests {
         )
         .stdout
         .contains("(empty message)"));
+    }
+
+    #[test]
+    fn migrate_parses_every_bulk_tool() {
+        use clap::Parser as _;
+        for (arg, tool) in [
+            ("herd", crate::cli::MigrateTool::Herd),
+            ("valet", crate::cli::MigrateTool::Valet),
+            ("lerd", crate::cli::MigrateTool::Lerd),
+            ("flock", crate::cli::MigrateTool::Flock),
+        ] {
+            let cli = crate::cli::Cli::try_parse_from(["yerd", "migrate", arg]).unwrap();
+            assert!(
+                matches!(cli.command, Command::Migrate { tool: t, yes: false } if t == tool),
+                "{arg}"
+            );
+        }
     }
 
     fn node_request(args: &[&str]) -> Result<Request, ClientError> {

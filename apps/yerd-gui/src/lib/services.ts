@@ -2,8 +2,14 @@
  * Pure derivations for the Services screen. No I/O; inputs are the daemon's
  * `list_services`, `list_databases` and status replies.
  */
-import type { ServiceRunState, ServiceStatus, SiteEntry, StatusReport } from "@/ipc/types";
-import { plural } from "@/lib/utils";
+import type {
+  AddableServiceType,
+  ServiceRunState,
+  ServiceStatus,
+  SiteEntry,
+  StatusReport,
+} from "@/ipc/types";
+import { t } from "@/i18n";
 
 /** A per-site instance (Reverb) has no installed version, but it is still a
  *  configured, startable instance identified by its linked site. */
@@ -33,8 +39,10 @@ export function versionLabel(s: ServiceStatus): string {
 }
 
 /** Order two dotted service versions numerically (`9.10.0` after `9.9.1`); a
- *  missing or non-numeric segment counts as 0. */
-export function compareServiceVersions(a: string, b: string): number {
+ *  missing or non-numeric segment counts as 0, and a variant suffix (`-full`)
+ *  is ignored, so `18.4-full` and `18.4` compare equal. Used for downgrade
+ *  decisions. */
+function compareNumeric(a: string, b: string): number {
   const pa = a.split(".").map((p) => Number.parseInt(p, 10) || 0);
   const pb = b.split(".").map((p) => Number.parseInt(p, 10) || 0);
   for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
@@ -44,9 +52,51 @@ export function compareServiceVersions(a: string, b: string): number {
   return 0;
 }
 
+/** The text after the first `-`, or "" for a label with no variant. */
+function variantOf(version: string): string {
+  const dash = version.indexOf("-");
+  return dash < 0 ? "" : version.slice(dash + 1);
+}
+
+/** Order two dotted service versions for display: numerically (`9.10.0` after
+ *  `9.9.1`, a missing or non-numeric segment counts as 0), then a base build
+ *  before its `-full` sibling. This deliberately differs from the daemon's
+ *  ascending lists, which put the variant first. */
+export function compareServiceVersions(a: string, b: string): number {
+  const numeric = compareNumeric(a, b);
+  if (numeric !== 0) return numeric;
+  const va = variantOf(a);
+  const vb = variantOf(b);
+  if (va === vb) return 0;
+  if (va === "") return -1;
+  if (vb === "") return 1;
+  return va < vb ? -1 : 1;
+}
+
+/** Order two installed versions the way the daemon's `ServiceVersion` does:
+ *  numerically, then a variant (`-full`) below its base build, so the newest
+ *  installed version matches the one the daemon starts. */
+function compareDaemonOrder(a: string, b: string): number {
+  const numeric = compareNumeric(a, b);
+  if (numeric !== 0) return numeric;
+  const va = variantOf(a);
+  const vb = variantOf(b);
+  if (va === vb) return 0;
+  if (va === "") return 1;
+  if (vb === "") return -1;
+  return va < vb ? -1 : 1;
+}
+
+/** The last of `sortedAsc` with `variant`, else the last of all, else "". */
+function newestOfVariant(sortedAsc: readonly string[], variant: string): string {
+  const matching = sortedAsc.filter((v) => variantOf(v) === variant);
+  return matching[matching.length - 1] ?? sortedAsc[sortedAsc.length - 1] ?? "";
+}
+
 /** The engines whose stored data an older version can't open (MySQL and
  *  MariaDB keep one shared datadir; PostgreSQL clusters are per major and an
- *  older major can't read a newer one), so the GUI never switches them down. */
+ *  older version can't read a newer one), so the GUI never switches them down.
+ *  MongoDB keeps a data directory per release line, so switching down is safe. */
 const NO_DOWNGRADE = new Set(["mysql", "mariadb", "postgres"]);
 
 /** Whether switching this engine to an older version is refused. */
@@ -57,7 +107,7 @@ export function blocksDowngrade(typeId: string): boolean {
 /** The version a Change replaces: the selected one, else the newest installed. */
 export function currentVersion(s: ServiceStatus): string | null {
   if (s.selected_version) return s.selected_version;
-  const sorted = [...s.installed_versions].sort(compareServiceVersions);
+  const sorted = [...s.installed_versions].sort(compareDaemonOrder);
   return sorted[sorted.length - 1] ?? null;
 }
 
@@ -69,31 +119,60 @@ export interface VersionChoice {
 }
 
 /**
- * The Change version picker: every available version not already installed,
- * oldest first, each flagged when it is older than `current`. The preselection
- * is the newest version newer than `current`, or "" when only older ones exist
- * so a downgrade is never one click away.
+ * The Change version picker: every offered version not already installed,
+ * oldest first, each flagged when it is older than `current`. Engines that
+ * can't move down (`blocksDowngrade`) don't list older versions at all, and
+ * `olderHidden` says some were left out. The preselection is the newest
+ * version newer than `current` with the same variant (`-full` or none), else
+ * the newest newer one, or "" when only older ones exist so a downgrade is
+ * never one click away.
  */
 export function versionChoices(
   available: readonly string[],
   installed: readonly string[],
   current: string | null,
-): { options: VersionChoice[]; preselect: string } {
+  typeId: string,
+): { options: VersionChoice[]; preselect: string; olderHidden: boolean } {
   const have = new Set(installed);
-  const options = available
+  const all = available
     .filter((v) => !have.has(v))
     .sort(compareServiceVersions)
     .map((v) => ({
       value: v,
       label: `v${v}`,
-      downgrade: current !== null && compareServiceVersions(v, current) < 0,
+      downgrade: current !== null && compareNumeric(v, current) < 0,
     }));
-  const newer = options.filter((o) => !o.downgrade);
-  return { options, preselect: newer[newer.length - 1]?.value ?? "" };
+  const hide = blocksDowngrade(typeId);
+  const options = hide ? all.filter((o) => !o.downgrade) : all;
+  const newer = options.filter((o) => !o.downgrade).map((o) => o.value);
+  return {
+    options,
+    preselect: newestOfVariant(newer, variantOf(current ?? "")),
+    olderHidden: options.length < all.length,
+  };
+}
+
+/** The Add service version picker: the daemon's newest patch of each line
+ *  (falling back to every published label from an older daemon), oldest
+ *  first, with the newest base build preselected. */
+export function addableVersions(entry: AddableServiceType | undefined): {
+  options: string[];
+  preselect: string;
+} {
+  const options = [...(entry?.latest_versions ?? entry?.available_versions ?? [])].sort(
+    compareServiceVersions,
+  );
+  return { options, preselect: newestOfVariant(options, "") };
 }
 
 function major(version: string): string {
   return version.split(".")[0] ?? version;
+}
+
+/** The `major.minor` release line of a version (`8.0.38` is `8.0`), or the
+ *  major alone when there is no minor. */
+function releaseLine(version: string): string {
+  return version.split("-")[0]?.split(".").slice(0, 2).join(".") ?? version;
 }
 
 /** The note under the Change version picker, matching what the daemon does to
@@ -107,32 +186,45 @@ export function changeVersionNote(
   if (!target) {
     return {
       text: blocksDowngrade(typeId)
-        ? `Only older versions are offered. ${name} can't move to an older version, because data written by a newer version can't be read by an older one.`
-        : "Only older versions are offered. Pick one to move to it.",
+        ? t("services.change.onlyOlderBlocked", { name })
+        : t("services.change.onlyOlder"),
       blocked: true,
     };
   }
-  const downgrade = current !== null && compareServiceVersions(target, current) < 0;
+  const downgrade = current !== null && compareNumeric(target, current) < 0;
   if (downgrade && blocksDowngrade(typeId)) {
     return {
-      text: `${name} can't move to an older version: data written by v${current} can't be read by v${target}. Pick a newer version instead.`,
+      text: t("services.change.downgradeBlocked", { name, current: current ?? "", target }),
       blocked: true,
     };
   }
   if (typeId === "meilisearch") {
     return {
-      text: "Meilisearch indexes do not transfer between versions automatically. The previous version's data is retained; rebuild indexes with Laravel Scout.",
+      text: t("services.change.meilisearch"),
       blocked: false,
     };
   }
   if (typeId === "postgres" && current !== null && major(current) !== major(target)) {
     return {
-      text: `Installs v${target}, restarts ${name} onto it, and removes v${current}. PostgreSQL ${major(target)} starts with an empty cluster: your PostgreSQL ${major(current)} databases stay on disk and come back if you switch back to a ${major(current)}.x version.`,
+      text: t("services.change.postgresMajor", {
+        name,
+        current,
+        target,
+        targetMajor: major(target),
+        currentMajor: major(current),
+      }),
+      blocked: false,
+    };
+  }
+  if (typeId === "mongodb" && current !== null && releaseLine(current) !== releaseLine(target)) {
+    const from = releaseLine(current);
+    return {
+      text: t("services.change.mongodbLine", { name, current, target, targetLine: releaseLine(target), from }),
       blocked: false,
     };
   }
   return {
-    text: "Installs the selected version, restarts the service onto it, and removes the current version. Your stored data is kept.",
+    text: t("services.change.default"),
     blocked: false,
   };
 }
@@ -141,7 +233,7 @@ export function changeVersionNote(
  *  the selected version when it is installed, else the newest installed. */
 export function uninstallVersion(s: ServiceStatus): string {
   if (s.selected_version && s.installed_versions.includes(s.selected_version)) return s.selected_version;
-  const sorted = [...s.installed_versions].sort(compareServiceVersions);
+  const sorted = [...s.installed_versions].sort(compareDaemonOrder);
   return sorted[sorted.length - 1] ?? "";
 }
 
@@ -159,8 +251,9 @@ export function isValidDbName(name: string): boolean {
 }
 
 /** The message shown under an invalid new database name. */
-export const DB_NAME_HINT =
-  "Use letters, digits, and underscores; start with a letter or underscore (max 63).";
+export function dbNameHint(): string {
+  return t("services.databases.nameHint");
+}
 
 /** Whether this is the S3 storage gateway (versitygw). */
 export function isS3(s: ServiceStatus): boolean {
@@ -177,20 +270,31 @@ export interface ServiceSection {
   items: ServiceStatus[];
 }
 
-const GROUP_LABELS: Record<ServiceGroup, string> = {
-  databases: "Databases",
-  cache: "Cache & search",
-  storage: "Storage",
-  site: "Per-site",
-};
+function groupLabel(group: ServiceGroup): string {
+  switch (group) {
+    case "databases":
+      return t("services.groups.databases");
+    case "cache":
+      return t("services.groups.cache");
+    case "storage":
+      return t("services.groups.storage");
+    case "site":
+      return t("services.groups.site");
+  }
+}
+
+/** Whether this is MongoDB, a database engine without SQL databases to list. */
+function isMongoDb(s: ServiceStatus): boolean {
+  return (s.type_id ?? s.service) === "mongodb";
+}
 
 /** The group a service is listed under: per-site instances, S3 storage, SQL
- *  engines, then everything else (caches, search, any kind the GUI doesn't know
- *  yet). */
+ *  engines and MongoDB, then everything else (caches, search, any kind the GUI
+ *  doesn't know yet). */
 export function serviceGroup(s: ServiceStatus): ServiceGroup {
   if (isPerSite(s)) return "site";
   if (isS3(s)) return "storage";
-  return s.supports_databases ? "databases" : "cache";
+  return s.supports_databases || isMongoDb(s) ? "databases" : "cache";
 }
 
 /** Installed services grouped for the list, in daemon order within a group and
@@ -200,7 +304,7 @@ export function serviceSections(services: ServiceStatus[]): ServiceSection[] {
   return order
     .map((group) => ({
       group,
-      label: GROUP_LABELS[group],
+      label: groupLabel(group),
       items: services.filter((s) => isInstalled(s) && serviceGroup(s) === group),
     }))
     .filter((section) => section.items.length > 0);
@@ -208,11 +312,20 @@ export function serviceSections(services: ServiceStatus[]): ServiceSection[] {
 
 /** The lowercase state word rows and the table show. */
 export function statusWord(state: ServiceRunState): string {
-  return state;
+  switch (state) {
+    case "running":
+      return t("services.state.running");
+    case "stopped":
+      return t("services.state.stopped");
+    case "failed":
+      return t("services.state.failed");
+  }
 }
 
 function countNoun(s: ServiceStatus, count: number): string {
-  return isS3(s) ? plural(count, "bucket", "buckets") : plural(count, "database", "databases");
+  return isS3(s)
+    ? t("services.counts.buckets", { count }, count)
+    : t("services.counts.databases", { count }, count);
 }
 
 /** A list row's second line: `running · :3308 · 16 databases`, or `6 buckets`
@@ -226,8 +339,10 @@ export function statusLine(s: ServiceStatus, dbCount: number | null): string {
 
 /** The inspector header's status: `Running · PID 56020`, `Stopped` or `Failed`. */
 export function headerStatus(s: ServiceStatus): string {
-  if (s.state === "running") return s.pid ? `Running · PID ${s.pid}` : "Running";
-  return s.state === "failed" ? "Failed" : "Stopped";
+  if (s.state === "running") {
+    return s.pid ? t("services.header.runningPid", { pid: String(s.pid) }) : t("common.running");
+  }
+  return s.state === "failed" ? t("services.header.failed") : t("common.stopped");
 }
 
 /** The linked site's address: its primary domain when the site has one set,
@@ -316,9 +431,9 @@ export function groupDatabases(
 
 /** The Databases card's footer: `Showing 12 of 22 · 214 test copies hidden`. */
 export function databasesFooter(counts: DatabaseCounts, hideCopies: boolean): string {
-  const base = `Showing ${counts.shown} of ${counts.total}`;
+  const base = t("services.databases.showing", { shown: counts.shown, total: counts.total });
   if (!hideCopies || counts.hiddenCopies === 0) return base;
-  return `${base} · ${plural(counts.hiddenCopies, "test copy", "test copies")} hidden`;
+  return `${base} · ${t("services.databases.copiesHidden", { count: counts.hiddenCopies }, counts.hiddenCopies)}`;
 }
 
 /** The database the Connect card starts on: the first that isn't a test copy. */
@@ -378,6 +493,15 @@ export function meilisearchEnv(port: number, prefix: string): EnvLine[] {
     `MEILISEARCH_HOST=http://127.0.0.1:${port}`,
     "MEILISEARCH_KEY=",
   ]);
+}
+
+/** The `mongodb/laravel-mongodb` block for MongoDB. The database is a fixed
+ *  placeholder: MongoDB creates a database on first write. */
+export function mongodbEnv(port: number): EnvLine[] {
+  return lines(
+    ["DB_CONNECTION=mongodb", `MONGODB_URI=mongodb://127.0.0.1:${port}`, "MONGODB_DATABASE=your_database"],
+    ["MONGODB_DATABASE"],
+  );
 }
 
 /** Where a browser reaches a site: host, scheme and port. */
@@ -455,7 +579,7 @@ export function envText(env: EnvLine[] | ReverbEnv): string {
 
 /** Which `.env` block the Connect card shows, or `none` for a kind it has no
  *  snippet for. */
-export type ConnectKind = "sql" | "redis" | "meilisearch" | "s3" | "site" | "none";
+export type ConnectKind = "sql" | "redis" | "meilisearch" | "mongodb" | "s3" | "site" | "none";
 
 /** The Connect card's block for a service. */
 export function connectKind(s: ServiceStatus): ConnectKind {
@@ -464,6 +588,7 @@ export function connectKind(s: ServiceStatus): ConnectKind {
   if (type === "mysql" || type === "mariadb" || type === "postgres") return "sql";
   if (type === "redis") return "redis";
   if (type === "meilisearch") return "meilisearch";
+  if (type === "mongodb") return "mongodb";
   if (type === "versitygw") return "s3";
   return "none";
 }
@@ -473,35 +598,33 @@ export function fileName(path: string): string {
   return path.split(/[/\\]/).pop() ?? path;
 }
 
-/** How a log line is painted: errors red, everything else plain. */
+/**
+ * How a log line is painted: errors red, everything else plain. Covers service
+ * logs and the PHP-FPM log, where PHP writes `PHP Fatal error:` in mixed case.
+ */
 export function logLineTone(line: string): "error" | "plain" {
-  return /\b(ERROR|FATAL|PANIC)\b|\[ERROR\]/.test(line) ? "error" : "plain";
+  return /\b(ERROR|FATAL|PANIC)\b|\[ERROR\]|\bPHP (Fatal|Parse) error\b/.test(line) ? "error" : "plain";
 }
 
 /** The Uninstall confirm's body; `purge` is the "Also delete the stored data" choice. */
 export function purgeCopy(name: string, dbCount: number | null, purge = false): string {
   if (purge) {
-    if (dbCount === null) return `${name} stops, its binaries are removed and its stored data is deleted.`;
-    return `${name} stops, its binaries are removed and ${plural(dbCount, "database", "databases")} ${dbCount === 1 ? "is" : "are"} deleted.`;
+    if (dbCount === null) return t("services.uninstall.purgeData", { name });
+    return t("services.uninstall.purgeDatabases", { name, count: dbCount }, dbCount);
   }
-  if (dbCount === null) {
-    return `${name} stops and its binaries are removed. Your stored data stays on disk, so reinstalling picks it back up.`;
-  }
-  if (dbCount === 1) {
-    return `${name} stops and its binaries are removed. Your 1 database stays on disk, so reinstalling picks it back up.`;
-  }
-  return `${name} stops and its binaries are removed. Your ${dbCount} databases stay on disk, so reinstalling picks them back up.`;
+  if (dbCount === null) return t("services.uninstall.keepData", { name });
+  return t("services.uninstall.keepDatabases", { name, count: dbCount }, dbCount);
 }
 
 /** Instant feedback for a new bucket name: the S3 length, character and
  *  start/end rules plus no `..`. The daemon re-validates authoritatively and
  *  alone enforces the reserved prefixes, suffixes and IP-address form. */
 export function bucketNameError(name: string): string | null {
-  if (!/^[a-z0-9.-]*$/.test(name)) return "Use lowercase letters, digits, hyphens and dots only.";
-  if (name.length < 3) return "Use at least 3 characters.";
-  if (name.length > 63) return "Use at most 63 characters.";
-  if (!/^[a-z0-9]/.test(name) || !/[a-z0-9]$/.test(name)) return "Start and end with a letter or digit.";
-  if (name.includes("..")) return "Don't use two dots in a row.";
+  if (!/^[a-z0-9.-]*$/.test(name)) return t("services.buckets.nameChars");
+  if (name.length < 3) return t("services.buckets.nameShort");
+  if (name.length > 63) return t("services.buckets.nameLong");
+  if (!/^[a-z0-9]/.test(name) || !/[a-z0-9]$/.test(name)) return t("services.buckets.nameEnds");
+  if (name.includes("..")) return t("services.buckets.nameDots");
   return null;
 }
 
@@ -511,8 +634,9 @@ export function isValidBucketName(name: string): boolean {
 }
 
 /** The hint under the new-bucket field. */
-export const BUCKET_NAME_HINT =
-  "3–63 characters: lowercase letters, digits, hyphens and dots. Starts and ends with a letter or digit.";
+export function bucketNameHint(): string {
+  return t("services.buckets.nameHint");
+}
 
 const COUNT = new Intl.NumberFormat("en-US");
 
@@ -531,15 +655,15 @@ export function formatBytes(bytes: number): string {
 
 /** A bucket row's object count: `empty`, `1 object`, `1,284 objects`. */
 export function objectsLabel(n: number): string {
-  if (n === 0) return "empty";
-  return `${COUNT.format(n)} ${n === 1 ? "object" : "objects"}`;
+  if (n === 0) return t("services.buckets.empty");
+  return t("services.counts.objects", { count: COUNT.format(n) }, n);
 }
 
 /** The Buckets card's footer: `6 buckets · 5,535 objects · 4.0 GB`. */
 export function bucketsFooter(count: number, objects: number, bytes: number): string {
   return [
-    plural(count, "bucket", "buckets"),
-    `${COUNT.format(objects)} ${objects === 1 ? "object" : "objects"}`,
+    t("services.counts.buckets", { count }, count),
+    t("services.counts.objects", { count: COUNT.format(objects) }, objects),
     formatBytes(bytes),
   ].join(" · ");
 }
@@ -565,21 +689,16 @@ export function s3Env(endpoint: string, accessKey: string, secret: string | null
 }
 
 /** The Uninstall confirm's purge checkbox label for S3. */
-export const S3_PURGE_LABEL = "Also delete the stored buckets";
+export function s3PurgeLabel(): string {
+  return t("services.uninstall.s3PurgeLabel");
+}
 
 /** The Uninstall confirm's body for S3; `purge` deletes the buckets and keys. */
 export function s3UninstallCopy(bucketCount: number | null, purge: boolean): string {
   if (purge) {
-    if (bucketCount === null) {
-      return "The gateway stops, its binary is removed, and your buckets and access keys are deleted. Reinstalling generates new keys.";
-    }
-    return `The gateway stops, its binary is removed, and your ${plural(bucketCount, "bucket", "buckets")} and access keys are deleted. Reinstalling generates new keys.`;
+    if (bucketCount === null) return t("services.uninstall.s3PurgeAll");
+    return t("services.uninstall.s3PurgeBuckets", { count: bucketCount }, bucketCount);
   }
-  if (bucketCount === null) {
-    return "The gateway stops and its binary is removed. Your buckets stay on disk as plain folders, so reinstalling picks them back up.";
-  }
-  if (bucketCount === 1) {
-    return "The gateway stops and its binary is removed. Your 1 bucket stays on disk as a plain folder, so reinstalling picks it back up.";
-  }
-  return `The gateway stops and its binary is removed. Your ${bucketCount} buckets stay on disk as plain folders, so reinstalling picks them back up.`;
+  if (bucketCount === null) return t("services.uninstall.s3KeepAll");
+  return t("services.uninstall.s3KeepBuckets", { count: bucketCount }, bucketCount);
 }

@@ -51,12 +51,17 @@ pub enum Command {
     },
     /// Set the PHP version. One argument (`yerd use 8.5`) sets the **global**
     /// default - the terminal `php` shim and the site fallback. Two arguments
-    /// (`yerd use <site> 8.5`) set a single site's version.
+    /// (`yerd use <site> 8.5`) pin a single site's version, and
+    /// `yerd use <site> --default` clears that pin so the site follows the
+    /// global default.
     Use {
-        /// A PHP version (global) or a site name (when `version` is given).
+        /// A PHP version (global) or a site name (with `version` or `--default`).
         first: String,
         /// PHP version for the named site; omit to set the global default.
         version: Option<String>,
+        /// Clear the named site's PHP pin, so it follows the global default.
+        #[arg(long, conflicts_with = "version")]
+        default: bool,
     },
     /// Manage per-version PHP settings (currently: custom extensions).
     Php {
@@ -135,7 +140,9 @@ pub enum Command {
     },
     /// List local managed services and their status.
     Services,
-    /// List installable dev tools (Composer, Node, Bun, Go) and their install status.
+    /// List installable dev tools (Composer, Node, Bun, pnpm, Laravel, WP-CLI,
+    /// cloudflared, ngrok, zrok, rustup, Go, Laravel CLI, Adminer) and their
+    /// install status.
     Tools,
     /// Manage a dev tool (e.g. configure custom external path).
     Tool {
@@ -155,17 +162,13 @@ pub enum Command {
         )]
         args: Vec<std::ffi::OsString>,
     },
-    /// Manage a local service (redis, mysql, mariadb, postgres, meilisearch).
-    /// List installable dev tools (Composer, Node, Bun, pnpm, Laravel, WP-CLI,
-    /// cloudflared, ngrok, zrok) and their install status.
- 
     /// Manage installed Node versions and defaults.
     Node {
-        /// What to do.S
+        /// What to do.
         #[command(subcommand)]
         action: NodeAction,
     },
-    /// Manage a local service (redis, mysql, mariadb, postgres, meilisearch, versitygw).
+    /// Manage a local service (redis, mysql, mariadb, postgres, mongodb, meilisearch, versitygw).
     Service {
         /// What to do.
         #[command(subcommand)]
@@ -176,6 +179,13 @@ pub enum Command {
         /// What to do.
         #[command(subcommand)]
         action: DbAction,
+    },
+    /// Open a running SQL service in Adminer, already signed in, or show or
+    /// change the domain Adminer answers on.
+    Adminer {
+        /// What to do.
+        #[command(subcommand)]
+        action: AdminerAction,
     },
     /// Manage buckets in the running S3 storage service (versitygw).
     S3 {
@@ -266,6 +276,15 @@ pub enum Command {
         #[command(subcommand)]
         action: HeaderAction,
     },
+    /// Manage a site's on-demand processes: commands such as `npm run dev` or
+    /// `php artisan horizon` that Yerd starts when the site is first
+    /// requested, holds the request until they are ready, and stops after the
+    /// site has been idle.
+    Processes {
+        /// What to do.
+        #[command(subcommand)]
+        action: ProcessesAction,
+    },
     /// Grant yerd OS-level privileges (run via `sudo`). No subcommand = all.
     Elevate {
         /// Which privilege to grant; omit to grant all.
@@ -276,7 +295,13 @@ pub enum Command {
     Unelevate {
         /// Which privilege to revert; omit to revert all.
         #[command(subcommand)]
-        target: Option<ElevateTarget>,
+        target: Option<UnelevateTarget>,
+    },
+    /// Change the TLD Yerd serves sites on (run via `sudo`).
+    Tld {
+        /// What to do.
+        #[command(subcommand)]
+        action: TldAction,
     },
     /// Add or remove yerd's shim directory (`php`, `composer`, …) from your
     /// shell's PATH. Local - does not talk to the daemon.
@@ -336,6 +361,22 @@ pub enum Command {
         )]
         args: Vec<std::ffi::OsString>,
     },
+    /// Run PHP code once in a Laravel site's application context, through
+    /// `php artisan tinker` with the site's PHP version. Prints the code's
+    /// output and the value of its last expression; an exception exits 1.
+    /// Ctrl-C cancels the run.
+    Tinker {
+        /// Site name. Defaults to the site containing the current directory.
+        site: Option<String>,
+        /// The code to run, e.g. `User::count()`, or `-` to read it from stdin.
+        #[arg(
+            short = 'e',
+            long = "execute",
+            value_name = "CODE",
+            allow_hyphen_values = true
+        )]
+        execute: String,
+    },
     /// Print the absolute path of the binary `yerd exec` would use, resolved
     /// the same way (current directory's site, or `--site <name>`). With
     /// `--json`, reports the version and which site it came from too. Local -
@@ -350,19 +391,38 @@ pub enum Command {
     /// Serve Yerd's tools to AI agents over MCP on stdin/stdout. Not meant to be
     /// run by hand: an agent spawns it. Register it once, e.g.
     /// `claude mcp add --scope user yerd -- yerd mcp`. Tools are served only
-    /// when AI Agents is enabled in Yerd's General settings.
+    /// when AI agents (MCP) is enabled in Yerd's Integrations and security settings.
     Mcp,
     /// Set up the project in the current directory from its `.yerd.toml`.
     /// With a file, applies it (links the folder, sets PHP, HTTPS, domains,
     /// headers, proxy rules, Node and services). Without one, runs a short
     /// wizard prefilled from the current site, writes the file, then applies it.
     Init,
+    /// Import every site another tool knows on this machine into Yerd: parks
+    /// its parked folders, links its sites, writes each project's settings to
+    /// a new `.yerd.toml` and recreates its proxies. Shows the plan first and
+    /// asks before changing anything; the other tool's files are only read.
+    Migrate {
+        /// The tool to import from.
+        tool: MigrateTool,
+        /// Import without asking. Processes are not trusted, so they are
+        /// skipped with a warning.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Expose your `.test` sites to other devices on the LAN, or check/disable
     /// that exposure. See `yerd remote-setup` to provision a device.
     Lan {
         /// What to do.
         #[command(subcommand)]
         action: LanAction,
+    },
+    /// Show or set the interface language of the CLI and the desktop app.
+    /// Without an argument, prints the current language.
+    Language {
+        /// The language to switch to.
+        #[arg(value_enum)]
+        language: Option<LanguageArg>,
     },
     /// Mint a one-time bootstrap command to provision another device (installs
     /// Yerd's CA and points its `.test` resolver here). Requires LAN mode on.
@@ -381,6 +441,142 @@ pub enum Command {
         #[command(subcommand)]
         action: XdebugAction,
     },
+    /// Serve a Laravel Rust site with Yerd: turn on running its `npm run dev`
+    /// on the first request, turn it off, or show its port and the manual
+    /// command.
+    LaravelRust {
+        /// What to do.
+        #[command(subcommand)]
+        action: LaravelRustAction,
+    },
+    /// Serve a Laravel Go site with Yerd: turn on running its `npm run dev`
+    /// on the first request, turn it off, or show its port, the manual
+    /// command and whether the Go it needs is available.
+    LaravelGo {
+        /// What to do.
+        #[command(subcommand)]
+        action: LaravelGoAction,
+    },
+}
+
+/// `yerd laravel-go <action>`.
+#[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum LaravelGoAction {
+    /// Let Yerd run the site's `npm run dev` on its port when the site is
+    /// first requested (the default for a newly detected site).
+    On {
+        /// Site name.
+        site: String,
+    },
+    /// Stop Yerd running the site's dev server; run it yourself instead.
+    Off {
+        /// Site name.
+        site: String,
+    },
+    /// Show the site's port, whether Yerd runs it, any Go problem and any
+    /// setup hint.
+    Status {
+        /// Site name.
+        site: String,
+    },
+    /// Create a new Laravel Go site with the official Laravel CLI
+    /// (`laravel new <name> --go`), wired to the chosen database. Needs Go
+    /// 1.27 or newer and Laravel CLI 0.5.0 or newer (`yerd install tool go`,
+    /// `yerd install tool laravel-cli`).
+    New {
+        /// The app and site name: a letter, then letters, digits or `-`.
+        name: String,
+        /// The folder to create the project in (defaults to the current
+        /// directory). A parked folder serves it automatically; any other
+        /// folder links it.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// The database to use. `postgres` and `mysql` use Yerd's service and
+        /// create a database named after the site.
+        #[arg(long, value_enum, default_value = "sqlite")]
+        database: DatabaseArg,
+        /// Serve the new site over HTTPS.
+        #[arg(long)]
+        secure: bool,
+    },
+}
+
+/// `yerd laravel-rust <action>`.
+#[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum LaravelRustAction {
+    /// Let Yerd run the site's `npm run dev` on its port when the site is
+    /// first requested (the default for a newly detected site).
+    On {
+        /// Site name.
+        site: String,
+    },
+    /// Stop Yerd running the site's dev server; run it yourself instead.
+    Off {
+        /// Site name.
+        site: String,
+    },
+    /// Show the site's port, whether Yerd runs it, and any setup hint.
+    Status {
+        /// Site name.
+        site: String,
+    },
+    /// Create a new Laravel Rust site with the official Laravel CLI
+    /// (`laravel new <name> --rust`), wired to the chosen database. Needs
+    /// Rust 1.99 or newer.
+    New {
+        /// The app and site name: a letter, then letters, digits or `-`.
+        name: String,
+        /// The folder to create the project in (defaults to the current
+        /// directory). A parked folder serves it automatically; any other
+        /// folder links it.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// The database to use. `postgres` and `mysql` use Yerd's service and
+        /// create a database named after the site.
+        #[arg(long, value_enum, default_value = "sqlite")]
+        database: DatabaseArg,
+        /// Serve the new site over HTTPS.
+        #[arg(long)]
+        secure: bool,
+    },
+}
+
+/// A tool `yerd migrate` imports from.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrateTool {
+    /// Laravel Herd (macOS).
+    Herd,
+    /// Laravel Valet (macOS).
+    Valet,
+    /// Lerd.
+    Lerd,
+    /// Flock.
+    Flock,
+}
+
+impl MigrateTool {
+    /// The wire tool.
+    #[must_use]
+    pub fn wire(self) -> yerd_ipc::MigrationTool {
+        match self {
+            Self::Herd => yerd_ipc::MigrationTool::Herd,
+            Self::Valet => yerd_ipc::MigrationTool::Valet,
+            Self::Lerd => yerd_ipc::MigrationTool::Lerd,
+            Self::Flock => yerd_ipc::MigrationTool::Flock,
+        }
+    }
+}
+
+/// A database for `yerd laravel-rust new` and `yerd laravel-go new`
+/// (`--database`).
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatabaseArg {
+    /// `SQLite`, a file inside the project.
+    Sqlite,
+    /// `PostgreSQL`, via Yerd's service.
+    Postgres,
+    /// `MySQL`, via Yerd's service.
+    Mysql,
 }
 
 /// `yerd xdebug <action>`.
@@ -452,15 +648,60 @@ pub enum OutboundProxyAction {
 }
 
 /// `yerd lan <action>`.
-#[derive(clap::Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum LanAction {
     /// Turn LAN exposure on (persists + restarts the daemon to re-bind).
     Enable,
     /// Turn LAN exposure off (persists + restarts the daemon to re-bind).
     Disable,
-    /// Show LAN exposure state: configured vs effective, the LAN IP, and the
-    /// next privileged step if any.
+    /// Show LAN exposure state: configured vs effective, the LAN IP, the
+    /// sites open on the LAN with a QR code each, and the next privileged step
+    /// if any.
     Status,
+    /// Serve a site on its own LAN port at `http://<lan-ip>:<port>`, so a
+    /// phone can open it without resolving `.test`. Prints the URL and a QR
+    /// code. The port is saved and kept.
+    Open {
+        /// Site name (for example `app` or `app.test`).
+        site: String,
+    },
+    /// Stop serving a site on its LAN port and forget the port.
+    Close {
+        /// Site name (for example `app` or `app.test`).
+        site: String,
+    },
+}
+
+/// A language `yerd language` can switch to.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LanguageArg {
+    /// English.
+    En,
+    /// French.
+    Fr,
+    /// Spanish.
+    Es,
+    /// Dutch.
+    Nl,
+    /// German.
+    De,
+    /// Simplified Chinese.
+    Zh,
+}
+
+impl LanguageArg {
+    /// The domain language this argument names.
+    #[must_use]
+    pub fn language(self) -> yerd_core::Language {
+        match self {
+            Self::En => yerd_core::Language::En,
+            Self::Fr => yerd_core::Language::Fr,
+            Self::Es => yerd_core::Language::Es,
+            Self::Nl => yerd_core::Language::Nl,
+            Self::De => yerd_core::Language::De,
+            Self::Zh => yerd_core::Language::Zh,
+        }
+    }
 }
 
 /// A tool `yerd exec` can run under a project's selected PHP or Node version.
@@ -519,6 +760,31 @@ pub enum PathAction {
     Uninstall,
     /// Print the shell snippet without modifying any file (for manual `eval`).
     Print,
+}
+
+/// Action of `yerd tld`.
+#[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum TldAction {
+    /// Serve sites on `*.<name>` instead of the current TLD (run via `sudo`).
+    Set {
+        /// The new TLD: a single label that is not a public TLD, `local`,
+        /// `localhost`, `onion`, `invalid`, a number (`123`, `0x1f`) or an
+        /// `xn--` label.
+        name: String,
+    },
+    /// Go back to the default `.test` TLD (run via `sudo`).
+    Reset,
+}
+
+impl TldAction {
+    /// The TLD this action switches to; `reset` means `test`.
+    #[must_use]
+    pub fn target(&self) -> &str {
+        match self {
+            Self::Set { name } => name,
+            Self::Reset => "test",
+        }
+    }
 }
 
 /// Action of `yerd daemon`.
@@ -609,6 +875,213 @@ pub enum RouteAction {
     },
 }
 
+/// Action of `yerd processes`.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum ProcessesAction {
+    /// List every site's processes with their state, or one site's.
+    List {
+        /// Site name; omit to list every site with processes.
+        site: Option<String>,
+    },
+    /// Start a site's processes and wait until they are ready (up to two
+    /// minutes). With no process name, warms the site as a first request
+    /// would and also starts its `always` and `manual` processes.
+    Start {
+        /// Site name.
+        site: String,
+        /// Process name; omit for the whole site.
+        name: Option<String>,
+    },
+    /// Stop a site's processes. Naming an `on_request` process stops the
+    /// site's whole `on_request` set (they warm up together); naming an
+    /// `always` or `manual` process stops just that one.
+    Stop {
+        /// Site name.
+        site: String,
+        /// Process name; omit to stop every process on the site.
+        name: Option<String>,
+    },
+    /// Restart one running process on its own, leaving the rest of the site
+    /// running (for example Horizon, to pick up changed code). A stopped
+    /// process is started instead. Waits until the new process is ready.
+    Restart {
+        /// Site name.
+        site: String,
+        /// Process name.
+        name: String,
+    },
+    /// Print the tail of a process's log.
+    Logs {
+        /// Site name.
+        site: String,
+        /// Process name.
+        name: String,
+        /// How many trailing lines to print.
+        #[arg(short = 'n', long, default_value_t = 100)]
+        lines: u32,
+    },
+    /// Add a process to a site.
+    Add {
+        /// Site name.
+        site: String,
+        /// Process name (`[a-z0-9][a-z0-9_-]*`, at most 32 characters).
+        name: String,
+        /// The command line, run through your login shell (quote it).
+        command: String,
+        /// Process options.
+        #[command(flatten)]
+        options: ProcessOptions,
+    },
+    /// Change a process definition. Only the flags given change.
+    Edit {
+        /// Site name.
+        site: String,
+        /// The current process name.
+        name: String,
+        /// Rename the process.
+        #[arg(long = "name", value_name = "NEW_NAME")]
+        new_name: Option<String>,
+        /// The new command line (quote it).
+        #[arg(long, allow_hyphen_values = true)]
+        command: Option<String>,
+        /// Run from the site's document root again instead of `--cwd`.
+        #[arg(long, conflicts_with = "cwd")]
+        no_cwd: bool,
+        /// Process options.
+        #[command(flatten)]
+        options: ProcessOptions,
+    },
+    /// Remove a process from a site, stopping it first.
+    Remove {
+        /// Site name.
+        site: String,
+        /// Process name.
+        name: String,
+    },
+    /// Show or change a site's idle timeout and wake setting. With no flags,
+    /// shows the site's processes and settings. `default` clears the site's
+    /// override so the global default (`yerd processes defaults`) applies.
+    Settings {
+        /// Site name.
+        site: String,
+        /// Minutes without requests before `on_request` processes stop, or
+        /// `default`.
+        #[arg(
+            long,
+            visible_alias = "idle-minutes",
+            value_name = "MINUTES|default",
+            value_parser = crate::processes_cmd::parse_count
+        )]
+        idle_timeout: Option<crate::processes_cmd::OrDefault<u32>>,
+        /// Whether tunnel and LAN requests may start processes: `on`, `off`
+        /// or `default`.
+        #[arg(
+            long,
+            visible_alias = "wake-on-share",
+            value_name = "on|off|default",
+            value_parser = crate::processes_cmd::parse_switch
+        )]
+        wake_on_shared: Option<crate::processes_cmd::OrDefault<bool>>,
+    },
+    /// Show or change the global defaults every site uses unless it overrides
+    /// them. With no flags, shows them. Any value may be `default` to restore
+    /// the built-in value.
+    Defaults {
+        /// Idle minutes before `on_request` processes stop.
+        #[arg(long, value_name = "N|default", value_parser = crate::processes_cmd::parse_count)]
+        idle_minutes: Option<crate::processes_cmd::OrDefault<u32>>,
+        /// Seconds a non-browser request is held while processes start.
+        #[arg(long, value_name = "N|default", value_parser = crate::processes_cmd::parse_count)]
+        hold_secs: Option<crate::processes_cmd::OrDefault<u32>>,
+        /// Seconds a failed start shows its error before requests retry it.
+        #[arg(long, value_name = "N|default", value_parser = crate::processes_cmd::parse_count)]
+        failure_cooldown_secs: Option<crate::processes_cmd::OrDefault<u32>>,
+        /// Seconds one `run` process may take.
+        #[arg(long, value_name = "N|default", value_parser = crate::processes_cmd::parse_count)]
+        run_timeout_secs: Option<crate::processes_cmd::OrDefault<u32>>,
+        /// Seconds a `daemon` with no readiness check must stay alive to count
+        /// as ready.
+        #[arg(long, value_name = "N|default", value_parser = crate::processes_cmd::parse_count)]
+        alive_secs: Option<crate::processes_cmd::OrDefault<u32>>,
+        /// Seconds between the stop signal and a forced kill.
+        #[arg(long, value_name = "N|default", value_parser = crate::processes_cmd::parse_count)]
+        stop_grace_secs: Option<crate::processes_cmd::OrDefault<u32>>,
+        /// MiB a process log may reach before it is rotated to
+        /// `<name>.log.1`.
+        #[arg(long, value_name = "N|default", value_parser = crate::processes_cmd::parse_count)]
+        log_max_mb: Option<crate::processes_cmd::OrDefault<u32>>,
+        /// Whether tunnel and LAN requests may start processes: `true`,
+        /// `false` or `default`.
+        #[arg(
+            long,
+            value_name = "true|false|default",
+            value_parser = crate::processes_cmd::parse_switch
+        )]
+        wake_on_shared: Option<crate::processes_cmd::OrDefault<bool>>,
+        /// Restore built-in values: every field with no value, or one field
+        /// (e.g. `--reset idle-minutes`). Repeatable.
+        #[arg(
+            long,
+            value_name = "FIELD",
+            num_args = 0..=1,
+            default_missing_value = "all",
+            value_parser = crate::processes_cmd::parse_reset
+        )]
+        reset: Vec<crate::processes_cmd::ResetArg>,
+    },
+}
+
+/// Definition flags shared by `yerd processes add` and `edit`.
+#[derive(clap::Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessOptions {
+    /// `daemon` keeps running while the site is warm; `run` must exit 0
+    /// before the site serves.
+    #[arg(long, value_enum)]
+    pub kind: Option<ProcessKindArg>,
+    /// `on-request` starts with the first request and stops when idle;
+    /// `always` starts with Yerd; `manual` starts only with `yerd processes
+    /// start`.
+    #[arg(long, value_enum)]
+    pub mode: Option<ProcessModeArg>,
+    /// Working directory relative to the site's document root.
+    #[arg(long, value_name = "DIR")]
+    pub cwd: Option<String>,
+    /// How a `daemon` proves it is ready: `tcp:<port>`, `file:<path>`,
+    /// `delay:<secs>`, or `default` (still running after the global
+    /// `alive_secs`).
+    #[arg(long, value_name = "CHECK", value_parser = crate::processes_cmd::parse_ready)]
+    pub ready: Option<crate::processes_cmd::OrDefault<yerd_core::site_process::Readiness>>,
+    /// The graceful stop signal: `term`, `int` or `quit` (any case, `SIG`
+    /// prefix optional).
+    #[arg(long, value_name = "SIGNAL", value_parser = crate::processes_cmd::parse_stop_signal)]
+    pub stop_signal: Option<yerd_core::site_process::StopSignal>,
+    /// Seconds between the stop signal and a forced kill, or `default` for
+    /// the global `stop_grace_secs`.
+    #[arg(long, value_name = "SECS|default", value_parser = crate::processes_cmd::parse_count)]
+    pub stop_grace: Option<crate::processes_cmd::OrDefault<u32>>,
+}
+
+/// `--kind` of `yerd processes add|edit`.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessKindArg {
+    /// One-shot: must exit 0 before the site serves.
+    Run,
+    /// Long-running.
+    Daemon,
+}
+
+/// `--mode` of `yerd processes add|edit`.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessModeArg {
+    /// Started by the first request, stopped when the site is idle.
+    #[value(alias = "on_request")]
+    OnRequest,
+    /// Started with Yerd and never idle-stopped.
+    Always,
+    /// Started and stopped only by `yerd processes start|stop`.
+    Manual,
+}
+
 /// Action of `yerd header`.
 #[derive(clap::Subcommand, Debug, Clone)]
 pub enum HeaderAction {
@@ -687,7 +1160,8 @@ pub enum ServiceAction {
     Available,
     /// Install a service version (downloads a prebuilt build).
     Install {
-        /// Service id: `redis`, `mysql`, `mariadb`, `postgres`, `meilisearch`, or `versitygw`.
+        /// Service id: `redis`, `mysql`, `mariadb`, `postgres`, `mongodb`, `meilisearch`, or
+        /// `versitygw`.
         service: String,
         /// Version to install, e.g. `8` (see `yerd service available`).
         version: String,
@@ -700,22 +1174,30 @@ pub enum ServiceAction {
         /// Version to switch to, e.g. `9.1.0` (see `yerd service available`).
         version: String,
     },
+    /// Update a service to the newest patch of its release line. Keeps its
+    /// data; restarts it only if it was running.
+    Update {
+        /// Service id.
+        service: String,
+    },
     /// Uninstall a service version. Keeps the datadir unless `--purge`.
     Uninstall {
         /// Service id.
         service: String,
         /// Version to remove.
         version: String,
-        /// Also delete the engine's stored data (destructive).
+        /// Also delete the engine's stored data (destructive). Refused while
+        /// another installed version still uses the same data directory.
         #[arg(long)]
         purge: bool,
     },
-    /// Start (and enable auto-start for) a service.
+    /// Start a service. Keeps its auto-start setting, but saves it on for a
+    /// service with no saved settings yet (see `yerd service set-autostart`).
     Start {
         /// Service id.
         service: String,
     },
-    /// Stop (and disable auto-start for) a service.
+    /// Stop a service without changing its auto-start (see `yerd service set-autostart`).
     Stop {
         /// Service id.
         service: String,
@@ -768,8 +1250,8 @@ pub enum ServiceAction {
     /// Add a new service instance (a DB/cache/search engine, or a per-site app
     /// server like `reverb`).
     Add {
-        /// Service type id: `redis`, `mysql`, `mariadb`, `postgres`, `meilisearch`, `versitygw`,
-        /// or `reverb`.
+        /// Service type id: `redis`, `mysql`, `mariadb`, `postgres`, `mongodb`, `meilisearch`,
+        /// `versitygw`, or `reverb`.
         #[arg(long = "type")]
         type_id: String,
         /// Linked site name (required for a per-site type like `reverb`).
@@ -837,7 +1319,12 @@ pub enum TunnelAction {
         provider: Option<TunnelProviderArg>,
     },
     /// Show live tunnels and `cloudflared` install status.
-    Status,
+    Status {
+        /// Also print a QR code for each share's public URL, to open it on a
+        /// phone.
+        #[arg(long)]
+        qr: bool,
+    },
     /// Log in to a Cloudflare account (opens a browser) for Named Tunnels.
     Login,
     /// Create a named tunnel on the logged-in account.
@@ -975,6 +1462,25 @@ impl TunnelProviderArg {
     }
 }
 
+/// Action of `yerd adminer`.
+#[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum AdminerAction {
+    /// Open Adminer in your browser, signed in to a running SQL service.
+    /// Prints the single-use login URL, valid for 30 seconds.
+    Open {
+        /// Service id: `mysql`, `mariadb`, or `postgres`.
+        service: String,
+        /// The database to open. Defaults to the server overview.
+        database: Option<String>,
+    },
+    /// Show the domain Adminer answers on, or move it to another one (for
+    /// example `db.test`). Setting `adminer.test` restores the default.
+    Domain {
+        /// The new domain. Omit it to show the current one.
+        domain: Option<String>,
+    },
+}
+
 /// Action of `yerd db`.
 #[derive(clap::Subcommand, Debug, Clone)]
 pub enum DbAction {
@@ -997,24 +1503,107 @@ pub enum DbAction {
         service: String,
         /// Database name to drop.
         name: String,
+        /// Skip the confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
-    /// Back a database up to a plain-SQL file.
+    /// Back a database up to a SQL file (gzip-compressed when the file name ends in `.gz`).
     Backup {
         /// Service id.
         service: String,
         /// Database name to dump.
         name: String,
-        /// Destination file (relative paths resolve against your current directory).
+        /// Destination `.sql` or `.sql.gz` file (relative paths resolve against your
+        /// current directory).
         path: PathBuf,
     },
-    /// Restore a database from a plain-SQL file (the database must already exist).
+    /// Replace a database with a `.sql` or `.sql.gz` file (saves a snapshot of the
+    /// current state, then drops and recreates the database).
     Restore {
         /// Service id.
         service: String,
         /// Database name to restore into.
         name: String,
-        /// Source file to replay (relative paths resolve against your current directory).
+        /// Source `.sql` or `.sql.gz` file to replay (relative paths resolve against your
+        /// current directory).
         path: PathBuf,
+        /// Skip the confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Don't save a snapshot of the current state before dropping the database.
+        #[arg(long)]
+        no_snapshot: bool,
+    },
+    /// Import a `.sql` or `.sql.gz` file into a database, creating it when missing.
+    Import {
+        /// Service id.
+        service: String,
+        /// Database name to import into (never dropped; the file's own statements still run).
+        name: String,
+        /// Source `.sql` or `.sql.gz` file (relative paths resolve against your current
+        /// directory).
+        path: PathBuf,
+    },
+    /// Take, list, restore and delete compressed database snapshots.
+    Snapshot {
+        /// What to do.
+        #[command(subcommand)]
+        action: DbSnapshotAction,
+    },
+}
+
+/// Action of `yerd db snapshot`.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum DbSnapshotAction {
+    /// Take a gzip snapshot of a database.
+    Create {
+        /// Service id.
+        service: String,
+        /// Database name to snapshot.
+        name: String,
+        /// Optional snapshot name (letters, digits, `-` and `_`); named snapshots are
+        /// never pruned.
+        snapshot_name: Option<String>,
+    },
+    /// List a database's snapshots, newest first.
+    List {
+        /// Service id.
+        service: String,
+        /// Database name.
+        name: String,
+    },
+    /// Replace a database with one of its snapshots (saves a snapshot of the
+    /// current state, then drops and recreates it).
+    Restore {
+        /// Service id.
+        service: String,
+        /// Database name.
+        name: String,
+        /// Snapshot id, as shown by `yerd db snapshot list`.
+        id: String,
+        /// Skip the confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Don't save a snapshot of the current state before dropping the database.
+        #[arg(long)]
+        no_snapshot: bool,
+    },
+    /// Delete one snapshot.
+    Delete {
+        /// Service id.
+        service: String,
+        /// Database name.
+        name: String,
+        /// Snapshot id, as shown by `yerd db snapshot list`.
+        id: String,
+        /// Skip the confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+    /// Set how many unnamed snapshots to keep per database (all databases).
+    Keep {
+        /// Number of unnamed snapshots to keep (1 or more).
+        count: u32,
     },
 }
 
@@ -1032,6 +1621,9 @@ pub enum S3Action {
     DropBucket {
         /// Bucket name to delete.
         name: String,
+        /// Skip the confirmation prompt.
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Show a bucket's object count and total size.
     BucketStats {
@@ -1089,6 +1681,15 @@ pub enum PhpAction {
         /// The pool setting action.
         #[command(subcommand)]
         action: PhpPoolAction,
+    },
+    /// Print the tail of a PHP version's FPM log for the running daemon:
+    /// fatal errors, timeouts and worker crashes that never reach the app.
+    Logs {
+        /// PHP version, e.g. `8.3`.
+        version: String,
+        /// How many trailing lines to print.
+        #[arg(short = 'n', long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..))]
+        lines: u32,
     },
 }
 
@@ -1225,10 +1826,10 @@ pub enum UninstallTarget {
         version: String,
     },
     /// Uninstall a dev tool (`composer`, `node`, `bun`, `pnpm`, `laravel`, `wp-cli`,
-    /// `cloudflared`, `ngrok`, `zrok`).
+    /// `cloudflared`, `ngrok`, `zrok`, `go`, `adminer`).
     Tool {
         /// Tool id: `composer`, `node`, `bun`, `pnpm`, `laravel`, `wp-cli`,
-        /// `cloudflared`, `ngrok`, or `zrok`.
+        /// `cloudflared`, `ngrok`, `zrok`, `go`, or `adminer`.
         id: String,
     },
 }
@@ -1246,11 +1847,22 @@ pub enum InstallTarget {
         #[arg(long)]
         legacy: bool,
     },
-    /// Install a dev tool (`composer`, `node`, `bun`, `go`, `laravel`, `wp-cli`) at
-    /// its latest release.
+    /// Install a dev tool (`composer`, `node`, `bun`, `pnpm`, `laravel`, `wp-cli`,
+    /// `cloudflared`, `ngrok`, `zrok`, `rustup`, `go`, `laravel-cli`, `adminer`)
+    /// at its latest release.
+    ///
+    /// Run it again to update a tool. For a rustup already on your machine it
+    /// updates the stable Rust toolchain (`rustup update stable`).
+    /// `laravel-cli` is the official Laravel CLI that New site uses for
+    /// Laravel Rust and Go; it is not put on your PATH, where `laravel` stays
+    /// the Laravel Installer.
     Tool {
-        /// Tool id: `composer`, `node`, `bun`, `go`, `laravel`, or `wp-cli`.
+        /// Tool id: `composer`, `node`, `bun`, `pnpm`, `laravel`, `wp-cli`,
+        /// `cloudflared`, `ngrok`, `zrok`, `rustup`, `go`, `laravel-cli`, or
+        /// `adminer`.
         id: String,
+        /// Optional Node release selector, e.g. 24, v24.1.0, lts/* or lts/iron.
+        version: Option<String>,
     },
 }
 
@@ -1266,14 +1878,6 @@ pub enum ToolAction {
         /// Clear the custom path.
         #[arg(long, conflicts_with = "path")]
         reset: bool,
-    /// Install a dev tool (`composer`, `node`, `bun`, `pnpm`, `laravel`, `wp-cli`,
-    /// `cloudflared`, `ngrok`, `zrok`) at its latest release.
-    Tool {
-        /// Tool id: `composer`, `node`, `bun`, `pnpm`, `laravel`, `wp-cli`,
-        /// `cloudflared`, `ngrok`, or `zrok`.
-        id: String,
-        /// Optional Node release selector, e.g. 24, v24.1.0, lts/* or lts/iron.
-        version: Option<String>,
     },
 }
 
@@ -1322,6 +1926,31 @@ pub enum ElevateTarget {
     Lan,
 }
 
+/// A single privilege `yerd unelevate` reverts. Mirrors [`ElevateTarget`]
+/// variant for variant, with help that describes the undo.
+#[derive(clap::Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnelevateTarget {
+    /// Remove the local CA from the system trust store.
+    Trust,
+    /// Stop routing `*.<tld>` to Yerd's DNS server.
+    Resolver,
+    /// Remove access to ports 80/443.
+    Ports,
+    /// Uninstall the macOS LAN port forwarder.
+    Lan,
+}
+
+impl From<UnelevateTarget> for ElevateTarget {
+    fn from(target: UnelevateTarget) -> Self {
+        match target {
+            UnelevateTarget::Trust => Self::Trust,
+            UnelevateTarget::Resolver => Self::Resolver,
+            UnelevateTarget::Ports => Self::Ports,
+            UnelevateTarget::Lan => Self::Lan,
+        }
+    }
+}
+
 /// Node version management.
 #[derive(clap::Subcommand, Debug, Clone)]
 pub enum NodeAction {
@@ -1361,6 +1990,194 @@ mod tests {
     }
 
     #[test]
+    fn parses_laravel_rust_subcommands() {
+        let cases = [
+            (
+                "on",
+                LaravelRustAction::On {
+                    site: "rusty".into(),
+                },
+            ),
+            (
+                "off",
+                LaravelRustAction::Off {
+                    site: "rusty".into(),
+                },
+            ),
+            (
+                "status",
+                LaravelRustAction::Status {
+                    site: "rusty".into(),
+                },
+            ),
+        ];
+        for (verb, want) in cases {
+            let Command::LaravelRust { action } =
+                parse(&["yerd", "laravel-rust", verb, "rusty"]).command
+            else {
+                panic!("expected laravel-rust {verb}");
+            };
+            assert_eq!(action, want, "{verb}");
+        }
+        assert!(Cli::try_parse_from(["yerd", "laravel-rust", "on"]).is_err());
+    }
+
+    #[test]
+    fn php_logs_rejects_zero_lines() {
+        assert!(Cli::try_parse_from(["yerd", "php", "logs", "8.4", "-n", "1"]).is_ok());
+        assert!(Cli::try_parse_from(["yerd", "php", "logs", "8.4", "-n", "0"]).is_err());
+    }
+
+    #[test]
+    fn parses_laravel_go_actions() {
+        let cases = [
+            (
+                "on",
+                LaravelGoAction::On {
+                    site: "shop".into(),
+                },
+            ),
+            (
+                "off",
+                LaravelGoAction::Off {
+                    site: "shop".into(),
+                },
+            ),
+            (
+                "status",
+                LaravelGoAction::Status {
+                    site: "shop".into(),
+                },
+            ),
+        ];
+        for (verb, want) in cases {
+            let Command::LaravelGo { action } =
+                parse(&["yerd", "laravel-go", verb, "shop"]).command
+            else {
+                panic!("expected laravel-go {verb}");
+            };
+            assert_eq!(action, want, "{verb}");
+        }
+        assert!(Cli::try_parse_from(["yerd", "laravel-go", "on"]).is_err());
+        assert!(Cli::try_parse_from(["yerd", "laravel-go", "new"]).is_err());
+    }
+
+    #[test]
+    fn parses_laravel_go_new() {
+        let cases: [(&[&str], LaravelGoAction); 2] = [
+            (
+                &["yerd", "laravel-go", "new", "blog"],
+                LaravelGoAction::New {
+                    name: "blog".into(),
+                    path: None,
+                    database: DatabaseArg::Sqlite,
+                    secure: false,
+                },
+            ),
+            (
+                &[
+                    "yerd",
+                    "laravel-go",
+                    "new",
+                    "blog",
+                    "--database",
+                    "mysql",
+                    "--path",
+                    "/x",
+                    "--secure",
+                ],
+                LaravelGoAction::New {
+                    name: "blog".into(),
+                    path: Some(PathBuf::from("/x")),
+                    database: DatabaseArg::Mysql,
+                    secure: true,
+                },
+            ),
+        ];
+        for (args, want) in cases {
+            let Command::LaravelGo { action } = parse(args).command else {
+                panic!("expected laravel-go new for {args:?}");
+            };
+            assert_eq!(action, want, "{args:?}");
+        }
+        assert!(Cli::try_parse_from([
+            "yerd",
+            "laravel-go",
+            "new",
+            "blog",
+            "--database",
+            "mariadb"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn parses_laravel_rust_new() {
+        let cases: [(&[&str], LaravelRustAction); 3] = [
+            (
+                &["yerd", "laravel-rust", "new", "blog"],
+                LaravelRustAction::New {
+                    name: "blog".into(),
+                    path: None,
+                    database: DatabaseArg::Sqlite,
+                    secure: false,
+                },
+            ),
+            (
+                &[
+                    "yerd",
+                    "laravel-rust",
+                    "new",
+                    "blog",
+                    "--database",
+                    "postgres",
+                ],
+                LaravelRustAction::New {
+                    name: "blog".into(),
+                    path: None,
+                    database: DatabaseArg::Postgres,
+                    secure: false,
+                },
+            ),
+            (
+                &[
+                    "yerd",
+                    "laravel-rust",
+                    "new",
+                    "blog",
+                    "--path",
+                    "/x",
+                    "--secure",
+                    "--database",
+                    "mysql",
+                ],
+                LaravelRustAction::New {
+                    name: "blog".into(),
+                    path: Some(PathBuf::from("/x")),
+                    database: DatabaseArg::Mysql,
+                    secure: true,
+                },
+            ),
+        ];
+        for (args, want) in cases {
+            let Command::LaravelRust { action } = parse(args).command else {
+                panic!("expected laravel-rust new for {args:?}");
+            };
+            assert_eq!(action, want, "{args:?}");
+        }
+        assert!(Cli::try_parse_from([
+            "yerd",
+            "laravel-rust",
+            "new",
+            "blog",
+            "--database",
+            "mariadb"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from(["yerd", "laravel-rust", "new"]).is_err());
+    }
+
+    #[test]
     fn parses_s3_subcommands() {
         let cli = parse(&["yerd", "s3", "creds", "--show-secret"]);
         let Command::S3 {
@@ -1380,16 +2197,111 @@ mod tests {
             }
         ));
 
-        let cli = parse(&["yerd", "s3", "drop-bucket", "media"]);
-        let Command::S3 {
-            action: S3Action::DropBucket { name },
-        } = cli.command
-        else {
-            panic!("expected s3 drop-bucket");
-        };
-        assert_eq!(name, "media");
+        for (args, want) in [
+            (&["yerd", "s3", "drop-bucket", "media"][..], false),
+            (&["yerd", "s3", "drop-bucket", "-y", "media"][..], true),
+            (&["yerd", "s3", "drop-bucket", "media", "--yes"][..], true),
+        ] {
+            let cli = parse(args);
+            let Command::S3 {
+                action: S3Action::DropBucket { name, yes },
+            } = cli.command
+            else {
+                panic!("expected s3 drop-bucket");
+            };
+            assert_eq!(name, "media");
+            assert_eq!(yes, want, "{args:?}");
+        }
 
         assert!(Cli::try_parse_from(["yerd", "s3", "create-bucket"]).is_err());
+    }
+
+    #[test]
+    fn parses_yes_on_db_drop_and_snapshot_delete() {
+        for (args, want) in [
+            (
+                &["yerd", "db", "drop", "-y", "postgres", "scratch_db"][..],
+                true,
+            ),
+            (
+                &["yerd", "db", "drop", "--yes", "postgres", "scratch_db"][..],
+                true,
+            ),
+            (&["yerd", "db", "drop", "postgres", "scratch_db"][..], false),
+        ] {
+            let cli = parse(args);
+            let Command::Db {
+                action: DbAction::Drop { service, name, yes },
+            } = cli.command
+            else {
+                panic!("expected db drop");
+            };
+            assert_eq!(service, "postgres");
+            assert_eq!(name, "scratch_db");
+            assert_eq!(yes, want, "{args:?}");
+        }
+
+        for (args, want) in [
+            (
+                &[
+                    "yerd",
+                    "db",
+                    "snapshot",
+                    "delete",
+                    "mysql",
+                    "shop",
+                    "20261209T143005123Z",
+                    "-y",
+                ][..],
+                true,
+            ),
+            (
+                &[
+                    "yerd",
+                    "db",
+                    "snapshot",
+                    "delete",
+                    "mysql",
+                    "shop",
+                    "20261209T143005123Z",
+                    "--yes",
+                ][..],
+                true,
+            ),
+            (
+                &[
+                    "yerd",
+                    "db",
+                    "snapshot",
+                    "delete",
+                    "mysql",
+                    "shop",
+                    "20261209T143005123Z",
+                ][..],
+                false,
+            ),
+        ] {
+            let cli = parse(args);
+            let Command::Db {
+                action:
+                    DbAction::Snapshot {
+                        action:
+                            DbSnapshotAction::Delete {
+                                service,
+                                name,
+                                id,
+                                yes,
+                            },
+                    },
+            } = cli.command
+            else {
+                panic!("expected db snapshot delete");
+            };
+            assert_eq!(service, "mysql");
+            assert_eq!(name, "shop");
+            assert_eq!(id, "20261209T143005123Z");
+            assert_eq!(yes, want, "{args:?}");
+        }
     }
 
     /// `yerd exec php -v` must work without a `--` separator: the flags after
@@ -1635,5 +2547,213 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn processes_add_and_edit_parse_their_flags() {
+        use crate::processes_cmd::OrDefault;
+        use yerd_core::site_process::{Readiness, StopSignal};
+        let cli = parse(&[
+            "yerd",
+            "processes",
+            "add",
+            "blog",
+            "vite",
+            "npm run dev",
+            "--mode",
+            "on_request",
+            "--ready",
+            "tcp:5173",
+            "--stop-signal",
+            "SIGINT",
+            "--stop-grace",
+            "default",
+        ]);
+        let Command::Processes {
+            action:
+                ProcessesAction::Add {
+                    site,
+                    name,
+                    command,
+                    options,
+                },
+        } = cli.command
+        else {
+            panic!("expected processes add");
+        };
+        assert_eq!((site.as_str(), name.as_str()), ("blog", "vite"));
+        assert_eq!(command, "npm run dev");
+        assert_eq!(options.mode, Some(ProcessModeArg::OnRequest));
+        assert_eq!(options.ready, Some(OrDefault::Value(Readiness::Tcp(5173))));
+        assert_eq!(options.stop_signal, Some(StopSignal::Int));
+        assert_eq!(options.stop_grace, Some(OrDefault::Default));
+
+        let cli = parse(&[
+            "yerd",
+            "processes",
+            "edit",
+            "blog",
+            "vite",
+            "--name",
+            "web",
+            "--command",
+            "-x run",
+            "--no-cwd",
+            "--kind",
+            "run",
+        ]);
+        let Command::Processes {
+            action:
+                ProcessesAction::Edit {
+                    name,
+                    new_name,
+                    command,
+                    no_cwd,
+                    options,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("expected processes edit");
+        };
+        assert_eq!(name, "vite");
+        assert_eq!(new_name.as_deref(), Some("web"));
+        assert_eq!(command.as_deref(), Some("-x run"));
+        assert!(no_cwd);
+        assert_eq!(options.kind, Some(ProcessKindArg::Run));
+
+        for args in [
+            &[
+                "yerd",
+                "processes",
+                "edit",
+                "blog",
+                "vite",
+                "--cwd",
+                "a",
+                "--no-cwd",
+            ][..],
+            &[
+                "yerd",
+                "processes",
+                "add",
+                "blog",
+                "vite",
+                "x",
+                "--ready",
+                "http:1",
+            ][..],
+            &[
+                "yerd",
+                "processes",
+                "settings",
+                "blog",
+                "--idle-timeout",
+                "0",
+            ][..],
+            &["yerd", "processes", "defaults", "--reset", "bogus"][..],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn processes_settings_and_defaults_accept_default_and_bare_reset() {
+        use crate::processes_cmd::{OrDefault, ResetArg};
+        use yerd_core::site_process::SiteProcessDefaultField;
+        let cli = parse(&[
+            "yerd",
+            "processes",
+            "settings",
+            "blog",
+            "--idle-timeout",
+            "default",
+            "--wake-on-share",
+            "off",
+        ]);
+        let Command::Processes {
+            action:
+                ProcessesAction::Settings {
+                    idle_timeout,
+                    wake_on_shared,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("expected processes settings");
+        };
+        assert_eq!(idle_timeout, Some(OrDefault::Default));
+        assert_eq!(wake_on_shared, Some(OrDefault::Value(false)));
+
+        let cli = parse(&[
+            "yerd",
+            "processes",
+            "defaults",
+            "--reset",
+            "--reset",
+            "hold-secs",
+            "--idle-minutes",
+            "20",
+            "--wake-on-shared",
+            "false",
+            "--log-max-mb",
+            "25",
+        ]);
+        let Command::Processes {
+            action:
+                ProcessesAction::Defaults {
+                    idle_minutes,
+                    wake_on_shared,
+                    log_max_mb,
+                    reset,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("expected processes defaults");
+        };
+        assert_eq!(idle_minutes, Some(OrDefault::Value(20)));
+        assert_eq!(log_max_mb, Some(OrDefault::Value(25)));
+        assert_eq!(wake_on_shared, Some(OrDefault::Value(false)));
+        assert_eq!(
+            reset,
+            vec![
+                ResetArg::All,
+                ResetArg::Field(SiteProcessDefaultField::HoldSecs)
+            ]
+        );
+
+        let cli = parse(&[
+            "yerd",
+            "processes",
+            "defaults",
+            "--log-max-mb",
+            "default",
+            "--reset",
+            "log-max-mb",
+        ]);
+        let Command::Processes {
+            action: ProcessesAction::Defaults {
+                log_max_mb, reset, ..
+            },
+        } = cli.command
+        else {
+            panic!("expected processes defaults");
+        };
+        assert_eq!(log_max_mb, Some(OrDefault::Default));
+        assert_eq!(
+            reset,
+            vec![ResetArg::Field(SiteProcessDefaultField::LogMaxMb)]
+        );
+
+        let cli = parse(&["yerd", "processes", "defaults", "--reset"]);
+        let Command::Processes {
+            action: ProcessesAction::Defaults { reset, .. },
+        } = cli.command
+        else {
+            panic!("expected processes defaults");
+        };
+        assert_eq!(reset, vec![ResetArg::All]);
     }
 }

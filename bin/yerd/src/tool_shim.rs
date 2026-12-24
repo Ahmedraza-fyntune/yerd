@@ -1,12 +1,13 @@
-//! `node`, `npm`, `npx`, `pnpm`, `pnpx`, `bun`, `bunx`, `ngrok` and `zrok2`
-//! multi-call shims.
+//! `node`, `npm`, `npx`, `pnpm`, `pnpx`, `bun`, `bunx`, `ngrok`, `zrok2`, `go`
+//! and `gofmt` multi-call shims.
 //!
 //! `{data}/bin/<name>` is a symlink to *this* `yerd` binary. Invoked under one
 //! of those names, yerd resolves the same target the daemon used to link
-//! directly (the global default Node's `bin/<name>`, the pnpm/Bun root, or the
-//! ngrok/zrok binary), fills in the outbound proxy environment from
+//! directly (the global default Node's `bin/<name>`, the pnpm/Bun root, the
+//! ngrok/zrok binary, or the managed Go root's `bin/<name>`), fills in the outbound proxy environment from
 //! `{data}/network.env` when the caller has none, then `exec`s the real binary
-//! with `argv[0]` preserved (pnpx and bunx dispatch on it). Unix-only.
+//! with `argv[0]` preserved (pnpx and bunx dispatch on it). No Go variables
+//! are set, so `GOPATH` and friends keep Go's defaults. Unix-only.
 
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -14,7 +15,9 @@ use std::process::{Command, ExitCode};
 
 use yerd_platform::{ActivePaths, Paths, PlatformDirs};
 
-use crate::shim::fail;
+use yerd_i18n::tr;
+
+use crate::shim::{fail, lang};
 
 /// Which managed tool a shim name belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +32,8 @@ pub(crate) enum TargetKind {
     Ngrok,
     /// `zrok2`: the managed zrok v2 agent.
     Zrok,
+    /// `go`, `gofmt`: the managed Go root.
+    Go,
 }
 
 /// The tool a shim name dispatches to, or `None` for any other name.
@@ -40,6 +45,7 @@ pub(crate) fn target_kind(name: &str) -> Option<TargetKind> {
         "bun" | "bunx" => Some(TargetKind::Bun),
         "ngrok" => Some(TargetKind::Ngrok),
         "zrok2" => Some(TargetKind::Zrok),
+        "go" | "gofmt" => Some(TargetKind::Go),
         _ => None,
     }
 }
@@ -64,16 +70,15 @@ pub(crate) fn resolve_target(
         if path.is_file() {
             Ok(path)
         } else {
-            Err(format!("{tool} is not installed"))
+            Err(tr!(lang(), "cli-shims-tool-not-installed", tool = tool))
         }
     };
     match kind {
         TargetKind::Node => {
-            let configured = yerd_config::Config::load(&dirs.config.join("yerd.toml"))
-                .ok()
-                .and_then(|c| c.node.default);
+            let loaded = yerd_config::Config::load(&dirs.config.join("yerd.toml"));
+            let configured = loaded.as_ref().ok().and_then(|c| c.node.default.clone());
             let selector = yerd_platform::node::default_selector(dirs, configured.as_deref())
-                .ok_or_else(|| "no default Node version is set".to_owned())?;
+                .ok_or_else(|| no_default_reason(loaded.err().as_ref()))?;
             let installed = yerd_platform::node::resolve(dirs, &selector)?;
             Ok(installed.bin.join(name))
         }
@@ -81,10 +86,35 @@ pub(crate) fn resolve_target(
         TargetKind::Bun => Ok(root("bun")?.join("bun")),
         TargetKind::Ngrok => binary("ngrok", "ngrok"),
         TargetKind::Zrok => binary("zrok", "zrok2"),
+        TargetKind::Go => Ok(root("go")?.join("bin").join(name)),
     }
 }
 
-/// If `argv[0]` names a Node, pnpm, Bun, ngrok, or zrok command, exec the
+/// Why no Node default could be found: the config's own error when it exists
+/// but could not be read, since "no default is set" would then be misleading.
+fn no_default_reason(load_error: Option<&yerd_config::ConfigError>) -> String {
+    match load_error {
+        None => tr!(lang(), "cli-shims-tool-no-node-default"),
+        Some(yerd_config::ConfigError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            tr!(lang(), "cli-shims-tool-no-node-default")
+        }
+        Some(yerd_config::ConfigError::UnsupportedVersion { found, current }) => tr!(
+            lang(),
+            "cli-shims-tool-config-too-new",
+            found = found.to_string(),
+            current = current.to_string()
+        ),
+        Some(e) => tr!(
+            lang(),
+            "cli-shims-tool-config-unreadable",
+            error = e.to_string()
+        ),
+    }
+}
+
+/// If `argv[0]` names a Node, pnpm, Bun, ngrok, zrok, or Go command, exec the
 /// managed tool and return its exit code on failure (on success `exec` never
 /// returns); otherwise `None`, so `main` falls through to the next shim / CLI.
 #[must_use]
@@ -98,23 +128,38 @@ pub fn dispatch() -> Option<ExitCode> {
 fn run(name: &str, kind: TargetKind) -> ExitCode {
     let dirs = match ActivePaths::new().resolve() {
         Ok(d) => d,
-        Err(e) => return fail(format!("cannot resolve yerd directories: {e}")),
+        Err(e) => {
+            return fail(tr!(
+                lang(),
+                "cli-shims-dirs-unresolved",
+                error = e.to_string()
+            ))
+        }
     };
     let target = match resolve_target(&dirs, name, kind) {
         Ok(t) => t,
         Err(e) => {
-            return fail(format!(
-                "{name} is not available ({e}) — reinstall it from the Tooling page"
+            return fail(tr!(
+                lang(),
+                "cli-shims-tool-unavailable",
+                name = name,
+                error = e
             ))
         }
     };
     let mut cmd = Command::new(&target);
     cmd.arg0(name).args(std::env::args_os().skip(1));
     crate::shim::apply_network_env(&mut cmd, &dirs);
+    if kind == TargetKind::Go {
+        cmd.env_remove("GOROOT");
+    }
     let err = cmd.exec();
-    fail(format!(
-        "failed to exec {} ({err}) — reinstall {name} from the Tooling page",
-        target.display()
+    fail(tr!(
+        lang(),
+        "cli-shims-tool-exec-failed",
+        path = target.display().to_string(),
+        error = err.to_string(),
+        name = name
     ))
 }
 
@@ -122,6 +167,39 @@ fn run(name: &str, kind: TargetKind) -> ExitCode {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_default_reason_table() {
+        use yerd_config::ConfigError;
+        let missing = ConfigError::Io {
+            path: "/x/yerd.toml".into(),
+            source: std::io::Error::from(std::io::ErrorKind::NotFound),
+        };
+        let denied = ConfigError::Io {
+            path: "/x/yerd.toml".into(),
+            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        };
+        let newer = ConfigError::UnsupportedVersion {
+            found: 36,
+            current: 35,
+        };
+        let cases: [(Option<&ConfigError>, &str); 4] = [
+            (None, "no default Node version is set"),
+            (Some(&missing), "no default Node version is set"),
+            (
+                Some(&denied),
+                "could not read yerd.toml: config I/O failed at /x/yerd.toml",
+            ),
+            (
+                Some(&newer),
+                "written by a newer Yerd (config schema v36, this yerd reads v35)",
+            ),
+        ];
+        for (error, want) in cases {
+            let got = no_default_reason(error);
+            assert!(got.contains(want), "{error:?}: {got}");
+        }
+    }
 
     #[test]
     fn target_kind_table() {
@@ -135,6 +213,9 @@ mod tests {
             ("bunx", Some(TargetKind::Bun)),
             ("ngrok", Some(TargetKind::Ngrok)),
             ("zrok2", Some(TargetKind::Zrok)),
+            ("go", Some(TargetKind::Go)),
+            ("gofmt", Some(TargetKind::Go)),
+            ("golang", None),
             ("zrok", None),
             ("composer", None),
             ("php", None),
@@ -185,6 +266,10 @@ mod tests {
         touch(&ngrok);
         let zrok2 = dirs.data.join("tools/zrok/zrok2");
         touch(&zrok2);
+        let go_bin = dirs.data.join("tools/go/go/bin");
+        touch(&go_bin.join("go"));
+        touch(&go_bin.join("gofmt"));
+        std::fs::write(dirs.data.join("tools/go/.version"), "1.27.4").unwrap();
 
         for (name, expected) in [
             ("node", dist_bin.join("node")),
@@ -196,6 +281,8 @@ mod tests {
             ("bunx", bun_root.join("bun")),
             ("ngrok", ngrok),
             ("zrok2", zrok2),
+            ("go", go_bin.join("go")),
+            ("gofmt", go_bin.join("gofmt")),
         ] {
             let kind = target_kind(name).unwrap();
             assert_eq!(
@@ -228,7 +315,7 @@ mod tests {
     fn missing_tools_are_errors() {
         let tmp = tempfile::tempdir().unwrap();
         let dirs = dirs_at(tmp.path());
-        for name in ["node", "pnpm", "bunx", "ngrok", "zrok2"] {
+        for name in ["node", "pnpm", "bunx", "ngrok", "zrok2", "go"] {
             assert!(resolve_target(&dirs, name, target_kind(name).unwrap()).is_err());
         }
     }

@@ -27,7 +27,7 @@ path = "src/lib.rs"
 
 [dependencies]
 yerd-core      = { path = "../../crates/yerd-core" }
-yerd-config    = { path = "../../crates/yerd-config" }
+yerd-config    = { path = "../../crates/yerd-config", features = ["import"] }
 yerd-ipc       = { path = "../../crates/yerd-ipc", features = ["transport"] }
 yerd-tls       = { path = "../../crates/yerd-tls" }
 yerd-platform  = { path = "../../crates/yerd-platform" }
@@ -38,7 +38,9 @@ yerd-supervise = { path = "../../crates/yerd-supervise" }
 yerd-tunnel    = { path = "../../crates/yerd-tunnel" }
 yerd-proxy     = { path = "../../crates/yerd-proxy" }
 yerd-doctor    = { path = "../../crates/yerd-doctor" }
+yerd-i18n      = { path = "../../crates/yerd-i18n" }
 yerd-mail      = { path = "../../crates/yerd-mail" }
+yerd-insights  = { path = "../../crates/yerd-insights" }
 yerd-update    = { path = "../../crates/yerd-update" }
 yerd-release-manifest = { path = "../../crates/yerd-release-manifest" }
 thiserror      = { workspace = true }
@@ -50,7 +52,7 @@ hex            = { workspace = true }
 rand           = { workspace = true }
 async-trait    = { workspace = true }
 clap           = { workspace = true }
-tokio          = { workspace = true, features = ["net", "rt-multi-thread", "macros", "signal", "time", "io-util", "sync", "process"] }
+tokio          = { workspace = true, features = ["net", "rt-multi-thread", "macros", "signal", "time", "io-util", "sync", "process", "fs"] }
 tracing        = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing-appender = { workspace = true }
@@ -70,6 +72,8 @@ time           = { workspace = true }
 reqwest        = { workspace = true }
 flate2         = { workspace = true }
 tar            = { workspace = true }
+# The Laravel CLI (create Laravel Rust sites) ships only as `.tar.xz`.
+lzma-rs        = { workspace = true }
 # Bun ships only a .zip. `deflate` selects flate2's pure-Rust `rust_backend`
 # (miniz_oxide) and also pulls `zopfli` (a compressor we don't use); both are
 # pure-Rust so there are no bzip2/zstd/lzma C deps. A decompress-only path that
@@ -89,7 +93,7 @@ nix            = { workspace = true, features = ["user"] }
 [dev-dependencies]
 tempfile       = { workspace = true }
 minisign       = { workspace = true }
-tokio          = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] }
+tokio          = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "test-util"] }
 yerd-depcheck  = { path = "../../crates/yerd-depcheck" }
 
 [lints]

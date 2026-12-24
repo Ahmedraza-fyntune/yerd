@@ -14,8 +14,8 @@
 //! `bin/yerd/src/main.rs`), so a blocked read starves nothing. It does mean the
 //! session is single-flight - while a daemon exchange is in progress the loop
 //! cannot answer a `ping` - which is why every exchange is timeout-bounded and
-//! why tools avoid long-running daemon operations (`create_site` and
-//! `install_php` return a job id immediately and are polled). The one exception
+//! why tools avoid long-running daemon operations (`create_site`, `install_php`
+//! and `snapshot_database` return a job id immediately and are polled). The one exception
 //! is `set_xdebug`: switching Xdebug on may download and load-probe a single
 //! `xdebug.so` of a few MB before restarting one pool. That work is bounded, so
 //! it runs synchronously under its own longer [`XDEBUG_EXCHANGE_TIMEOUT`]
@@ -49,10 +49,28 @@ const TOOL_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 /// for a wedged daemon.
 const XDEBUG_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Ceiling for starting or restarting a service or site process. The daemon
+/// waits up to 120s for a site process to settle before replying that it is
+/// still going, and a database's first start can take a while, so this only
+/// trips for a wedged daemon.
+const START_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// Ceiling for Insights reads. Listing a 24h range scans the site's store on
+/// disk, which can outlast [`TOOL_EXCHANGE_TIMEOUT`] on a busy site without the
+/// daemon being stuck.
+const INSIGHTS_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The exchange ceiling for a tool's daemon request.
 fn tool_timeout(request: &Request) -> Duration {
     match request {
         Request::SetXdebug { .. } => XDEBUG_EXCHANGE_TIMEOUT,
+        Request::StartService { .. }
+        | Request::RestartService { .. }
+        | Request::AgentStartSiteProcesses { .. }
+        | Request::AgentRestartSiteProcess { .. } => START_EXCHANGE_TIMEOUT,
+        Request::ListInsightsRequests { .. } | Request::GetInsightsRequest { .. } => {
+            INSIGHTS_EXCHANGE_TIMEOUT
+        }
         _ => TOOL_EXCHANGE_TIMEOUT,
     }
 }
@@ -74,7 +92,7 @@ const MAX_LINE_BYTES: usize = 1024 * 1024;
 pub async fn run() -> ExitCode {
     let availability = probe_availability().await;
     eprintln!(
-        "yerd mcp: serving MCP over stdio ({}). Tools are gated by Yerd's Settings > General > AI Agents.",
+        "yerd mcp: serving MCP over stdio ({}). Tools are gated by Yerd's Settings > Integrations and security > AI agents (MCP).",
         match availability {
             Availability::Enabled => "enabled",
             Availability::Disabled => "disabled",
@@ -131,7 +149,7 @@ const TIMED_OUT: &str = "The Yerd daemon accepted the connection but did not res
 
 const NOT_RUNNING: &str = "The Yerd daemon is not running. Ask the user to start Yerd (open the Yerd app, or run `yerdd`), then retry.";
 
-const CLOSED: &str = "The Yerd daemon closed the connection without answering: it may have crashed, or the response may have exceeded Yerd's 16 MiB IPC limit. If this was list_dumps, retry with a recent since_id to fetch a smaller page.";
+const CLOSED: &str = "The Yerd daemon closed the connection without answering: it may have crashed, it may be older than this yerd and not know the request (ask the user to restart Yerd after an update), or the response may have exceeded Yerd's 16 MiB IPC limit. Retry asking for less: list_dumps with a recent since_id, insights_requests with a smaller limit or range, read_logs with fewer lines.";
 
 /// Map a transport failure to the text an agent gets back.
 ///
@@ -197,24 +215,8 @@ where
         };
 
         let outgoing = server.handle_line(&line);
-        let reply = match outgoing {
-            Outgoing::None => continue,
-            Outgoing::Reply(reply) => reply,
-            Outgoing::CallDaemon(call) => {
-                let result = exchange(call.request.clone(), tool_timeout(&call.request)).await;
-                call.complete(result)
-            }
-            Outgoing::PolicyBlocked(call) => {
-                if let Some(fresh) = repoll(&mut exchange).await {
-                    server.set_availability(fresh);
-                }
-                if server.availability() == Availability::Enabled {
-                    let result = exchange(call.request.clone(), tool_timeout(&call.request)).await;
-                    call.complete(result)
-                } else {
-                    server.gate_reply(&call)
-                }
-            }
+        let Some(reply) = reply_for(outgoing, &mut server, &mut exchange).await else {
+            continue;
         };
 
         if write_line(&mut writer, &reply).is_err() {
@@ -222,6 +224,44 @@ where
         }
     }
     ExitCode::SUCCESS
+}
+
+/// The line to write for `outgoing`, exchanging with the daemon when the call
+/// needs it. A blocked call re-polls the gate first and only runs if the
+/// session is now enabled. `None` when nothing is written.
+async fn reply_for<F, Fut>(
+    outgoing: Outgoing,
+    server: &mut Server,
+    exchange: &mut F,
+) -> Option<String>
+where
+    F: FnMut(Request, Duration) -> Fut,
+    Fut: Future<Output = Result<Response, String>>,
+{
+    match outgoing {
+        Outgoing::None => None,
+        Outgoing::Reply(reply) => Some(reply),
+        Outgoing::CallDaemon(call) => Some(call_daemon(call, exchange).await),
+        Outgoing::PolicyBlocked(call) => {
+            if let Some(fresh) = repoll(exchange).await {
+                server.set_availability(fresh);
+            }
+            if server.availability() == Availability::Enabled {
+                Some(call_daemon(call, exchange).await)
+            } else {
+                Some(server.gate_reply(&call))
+            }
+        }
+    }
+}
+
+async fn call_daemon<F, Fut>(call: yerd_mcp::PendingCall, exchange: &mut F) -> String
+where
+    F: FnMut(Request, Duration) -> Fut,
+    Fut: Future<Output = Result<Response, String>>,
+{
+    let result = exchange(call.request.clone(), tool_timeout(&call.request)).await;
+    call.complete(result)
 }
 
 /// Re-read the gate state for a blocked call. `None` leaves the session's
@@ -400,6 +440,7 @@ mod tests {
                 browser_trust: None,
             },
             resolver_installed: Some(true),
+            resolver_points_to: None,
             port_redirect: None,
             foreign_web_listener: None,
             resolver_backup: None,
@@ -424,6 +465,10 @@ mod tests {
             lan_redirect_targets: None,
             legacy_pf_redirect: None,
             node_updates: 0,
+            tool_updates: 0,
+            service_updates: 0,
+            tools_checked_at: None,
+            language: Some(yerd_core::Language::En),
         }
     }
 
@@ -767,6 +812,83 @@ mod tests {
         assert!(XDEBUG_EXCHANGE_TIMEOUT > TOOL_EXCHANGE_TIMEOUT);
     }
 
+    #[tokio::test]
+    async fn slow_tools_get_their_longer_deadlines() {
+        let fake = FakeDaemon::default();
+        let tool = |id: u64, name: &str, arguments: Value| {
+            json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": name, "arguments": arguments },
+            })
+            .to_string()
+        };
+        let _ = session(
+            Availability::Enabled,
+            &[
+                initialize(),
+                tool(2, "start_service", json!({ "service": "mysql" })),
+                tool(3, "restart_service", json!({ "service": "mysql" })),
+                tool(4, "start_site_processes", json!({ "site": "app" })),
+                tool(
+                    5,
+                    "restart_site_process",
+                    json!({ "site": "app", "name": "queue" }),
+                ),
+                tool(6, "insights_requests", json!({ "site": "app" })),
+                tool(
+                    7,
+                    "get_insights_request",
+                    json!({ "site": "app", "request_id": "0".repeat(32), "ts_ms": 1 }),
+                ),
+                call(8, "list_sites"),
+            ],
+            &fake,
+        )
+        .await;
+
+        let deadlines: Vec<Duration> = fake.deadlines().into_iter().map(|(_, d)| d).collect();
+        assert_eq!(
+            deadlines,
+            vec![
+                START_EXCHANGE_TIMEOUT,
+                START_EXCHANGE_TIMEOUT,
+                START_EXCHANGE_TIMEOUT,
+                START_EXCHANGE_TIMEOUT,
+                INSIGHTS_EXCHANGE_TIMEOUT,
+                INSIGHTS_EXCHANGE_TIMEOUT,
+                TOOL_EXCHANGE_TIMEOUT,
+            ]
+        );
+    }
+
+    /// Job-starting tools reply with a job id once the work is queued, so they
+    /// keep the default deadline; the job itself is followed with `job_status`.
+    #[tokio::test]
+    async fn job_starting_tools_keep_the_default_deadline() {
+        let fake = FakeDaemon::default();
+        let snapshot = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "snapshot_database",
+                "arguments": { "service": "mysql", "name": "app" },
+            },
+        })
+        .to_string();
+        let _ = session(Availability::Enabled, &[initialize(), snapshot], &fake).await;
+
+        assert_eq!(
+            fake.deadlines(),
+            vec![(
+                Request::CreateDbSnapshot {
+                    service: "mysql".into(),
+                    name: "app".into(),
+                    snapshot_name: None,
+                },
+                TOOL_EXCHANGE_TIMEOUT,
+            )]
+        );
+    }
+
     #[test]
     fn availability_is_only_known_from_a_real_status_answer() {
         assert_eq!(
@@ -905,9 +1027,8 @@ mod tests {
     fn the_closed_text_covers_both_causes_a_client_cannot_distinguish() {
         assert!(CLOSED.contains("crashed"));
         assert!(CLOSED.contains("16 MiB"), "names the frame limit");
-        assert!(
-            CLOSED.contains("since_id"),
-            "tells list_dumps how to recover"
-        );
+        for hint in ["since_id", "insights_requests", "read_logs"] {
+            assert!(CLOSED.contains(hint), "recovery advice names {hint}");
+        }
     }
 }

@@ -15,11 +15,12 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use yerd_php::{current_os_arch, is_safe_member, Arch, Downloader, Os};
+use yerd_php::{current_os_arch, Arch, Downloader, Os};
 use yerd_platform::PlatformDirs;
 
 use super::{
-    extract_root_dir, stage_and_swap, tool_dir, valid_tag, verify_sha256, Tool, ToolError,
+    extract_root_dir, open_archive, stage_and_swap, tool_dir, valid_tag, verify_sha256,
+    TempDownload, Tool, ToolError,
 };
 
 const LATEST_API: &str = "https://api.github.com/repos/pnpm/pnpm/releases/latest";
@@ -104,11 +105,15 @@ pub async fn install(dirs: &PlatformDirs, dl: &dyn Downloader) -> Result<(), Too
     })?;
 
     let url = format!("{RELEASE_BASE}/{tag}/{asset}");
-    let bytes = dl
-        .download(&url)
-        .await
-        .map_err(|e| ToolError::Download(format!("{asset}: {e}")))?;
-    verify_and_place(dirs, plat, &tag, &asset, &bytes, &want_sha)?;
+    let archive = crate::download::fetch(
+        dl,
+        &crate::download::downloads_dir(dirs),
+        &url,
+        &crate::download::no_progress,
+    )
+    .await
+    .map_err(|e| ToolError::Download(format!("{asset}: {e}")))?;
+    super::go::off_executor(|| verify_and_place(dirs, plat, &tag, &asset, &archive, &want_sha))?;
     tracing::info!(version = %tag, "installed pnpm");
     Ok(())
 }
@@ -123,15 +128,15 @@ fn verify_and_place(
     plat: &str,
     tag: &str,
     asset: &str,
-    bytes: &[u8],
+    archive: &TempDownload,
     want_sha: &str,
 ) -> Result<(), ToolError> {
-    verify_sha256(bytes, want_sha, asset)?;
+    verify_sha256(archive, want_sha, asset)?;
     stage_and_swap(dirs, Tool::Pnpm, tag, |staging| {
         let root = staging.join(format!("pnpm-{plat}"));
         std::fs::create_dir_all(&root)
             .map_err(|e| ToolError::Io(format!("{}: {e}", root.display())))?;
-        unpack_tar_gz(bytes, &root, asset)?;
+        super::unpack_tar_gz(open_archive(archive)?, &root, asset)?;
         link_pnpx(&root, asset)
     })
 }
@@ -151,7 +156,8 @@ pub(crate) fn shim_links(dirs: &PlatformDirs) -> Vec<(String, PathBuf)> {
 }
 
 /// Create `root/pnpx` as a hard link of `root/pnpm`, copying instead if the
-/// filesystem refuses the link.
+/// filesystem refuses the link. Any `pnpx` the archive shipped is removed first,
+/// so a `pnpx -> pnpm` symlink can't make the copy truncate `pnpm` itself.
 fn link_pnpx(root: &Path, label: &str) -> Result<(), ToolError> {
     let binary = root.join("pnpm");
     if !binary.is_file() {
@@ -160,6 +166,10 @@ fn link_pnpx(root: &Path, label: &str) -> Result<(), ToolError> {
         )));
     }
     let alias = root.join("pnpx");
+    if alias.symlink_metadata().is_ok() {
+        std::fs::remove_file(&alias)
+            .map_err(|e| ToolError::Io(format!("{}: {e}", alias.display())))?;
+    }
     if std::fs::hard_link(&binary, &alias).is_ok() {
         return Ok(());
     }
@@ -168,44 +178,12 @@ fn link_pnpx(root: &Path, label: &str) -> Result<(), ToolError> {
         .map_err(|e| ToolError::Io(format!("{}: {e}", alias.display())))
 }
 
-/// Safely unpack pnpm's `.tar.gz` into `dest`, preserving permissions. Uses
-/// `Entry::unpack_in` rather than `Entry::unpack` (as Node's unpacker does)
-/// because pnpm's tarball carries hard-link members, and only `unpack_in`
-/// resolves their targets inside `dest` instead of the process working
-/// directory. Member names are validated against traversal; the sha256 check
-/// above is the integrity boundary.
-fn unpack_tar_gz(gz_bytes: &[u8], dest: &Path, label: &str) -> Result<(), ToolError> {
-    let decoder = flate2::read::GzDecoder::new(gz_bytes);
-    let mut archive = tar::Archive::new(decoder);
-    archive.set_preserve_permissions(true);
-    let entries = archive
-        .entries()
-        .map_err(|e| ToolError::Unpack(format!("{label}: {e}")))?;
-    for entry in entries {
-        let mut entry = entry.map_err(|e| ToolError::Unpack(format!("{label}: {e}")))?;
-        let name = entry
-            .path()
-            .map_err(|e| ToolError::Unpack(format!("{label}: {e}")))?
-            .to_string_lossy()
-            .into_owned();
-        if !is_safe_member(&name) {
-            return Err(ToolError::Unpack(format!("unsafe archive member {name:?}")));
-        }
-        let unpacked = entry
-            .unpack_in(dest)
-            .map_err(|e| ToolError::Unpack(format!("{name}: {e}")))?;
-        if !unpacked {
-            return Err(ToolError::Unpack(format!("unsafe archive member {name:?}")));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::ext_install::sha256_hex;
+    use crate::tools::unpack_tar_gz;
 
     fn dirs_in(tmp: &Path) -> PlatformDirs {
         PlatformDirs {
@@ -355,7 +333,7 @@ mod tests {
     #[test]
     fn unpack_tar_gz_resolves_hard_links_inside_dest() {
         let tmp = tempfile::tempdir().unwrap();
-        unpack_tar_gz(&pnpm_tarball(), tmp.path(), "pnpm.tar.gz").unwrap();
+        unpack_tar_gz(pnpm_tarball().as_slice(), tmp.path(), "pnpm.tar.gz").unwrap();
         assert_eq!(
             std::fs::read(tmp.path().join("dist").join("b")).unwrap(),
             b"license"
@@ -376,9 +354,60 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path().join("dest");
         std::fs::create_dir(&dest).unwrap();
-        let err = unpack_tar_gz(&traversal_tarball(), &dest, "evil.tar.gz").unwrap_err();
+        let err = unpack_tar_gz(traversal_tarball().as_slice(), &dest, "evil.tar.gz").unwrap_err();
         assert!(matches!(err, ToolError::Unpack(_)), "{err:?}");
         assert!(!tmp.path().join("evil").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_pnpx_replaces_a_shipped_pnpx_symlink_without_truncating_pnpm() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("pnpm"), b"#!fake-pnpm").unwrap();
+        std::os::unix::fs::symlink("pnpm", tmp.path().join("pnpx")).unwrap();
+
+        link_pnpx(tmp.path(), "pnpm.tar.gz").unwrap();
+
+        assert_eq!(
+            std::fs::read(tmp.path().join("pnpm")).unwrap(),
+            b"#!fake-pnpm"
+        );
+        let pnpx = tmp.path().join("pnpx");
+        assert!(pnpx.symlink_metadata().unwrap().file_type().is_file());
+        assert_eq!(std::fs::read(pnpx).unwrap(), b"#!fake-pnpm");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpack_tar_gz_refuses_an_absolute_pnpx_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::write(&outside, b"keep").unwrap();
+        let dest = tmp.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let mut b = tar::Builder::new(Vec::new());
+        let bin = b"#!fake-pnpm";
+        b.append(&file_header("pnpm", 0o755, bin.len()), &bin[..])
+            .unwrap();
+        let mut link = tar::Header::new_gnu();
+        link.set_path("pnpx").unwrap();
+        link.set_link_name(&outside).unwrap();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_mode(0o777);
+        link.set_size(0);
+        link.set_cksum();
+        b.append(&link, std::io::empty()).unwrap();
+
+        let err = unpack_tar_gz(
+            gzip(&b.into_inner().unwrap()).as_slice(),
+            &dest,
+            "evil.tar.gz",
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, ToolError::Unpack(_)), "{err:?}");
+        assert!(dest.join("pnpx").symlink_metadata().is_err());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
     }
 
     #[tokio::test]

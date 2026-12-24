@@ -4,10 +4,31 @@
  */
 import type { MailStatus, MailSummary } from "@/ipc/types";
 import type { RemoteContentKind, RemoteContentRef } from "@/lib/mailLinks";
-import { plural } from "@/lib/utils";
+import { t } from "@/i18n";
 
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS = [
+  "mail.time.jan",
+  "mail.time.feb",
+  "mail.time.mar",
+  "mail.time.apr",
+  "mail.time.may",
+  "mail.time.jun",
+  "mail.time.jul",
+  "mail.time.aug",
+  "mail.time.sep",
+  "mail.time.oct",
+  "mail.time.nov",
+  "mail.time.dec",
+] as const;
+const WEEKDAYS = [
+  "mail.time.sun",
+  "mail.time.mon",
+  "mail.time.tue",
+  "mail.time.wed",
+  "mail.time.thu",
+  "mail.time.fri",
+  "mail.time.sat",
+] as const;
 const DAY_MS = 86_400_000;
 
 /** A sender split into its display name and address. */
@@ -29,7 +50,7 @@ export function senderParts(from: string): SenderParts {
  *  attributed site, else the bare address. */
 export function mailApp(m: MailSummary): string {
   const sender = senderParts(m.from);
-  return sender.name || m.site || sender.address || "(unknown sender)";
+  return sender.name || m.site || sender.address || t("mail.unknownSender");
 }
 
 /** One entry of the app filter menu. */
@@ -78,8 +99,18 @@ function daysBefore(then: Date, now: Date): number {
   return Math.round((b - a) / DAY_MS);
 }
 
-function dayMonth(d: Date): string {
-  return `${d.getDate()} ${MONTHS[d.getMonth()] ?? ""}`;
+function calendarDate(d: Date, kind: "year" | "older"): string {
+  const month = MONTHS[d.getMonth()];
+  return t(kind === "older" ? "mail.time.dayMonthYear" : "mail.time.dayMonth", {
+    day: d.getDate(),
+    month: month ? t(month) : "",
+    year: d.getFullYear(),
+  });
+}
+
+function weekday(d: Date): string {
+  const day = WEEKDAYS[d.getDay()];
+  return day ? t(day) : "";
 }
 
 type DayKind = "today" | "yesterday" | "week" | "year" | "older";
@@ -98,10 +129,9 @@ export function listTime(epoch: number, now: number): string {
   const then = new Date(epoch * 1000);
   const kind = dayKind(then, new Date(now * 1000));
   if (kind === "today") return clock(then);
-  if (kind === "yesterday") return "Yesterday";
-  if (kind === "week") return WEEKDAYS[then.getDay()] ?? "";
-  if (kind === "year") return dayMonth(then);
-  return `${dayMonth(then)} ${then.getFullYear()}`;
+  if (kind === "yesterday") return t("mail.time.yesterday");
+  if (kind === "week") return weekday(then);
+  return calendarDate(then, kind);
 }
 
 /** The reader's time: `Today 14:32`, `Yesterday 09:10`, `Mon 11:48`, `4 Nov 11:48`
@@ -110,11 +140,10 @@ export function readerTime(epoch: number, now: number): string {
   if (!epoch) return "-";
   const then = new Date(epoch * 1000);
   const kind = dayKind(then, new Date(now * 1000));
-  if (kind === "today") return `Today ${clock(then)}`;
-  if (kind === "yesterday") return `Yesterday ${clock(then)}`;
-  if (kind === "week") return `${WEEKDAYS[then.getDay()] ?? ""} ${clock(then)}`;
-  if (kind === "year") return `${dayMonth(then)} ${clock(then)}`;
-  return `${dayMonth(then)} ${then.getFullYear()}, ${clock(then)}`;
+  if (kind === "today") return t("mail.time.todayAt", { time: clock(then) });
+  if (kind === "yesterday") return t("mail.time.yesterdayAt", { time: clock(then) });
+  const date = kind === "week" ? weekday(then) : calendarDate(then, kind);
+  return t(kind === "older" ? "mail.time.olderAt" : "mail.time.dateAt", { date, time: clock(then) });
 }
 
 /** The toolbar's capture pill. */
@@ -131,25 +160,22 @@ export interface CaptureState {
  * "Restart Yerd to apply" rather than a misleading "Port in use".
  */
 export function captureStatus(mail: MailStatus | null, pendingRestart: boolean): CaptureState {
-  if (!mail) return { tone: "off", label: "Capture unknown", title: "Yerd's mail status isn't available." };
+  if (!mail) return { tone: "off", label: t("mail.capture.unknown"), title: t("mail.capture.unknownTitle") };
   if (pendingRestart && mail.enabled !== mail.listening) {
     return {
       tone: "pending",
-      label: "Restart Yerd to apply",
-      title: `Capture was turned ${mail.enabled ? "on" : "off"}; it takes effect when Yerd restarts.`,
+      label: t("mail.capture.pending"),
+      title: mail.enabled ? t("mail.capture.pendingOnTitle") : t("mail.capture.pendingOffTitle"),
     };
   }
+  const port = String(mail.port);
   if (mail.enabled && mail.listening) {
-    return { tone: "ok", label: `Capturing on ${mail.port}`, title: `Capturing mail sent to 127.0.0.1:${mail.port}.` };
+    return { tone: "ok", label: t("mail.capture.on", { port }), title: t("mail.capture.onTitle", { port }) };
   }
   if (mail.enabled) {
-    return {
-      tone: "warn",
-      label: `Port ${mail.port} in use`,
-      title: `Capture is on but port ${mail.port} was busy when Yerd started. Pick another in Settings ▸ Application Ports.`,
-    };
+    return { tone: "warn", label: t("mail.capture.busy", { port }), title: t("mail.capture.busyTitle", { port }) };
   }
-  return { tone: "off", label: "Capture off", title: "Mail capture is turned off." };
+  return { tone: "off", label: t("mail.capture.off"), title: t("mail.capture.offTitle") };
 }
 
 /** Inputs for {@link laravelEnv}. */
@@ -184,20 +210,18 @@ export function laravelEnv({ port, fromName, fromAddress }: LaravelEnvInput): st
 /** The reader's remote-content bar text, or `null` when the mail has none. */
 export function remoteSummary(refs: readonly RemoteContentRef[], loaded: boolean): string | null {
   if (refs.length === 0) return null;
-  if (loaded) return "Remote content loaded";
-  const n = refs.length;
-  if (refs.every((r) => r.kind !== "stylesheet")) return `${plural(n, "remote image", "remote images")} blocked`;
-  if (refs.every((r) => r.kind === "stylesheet")) {
-    return `${plural(n, "remote stylesheet", "remote stylesheets")} blocked`;
-  }
-  return `${n} remote items blocked`;
+  if (loaded) return t("mail.remote.loaded");
+  const count = refs.length;
+  if (refs.every((r) => r.kind !== "stylesheet")) return t("mail.remote.imagesBlocked", { count }, count);
+  if (refs.every((r) => r.kind === "stylesheet")) return t("mail.remote.stylesheetsBlocked", { count }, count);
+  return t("mail.remote.itemsBlocked", { count });
 }
 
 /** A remote reference's kind as shown in the Headers tab. */
 export function remoteKindLabel(kind: RemoteContentKind): string {
-  if (kind === "stylesheet") return "Stylesheet";
-  if (kind === "css-url") return "CSS image";
-  return "Image";
+  if (kind === "stylesheet") return t("mail.remote.kindStylesheet");
+  if (kind === "css-url") return t("mail.remote.kindCssImage");
+  return t("mail.remote.kindImage");
 }
 
 /** A short file-type label from a MIME type, e.g. `application/pdf` to `PDF`. */
@@ -208,5 +232,84 @@ export function mimeLabel(contentType: string): string {
 
 /** `1 attachment` or `{n} attachments`. */
 export function attachmentsLabel(n: number): string {
-  return plural(n, "attachment", "attachments");
+  return t("mail.attachments", { count: n }, n);
+}
+
+/** How the reader renders a message preview: following the host, or forced light or dark. */
+export type MailPreviewScheme = "auto" | "light" | "dark";
+
+/** A stored preview mode, falling back to `auto` for anything unrecognised. */
+export function parseMailPreviewScheme(raw: string | null): MailPreviewScheme {
+  return raw === "light" || raw === "dark" || raw === "auto" ? raw : "auto";
+}
+
+/** WCAG relative luminance below which a colour counts as dark: white and black text contrast equally there. */
+const DARK_LUMINANCE = 0.179;
+/** CIE L* at {@link DARK_LUMINANCE}: 116 * cbrt(0.179) - 16. */
+const DARK_CIE_LIGHTNESS = 49.4;
+/** OKLab L at {@link DARK_LUMINANCE} for a neutral colour: cbrt(0.179). */
+const DARK_OK_LIGHTNESS = 0.564;
+
+/** `color()` RGB spaces read with the sRGB transfer curve; close enough for a light or dark call. */
+const RGB_SPACES = new Set(["srgb", "display-p3", "a98-rgb", "prophoto-rgb", "rec2020"]);
+/** `color()` XYZ spaces, whose second channel is the luminance Y. */
+const XYZ_SPACES = new Set(["xyz", "xyz-d50", "xyz-d65"]);
+
+/** A colour component: `none` is 0, a percentage scales to `percentOf`. */
+function colorComponent(raw: string | undefined, percentOf: number): number | null {
+  if (raw === undefined) return null;
+  if (raw.toLowerCase() === "none") return 0;
+  const value = Number.parseFloat(raw);
+  if (Number.isNaN(value)) return null;
+  return raw.endsWith("%") ? (value / 100) * percentOf : value;
+}
+
+function linearize(channel: number): number {
+  return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+}
+
+function relativeLuminance(r: number, g: number, b: number): number {
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/**
+ * Whether a computed colour is dark, or `null` when its format is not
+ * recognised. WebKit reports a background in the syntax it was written in, so
+ * this reads `rgb()` / `rgba()` and the `color()` RGB spaces by WCAG relative
+ * luminance (below 0.179, where white and black text contrast equally), the
+ * `color()` XYZ spaces by their Y channel at the same cut, and `oklab()` /
+ * `oklch()` and `lab()` / `lch()` by lightness at the same cut (OK L below
+ * 0.564, CIE L* below 49.4). Wide-gamut RGB channels (`display-p3`, `a98-rgb`,
+ * `prophoto-rgb`, `rec2020`) are read as sRGB, which is close enough for a
+ * light or dark call.
+ */
+export function isDarkColor(color: string): boolean | null {
+  const match = /^([a-z-]+)\(\s*([^)]*)\)$/i.exec(color.trim());
+  if (!match) return null;
+  const fn = (match[1] ?? "").toLowerCase();
+  const parts = (match[2] ?? "").split(/[\s,/]+/).filter((part) => part.length > 0);
+  if (fn === "rgb" || fn === "rgba") {
+    const channels = parts.slice(0, 3).map((part) => colorComponent(part, 255));
+    if (channels.length < 3 || channels.some((c) => c === null)) return null;
+    const [r, g, b] = channels.map((c) => linearize((c ?? 0) / 255));
+    return relativeLuminance(r ?? 0, g ?? 0, b ?? 0) < DARK_LUMINANCE;
+  }
+  if (fn === "color") {
+    const space = parts[0]?.toLowerCase() ?? "";
+    const channels = parts.slice(1, 4).map((part) => colorComponent(part, 1));
+    if (channels.length < 3 || channels.some((c) => c === null)) return null;
+    if (XYZ_SPACES.has(space)) return (channels[1] ?? 0) < DARK_LUMINANCE;
+    if (space !== "srgb-linear" && !RGB_SPACES.has(space)) return null;
+    const [r, g, b] = channels.map((c) => (space === "srgb-linear" ? (c ?? 0) : linearize(c ?? 0)));
+    return relativeLuminance(r ?? 0, g ?? 0, b ?? 0) < DARK_LUMINANCE;
+  }
+  if (fn === "oklab" || fn === "oklch") {
+    const lightness = colorComponent(parts[0], 1);
+    return lightness === null ? null : lightness < DARK_OK_LIGHTNESS;
+  }
+  if (fn === "lab" || fn === "lch") {
+    const lightness = colorComponent(parts[0], 100);
+    return lightness === null ? null : lightness < DARK_CIE_LIGHTNESS;
+  }
+  return null;
 }

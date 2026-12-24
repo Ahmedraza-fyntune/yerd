@@ -9,19 +9,19 @@ Both read from the daemon, which owns all runtime state. The CLI is a thin clien
 
 ## In the desktop app
 
-The **Doctor** page (pinned at the bottom of the sidebar) mirrors the CLI's diagnostics as a list with a details panel beside it. The list groups every finding under **Problems**, **Warnings** and **Info**; select one to see its full detail and a copyable remedy command. **Run safe fixes** in the toolbar applies the safe one-click repairs (restarting a failed PHP-FPM pool), and **Re-check** re-runs diagnostics. On a healthy machine the panel shows **No problems found**; if the daemon can't run diagnostics it shows **Health check unavailable** with a **Re-check** button.
+The **Doctor** page (pinned at the bottom of the sidebar) mirrors the CLI's diagnostics as a list with a details panel beside it. The list groups every finding under **Problems**, **Warnings** and **Info**; select one to see its full detail and a copyable remedy command. **Run safe fixes** in the toolbar applies the safe one-click repairs (restarting a failed PHP-FPM pool, or clearing a service's leftover settings), and **Re-check** re-runs diagnostics. On a healthy machine the panel shows **No problems found**; if the daemon can't run diagnostics it shows **Health check unavailable** with a **Re-check** button.
 
-<ThemedImage light="/images/doctor-light.png" dark="/images/doctor-dark.png" alt="The Doctor page in the Yerd desktop app, a PHP update warning selected with its fix command" />
+<ThemedImage light="/images/doctor-light.webp" dark="/images/doctor-dark.webp" alt="The Doctor page in the Yerd desktop app, a PHP update warning selected with its fix command" />
 
 Below the findings, **System permissions** lists the OS-level state, each with a one-click action behind an OS prompt (the GUI never runs as root):
 
 - **Local CA trusted** - whether HTTPS sites are trusted in the system store.
-- **`.test` resolver installed** - whether the OS routes `*.test` to Yerd's DNS.
+- **`.<tld>` resolver installed** - whether the OS routes `*.<tld>` to Yerd's DNS, where `<tld>` is the TLD you serve sites on (`.test` by default).
 - **Privileged ports 80/443** - whether the daemon can bind the standard ports.
 
 Select a permission that isn't granted and **Fix** runs the privileged action; once Yerd has granted it, **Revert** undoes it after an in-app confirm and the OS prompt. **Fix all** on the System permissions label appears when two or more need fixing. Reverting the resolver restores your previous one on macOS; port revert is macOS-only.
 
-<ThemedImage light="/images/doctor-permissions-light.png" dark="/images/doctor-permissions-dark.png" alt="Doctor with two problems and two warnings, the Local CA permission selected and its Fix button" />
+<ThemedImage light="/images/doctor-permissions-light.webp" dark="/images/doctor-permissions-dark.webp" alt="Doctor with two problems and two warnings, the Local CA permission selected and its Fix button" />
 
 See [Features](./desktop-app#doctor) for the rest of the GUI.
 
@@ -29,7 +29,7 @@ See [Features](./desktop-app#doctor) for the rest of the GUI.
 
 If the app fails to start the daemon, it shows a diagnostics panel with hints derived from the daemon's own logs plus the last few lines of the macOS self-repair trail (`yerd-gui-repair.log` - see [The Daemon](./daemon#autostart)). One case it recognizes: a running daemon whose config schema is newer than what the daemon build understands (an upgrade that didn't fully take effect) - the panel names it explicitly and suggests toggling the daemon's login item off then on in Settings to force re-registration, or removing any leftover old `Yerd.app` copies.
 
-<ThemedImage light="/images/overview-start-failed-light.png" dark="/images/overview-start-failed-dark.png" alt="The Overview after a failed daemon start: the hint, the spawn log excerpt, and Copy diagnostics" />
+<ThemedImage light="/images/overview-start-failed-light.webp" dark="/images/overview-start-failed-dark.webp" alt="The Overview after a failed daemon start: the hint, the spawn log excerpt, and Copy diagnostics" />
 
 "Copy diagnostics" in that panel bundles the daemon log tail, the repair log tail, and the detected hints together, so a bug report carries everything in one paste.
 
@@ -123,16 +123,19 @@ When nothing is wrong:
 | Code | Severity | Meaning | Remedy |
 |---|---|---|---|
 | `DaemonDown` | `Fail` | The CLI couldn't reach the daemon over IPC. | `yerdd` |
-| `WebPortsUnbound` | `Fail` | Neither the privileged web ports nor their rootless fallback could bind (something else holds both) - the daemon is up but serving no sites. Supersedes `PortFallback`. | Free the ports, or change the fallback ports in Settings (Yerd ▸ General), then restart the daemon |
+| `WebPortsUnbound` | `Fail` | Neither the privileged web ports nor their rootless fallback could bind (something else holds both) - the daemon is up but serving no sites. Supersedes `PortFallback`. | Free the ports, or change the fallback ports in Settings ▸ Application ports, then restart the daemon |
 | `PortFallback` | `Warn` | A privileged port (below 1024) fell back to rootless and isn't reachable on the requested port. On macOS this also covers a Yerd port forwarder (or a legacy pf redirect from an older Yerd) that is installed but not reaching Yerd, which usually means another web server holds 80/443. | `sudo yerd elevate ports` |
 | `ForeignWebListener` | `Warn` | A process **other than Yerd** is listening on 80/443 (confirmed via the proxy's `Server` marker, so Yerd is never mistaken for the squatter). Cross-platform. Supersedes `PortFallback` (unless a Yerd port forwarder is installed) - elevation can't bind a port someone else owns. | Stop the other web server, then `sudo yerd elevate ports` |
 | `PortRedirectStale` | `Warn` | macOS: the installed port forwarder sends 80/443 to ports Yerd is no longer listening on, so `.test` sites on this Mac fail even though the daemon is running. | Restart the daemon if it recently changed ports, then `sudo yerd elevate ports` (and `sudo yerd elevate lan` if LAN mode is on) |
 | `LanRedirectStale` | `Warn` | macOS, LAN mode on: the LAN port forwarder sends 80/443 to ports Yerd is no longer listening on, so other devices reach a dead port. | `sudo yerd elevate lan` |
 | `LegacyPortRedirect` | `Warn` | macOS: ports 80/443 still go through the pf redirect an older Yerd installed. It may still work, but OrbStack, Docker or Internet Sharing can break it, and it stops iCloud Private Relay from working. | `sudo yerd elevate ports` (then `sudo yerd elevate lan` if LAN mode is on) |
-| `DnsPortUnbound` | `Warn` | The DNS port (`dns_port`) is held by another process. The daemon still runs, just without `*.test` resolution - independent of the web-port checks above, so it surfaces even alongside `WebPortsUnbound`. | Free that port, or change it in Settings (Yerd ▸ General), then restart. Re-run `sudo yerd elevate resolver` if the port changed |
+| `DnsPortUnbound` | `Warn` | The DNS port (`dns_port`) is held by another process. The daemon still runs, just without `*.test` resolution - independent of the web-port checks above, so it surfaces even alongside `WebPortsUnbound`. | Free that port, or change it in Settings ▸ Application ports, then restart. Re-run `sudo yerd elevate resolver` if the port changed |
 | `CaNotTrusted` | `Warn` | The local CA isn't in the system trust store, so HTTPS shows warnings. | `sudo yerd elevate trust` |
 | `PhpCaNotTrusted` | `Warn` | The bundled PHP's CA bundle (`cacert.pem`) is missing or stale, so PHP HTTPS to `.test` fails with cURL error 60. **Auto-fixable.** | `yerd doctor fix` (rebuilds the bundle; restart Yerd if it persists) |
 | `ResolverNotInstalled` | `Warn` | The OS resolver doesn't route `*.<tld>` to Yerd's DNS. | `sudo yerd elevate resolver` |
+| `ResolverPointsElsewhere` | `Warn` | A resolver for `*.<tld>` is installed but sends queries somewhere other than Yerd's DNS address (for example a Valet or Herd leftover on port 53). Reported instead of `ResolverNotInstalled`. | `sudo yerd elevate resolver` |
+| `StaleResolver` | `Warn` | A Yerd resolver for a TLD you no longer use is still installed, usually left behind by a TLD change that couldn't remove it. One finding per file, naming its path. | The finding prints the exact command: `sudo rm <path>`, plus a systemd-resolved or NetworkManager reload where the file needs one. On NetworkManager it also removes Yerd's dnsmasq switch when no Yerd TLD needs it any more |
+| `TldNotResolving` | `Warn` | The resolver for your TLD points at Yerd, but a probe name under it still doesn't resolve to this machine. Reinstalling the resolver won't help: on macOS the cause is usually a cached answer or a VPN or DNS profile; on Linux, a system resolver that bypasses systemd-resolved (`/etc/resolv.conf` should name `127.0.0.53`) or NetworkManager's dnsmasq, or a VPN or custom DNS setting. | macOS: `sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder`. Linux: check `cat /etc/resolv.conf` |
 | `NoPhpInstalled` | `Fail` | No PHP versions installed. | `yerd install php <default>` |
 | `DefaultPhpNotInstalled` | `Fail` | The default PHP version isn't installed (others are). | `yerd install php <default>` |
 | `FpmPoolFailed` | `Fail` | A supervised FPM master died. **Auto-fixable.** | `yerd doctor fix`, or `yerd use <version>` |
@@ -141,6 +144,7 @@ When nothing is wrong:
 | `NoSites` | `Ok` | No sites configured yet. | `yerd park <dir>` or `yerd link <name> <dir>` |
 | `DomainShadowed` | `Warn` | Two sites claim the same domain, so one was dropped from routing. Which site wins can depend on directory scan order, so it may change on restart (usually the result of a hand-edited config). | Make each site's domains unique with `yerd domain remove` or `yerd domain primary` |
 | `ServiceOverrideInvalid` | `Warn` | A line in a service's hand-edited `conf.d/50-local.<ext>` file names a directive Yerd manages itself, or reads as no directive at all. One finding per bad line, naming the file and line number. | Edit the file (Yerd never rewrites it), then `yerd service restart <SVC>` |
+| `StaleServiceEntry` | `Warn` | A service has no installed version but Yerd still keeps its settings, usually left by an uninstall in an older Yerd, so Add service refuses it. **Auto-fixable**; data is kept. | `yerd doctor fix` |
 | `OutboundProxyUnreachable` | `Warn` | The outbound proxy Yerd is using (manual or detected) didn't accept a TCP connection, so downloads and update checks will fail. The message names the proxy (password redacted) and where it came from. | `yerd network proxy test`, then fix the proxy or run `yerd network proxy off` |
 | `OutboundProxyPacUnsupported` | `Warn` | System mode found a PAC script or WPAD and no fixed proxy. Yerd can't evaluate PAC, so it connects directly. See [Outbound Proxy](./corporate-networks). | Set the proxy manually, or run a local PAC-aware proxy such as px: `yerd network proxy set http://127.0.0.1:3128` |
 | `AllGood` | `Ok` | Nothing else is wrong. | _(none)_ |
@@ -174,7 +178,7 @@ no automatic fixes were applicable
 
 #### Auto-fixes are safe-only
 
-`doctor fix` only applies fast, idempotent, unprivileged repairs on its own: **restarting a failed PHP-FPM pool**, and **rebuilding the bundled PHP's CA bundle** (`cacert.pem`) when it's missing or stale. Everything privileged or consequential is left for you to run, surfaced under "still needs attention" with the exact command:
+`doctor fix` only applies fast, idempotent, unprivileged repairs on its own: **restarting a failed PHP-FPM pool**, **rebuilding the bundled PHP's CA bundle** (`cacert.pem`) when it's missing or stale, and **clearing a service's leftover settings** (its data is kept). Everything privileged or consequential is left for you to run, surfaced under "still needs attention" with the exact command:
 
 - Trusting the CA (`sudo yerd elevate trust`)
 - Installing the DNS resolver (`sudo yerd elevate resolver`)
@@ -189,7 +193,7 @@ no automatic fixes were applicable
 
 ```text
 1. daemon builds a StatusReport
-2. plan_auto_fixes(report)  ->  failed FPM pools become RestartFpm; a stale PHP CA bundle becomes RebuildPhpCaBundle
+2. plan_auto_fixes(report)  ->  failed FPM pools become RestartFpm; a stale PHP CA bundle becomes RebuildPhpCaBundle; a stale service entry becomes ClearStaleServiceEntry
 3. daemon performs each restart, recording success/failure  ->  "applied fixes"
 4. daemon re-builds a fresh StatusReport and re-diagnoses
 5. remaining Warn/Fail findings  ->  "still needs attention"

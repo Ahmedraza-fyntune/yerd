@@ -3,7 +3,8 @@
 Yerd can install the **developer tools** a typical PHP/Laravel/WordPress project
 reaches for - [Composer](https://getcomposer.org), [Bun](https://bun.sh), [pnpm](https://pnpm.io), the **Laravel installer**,
 **WP-CLI**, **cloudflared** (the Cloudflare Tunnel connector used for
-[sharing](./sharing)), and the **ngrok** and **zrok** tunnel agents - the same way it installs [PHP versions](./php-versions):
+[sharing](./sharing)), the **ngrok** and **zrok** tunnel agents, **Go**, and the
+**Adminer** database manager - the same way it installs [PHP versions](./php-versions):
 self-contained binaries fetched on demand (the Laravel installer and WP-CLI are
 built via Composer) and dropped onto your `PATH`. No system package manager, no
 global install, nothing to uninstall by hand. Already have one installed
@@ -23,6 +24,13 @@ per-site preferences: see [Node.js](./node).
 | cloudflared | `cloudflared` | `cloudflared` | github.com/cloudflare/cloudflared |
 | ngrok | `ngrok` | `ngrok` | ngrok.com (official download archive) |
 | zrok | `zrok` | `zrok2` | github.com/openziti/zrok |
+| rustup | `rustup` | `rustup`, `cargo`, `rustc` | static.rust-lang.org (official `rustup-init`, installs to `~/.cargo`) |
+| Go | `go` | `go`, `gofmt` | go.dev (official release tarball) |
+| Laravel CLI | `laravel-cli` | none (not on your `PATH`) | github.com/laravel/cli-releases |
+| Adminer | `adminer` | none: a web page on `adminer.test` (see [Adminer](#adminer)) | github.com/vrana/adminer |
+
+rustup provides the `cargo` that [Laravel Rust](./laravel-rust) sites build with.
+Go is what [Laravel Go](./laravel-go) sites need, at version 1.27 or newer. Yerd's Go comes first on the `PATH` of the `laravel-go` process, ahead of any other Go you have.
 
 ::: tip Why bundle these?
 A fresh machine that has Yerd shouldn't also need Homebrew, `nvm`, or a global
@@ -33,35 +41,59 @@ removes them cleanly on uninstall.
 
 ## In the desktop app
 
-Open the **Tooling** page from the sidebar (under the **Developer** group). It
-lists the developer tools Yerd manages in two groups:
+Open the **Tooling** page from the sidebar. A toolbar sits above the tools, which are grouped into sections:
 
-<ThemedImage light="/images/tooling-light.png" dark="/images/tooling-dark.png" alt="The Tooling page: Composer (with an update to 2.9.1), the Laravel installer, WP-CLI, cloudflared, ngrok and zrok installed, and Bun (found externally in /opt/homebrew/bin) and pnpm available" />
+<ThemedImage light="/images/tooling-light.webp" dark="/images/tooling-dark.webp" alt="The Tooling page on the Installed tab: Composer (with an update to 2.9.1), the Laravel installer and WP-CLI under PHP, cloudflared, ngrok and zrok under Sharing Tunnels, and Adminer (on adminer.test) under General Tooling, with a 1 on the Tooling item in the sidebar" />
 
-- **Installed** lists each installed tool (**Composer**, **Bun**, **pnpm**, the
-  **Laravel installer**, **WP-CLI**, **cloudflared**, **ngrok**, **zrok**) with its version and the commands it
-  provides. When Yerd knows a newer version exists, an amber **↑** chip shows it
-  beside the version and **Update** installs it; otherwise **Update** is
-  disabled. Yerd checks for tool updates every 12 hours, and
-  `yerd install tool <id>` always fetches the latest release. The trash button
-  uninstalls the tool after a confirmation; `cloudflared` can't be uninstalled
-  while a tunnel is running.
-- **Available** shows a card for each tool you haven't installed, with an
-  **Install** button that fetches the latest release.
-- A tool you've installed yourself shows an **External** chip, where it was
+- The tabs **Installed**, **Updates**, **Available** and **All** each show how
+  many tools they hold, with the **Updates** count in amber. The page always
+  opens on **Installed**. **Filter tools** narrows the tiles by name.
+- Tools sit in five sections, in this order: **PHP** (Composer, the Laravel
+  installer, the Laravel CLI, WP-CLI), **JavaScript** (pnpm, Bun),
+  **Languages** (Rust, Go), **Sharing Tunnels** (cloudflared, ngrok, zrok) and
+  **General Tooling** (Adminer). A section with nothing to show on the current
+  tab is hidden.
+- An installed tile shows the tool's version and the commands it provides.
+  When Yerd knows a newer version exists, the tile gets an amber border, the
+  new version appears beside the current one in amber, and its **Update**
+  button installs it. Otherwise **Update** waits in the tile's **…** menu,
+  disabled, with the reason underneath (for example *Up to date*). The **…**
+  menu also holds **Uninstall**, which removes the tool after a confirmation;
+  `cloudflared` can't be uninstalled while a tunnel is running.
+  `yerd install tool <id>` always fetches the latest release.
+- **Rust** is rustup, which lives in `~/.cargo`. Its tile shows your default
+  `rustc` version and an **Update** button that is always available and runs
+  `rustup update stable --no-self-update`; the amber version shows the latest
+  stable Rust from the update check when your default `rustc` is older. It has
+  no **…** menu: Yerd never updates rustup itself and never uninstalls it.
+- **Adminer**'s tile shows its domain as a link that opens it in your browser,
+  with **Change** to move it (see [Adminer](#adminer)).
+- **Install tooling** switches to the **Available** tab, where each tool you
+  haven't installed has an **Install** button that fetches the latest release.
+- A tool you've installed yourself shows an **External** label, where it was
   found on your `PATH` (with a button to reveal it), and **Install Yerd's
   copy** - see [External tools](#external-tools) below.
 - The Laravel installer and WP-CLI are built with Composer, so until Yerd's own
-  Composer is installed their card reads *Needs Composer - install it first*
+  Composer is installed their tile reads *Needs Composer - install it first*
   (which installs Composer) and **Install** stays disabled.
-- While a tool installs its card shows progress and **Show log**; if the install
-  fails the card shows the error with **Show log** and **Try again**. Closing
+- While a tool installs its tile shows progress and **Show log**; if the install
+  fails the tile shows the error with **Show log** and **Try again**. Closing
   the log doesn't stop the install.
 
-  <ThemedImage light="/images/tooling-install-log-light.png" dark="/images/tooling-install-log-dark.png" alt="The Updating Composer log dialog streaming the download, checksum and install steps, with Keeps going if you close this" />
+  <ThemedImage light="/images/tooling-install-log-light.webp" dark="/images/tooling-install-log-dark.webp" alt="The Updating Composer log dialog streaming the download, checksum and install steps, with Keeps going if you close this" />
 
-- Each tool is placed on your `PATH` alongside PHP and managed entirely by Yerd,
-  so it won't collide with a system install.
+- Yerd checks your installed tools for new versions every 12 hours. **Check
+  for updates** checks now, and **Update all** (shown when something has an
+  update) updates each of those tools in turn. With nothing to update, the
+  **Updates** tab says so, shows when tools were last checked and offers the
+  same button.
+- The **Tooling** item in the sidebar shows how many installed tools have an
+  update waiting, and nothing when they are all up to date.
+
+- Each tool except the Laravel CLI is placed on your `PATH` alongside PHP and
+  managed entirely by Yerd, so it won't collide with a system install. The
+  Laravel CLI has no `PATH` shim: `laravel` in your terminal is the Laravel
+  installer, not this CLI (see [Laravel CLI](#laravel-cli)).
 
 ## From the command line
 
@@ -71,6 +103,9 @@ yerd install tool bun
 yerd install tool composer
 yerd install tool laravel       # build the Laravel installer (needs Composer)
 yerd install tool wp-cli        # build WP-CLI (needs Composer)
+yerd install tool go            # go + gofmt
+yerd install tool laravel-cli   # the official Laravel CLI, for New site
+yerd install tool adminer       # the Adminer database manager, on adminer.test
 yerd uninstall tool bun         # remove a tool and its PATH commands
 ```
 
@@ -86,17 +121,77 @@ instead, the same way you wouldn't run `composer self-update` on Yerd's managed
 Composer.
 :::
 
+::: tip Updating Rust
+Click **Update** on the rustup row, or run `yerd install tool rustup`, to bring
+the stable Rust toolchain up to date. If your default toolchain is pinned or a
+nightly, switch it with `rustup default stable` afterwards.
+:::
+
 ::: tip Updating ngrok
 Update ngrok with **Update** on the Tooling page or `yerd install tool ngrok`,
 not `ngrok update`: ngrok's self-update rewrites Yerd's managed binary behind
 its back, so Tooling would keep showing the old version.
 :::
 
+::: tip Go
+Yerd installs one Go, the latest stable release, and sets no `GOPATH`,
+`GOMODCACHE`, `GOTOOLCHAIN` or `GOPROXY`. Modules and downloaded toolchains go
+to `~/go` as usual, and a project whose `go.mod` asks for a newer Go makes `go`
+fetch that toolchain itself. Update Yerd's Go with **Update** on the Tooling
+page or `yerd install tool go`, not by replacing its files. Yerd's `go` and
+`gofmt` ignore a `GOROOT` set in your shell, so an old `export GOROOT=...` from
+another Go install can't point them at the wrong standard library.
+:::
+
+## Laravel CLI
+
+The **Laravel CLI** (`laravel-cli`) is the official Laravel command line tool
+that [New site](./sites#create-a-new-site) runs to create
+[Laravel Rust](./laravel-rust) and [Laravel Go](./laravel-go) apps. Yerd
+downloads it on first use, or when you install it here, and checks it against
+the GitHub release `digest` and the release's `sha256.sum` before it is
+installed. It is not put on your `PATH`, so `laravel` stays the
+[Laravel installer](#from-the-command-line) (or your own Composer-installed
+`laravel`); its Tooling row shows no commands and reads *Not on your PATH*.
+Laravel Go needs 0.5.0 or newer: **Update** on its row, **Update Laravel CLI**
+in New site, or `yerd install tool laravel-cli` fetches the latest release.
+Uninstalling it removes it from Yerd's data folder; the next create downloads
+it again.
+
+## Adminer
+
+[Adminer](https://www.adminer.org) is a web-based database manager. Install it
+with **Install** on its Tooling card or `yerd install tool adminer`: Yerd
+downloads the single-file release from GitHub and checks it against the
+release's `sha256` digest. Yerd then serves it itself on **`adminer.test`**, on
+your [default PHP version](./php-versions) (which must be installed), with no
+site, folder or `PATH` command to manage.
+
+- **Open a database.** In [Services](./services#in-the-desktop-app), a
+  database's row menu has **Open in Adminer**, or run
+  `yerd adminer open mysql app` (or `postgres`, `mariadb`; leave the database
+  out for the server overview). Yerd opens your browser already signed in, as
+  the service's passwordless superuser. The link is single-use and valid for
+  30 seconds.
+- **Only from this machine.** `adminer.test` answers loopback requests only: a
+  device using [LAN access](../reference/cli/lan) or a [shared](./sharing) URL
+  gets a `403`. Visiting `adminer.test` directly shows Adminer's normal login
+  form, and Adminer refuses empty passwords there as usual, so use **Open in
+  Adminer** for the passwordless Yerd services.
+- **Your sites and proxies win.** If a site or proxy uses `adminer.test` (or a
+  wildcard that covers it), that is what opens, and Adminer's Tooling row warns
+  you. Move Adminer with **Change** on its row or
+  `yerd adminer domain db.test`; `yerd adminer domain` shows the current
+  domain. Setting `adminer.test` again restores the default.
+- **Updates.** Yerd checks for new Adminer releases like any other tool; update
+  with **Update** or `yerd install tool adminer`. Uninstalling removes Adminer
+  and stops serving its domain.
+
 ## External tools
 
 You don't have to let Yerd manage most of these tools. If you already have
-`composer`, `node`, `bun`, `pnpm`, the `laravel` installer, `ngrok`, or `zrok2`
-available on your `PATH` -
+`composer`, `node`, `bun`, `pnpm`, the `laravel` installer, `ngrok`, `zrok2`, or
+`go` available on your `PATH` -
 via Homebrew, `nvm`/`fnm`, a global `composer require`, etc. - Yerd **detects**
 it and treats it as already available:
 
@@ -128,6 +223,14 @@ A couple of things to know:
   until you install Yerd's Composer. For the Laravel installer you can skip that
   entirely and keep using your external copy; WP-CLI has no such fallback, per
   the exception above.
+- **An external Go counts only at 1.27 or newer.** Yerd runs your `go version`
+  to read it. An older Go isn't shown as *External*: its card says "Go 1.26.1
+  installed at …, needs 1.27 or newer" and offers **Install Go**, or run
+  `yerd install tool go`. Yerd's Go goes ahead of yours on your `PATH`, so your
+  terminal's `go` becomes the new one; yours is left in place to update or
+  remove yourself. This also applies when your `go env -w GOTOOLCHAIN` would
+  select a newer toolchain: Yerd judges the `go` binary itself. `yerd tools`
+  shows it as `not installed (found 1.26.1, needs 1.27+)`.
 - **zrok is detected as `zrok2`.** zrok v2's official binary is `zrok2`, and
   that's the name Yerd looks for. Homebrew's `zrok` formula installs it as
   `zrok`, which isn't detected as External; install Yerd's copy to get `zrok2`.
@@ -144,11 +247,12 @@ mistaken for an external install.
 The model mirrors [PHP versions](./php-versions) and [services](./services):
 
 - **Self-contained binaries.** Each tool is a relocatable build - Bun, cloudflared, ngrok and zrok are single binaries, pnpm is a native
-  binary with its bundled `dist/`, Composer is a phar run
+  binary with its bundled `dist/`, Go is the official toolchain tree, Composer is a phar run
   by Yerd's managed PHP. Nothing is compiled and nothing touches system paths.
 - **Verified downloads.** Every artifact is checked against the publisher's
   `SHASUMS256.txt` (Bun), the GitHub release `digest` (pnpm, cloudflared, zrok),
-  the SHA256 listed on ngrok's official download archive (ngrok), or
+  the SHA256 listed on ngrok's official download archive (ngrok), the sha256
+  in go.dev's download feed (Go), or
   `composer.phar.sha256sum` (Composer) before it
   is installed. A missing checksum refuses the install.
 - **Installed under Yerd's data dir.** Tools live in `{data}/tools/<id>/`
@@ -159,7 +263,7 @@ The model mirrors [PHP versions](./php-versions) and [services](./services):
   `PATH` once (see below) and `composer`, `node`, `npm`, `bun`, … just work.
 - **Proxy-aware.** Each command runs through Yerd, which fills in the
   [outbound proxy](./corporate-networks) when your shell doesn't name a proxy
-  of its own; that includes `ngrok` and `zrok2`. `cloudflared` is the exception: Yerd downloads it through the
+  of its own; that includes `ngrok`, `zrok2` and `go`. `cloudflared` is the exception: Yerd downloads it through the
   proxy, but its command links straight to the binary and tunnels run without
   proxy settings.
 - **Rootless.** Everything runs as your user, no elevation.
@@ -229,7 +333,11 @@ extension list.
 | `{data}/tools/cloudflared/cloudflared` | The cloudflared binary. |
 | `{data}/tools/ngrok/ngrok` | The ngrok binary. |
 | `{data}/tools/zrok/zrok2` | The zrok binary. |
-| `{data}/bin/{composer,bun,bunx,pnpm,pnpx,laravel,wp,cloudflared,ngrok,zrok2}` | The `PATH` shims (Node's are on the [Node.js](./node#where-things-live) page). `cloudflared` links straight to the managed binary. |
+| `{data}/tools/go/go/bin/{go,gofmt}` | The Go toolchain. |
+| `{data}/tools/laravel-cli/laravel` | The Laravel CLI (no `PATH` shim). |
+| `{data}/tools/adminer/adminer.php` | The Adminer release. |
+| `{data}/web-tools/adminer/` | The small entry script and plugin Yerd serves Adminer through, rewritten at every start. |
+| `{data}/bin/{composer,bun,bunx,pnpm,pnpx,laravel,wp,cloudflared,ngrok,zrok2,go,gofmt}` | The `PATH` shims (Node's are on the [Node.js](./node#where-things-live) page). `cloudflared` links straight to the managed binary. |
 | `{data}/bin/{mysql,mysqldump,mariadb,mariadb-dump,psql,pg_dump,pg_dumpall,pg_restore,createdb,valkey-cli}` | Service client commands, present while the engine is installed. See [Services & Databases](./services#client-commands-on-your-path). |
 
 `{data}` is Yerd's per-user data directory (`yerd status` and

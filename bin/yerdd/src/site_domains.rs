@@ -25,12 +25,17 @@
 //!   claimant whose apex is claimed by another loses it from the index (a shadow,
 //!   surfaced via `SiteRouter::apex_shadowed_by`), but keeps it in its effective
 //!   set so its primary/address stays concrete.
+//! - **Web tools** rank below every site and proxy claim, exact or wildcard,
+//!   and are never inserted as claimants: the router consults them only after
+//!   both lookups miss. [`web_tool_conflict`] names the claimant that shadows
+//!   one, for the GUI and CLI.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use yerd_config::{Config, DomainDelta};
 use yerd_core::{
-    choose_primary, effective_domains, Domain, ProxySite, RouterConfig, Site, SiteRouter,
+    choose_primary, effective_domains, Domain, ProxySite, Route, RouterConfig, Site, SiteRouter,
+    WebTool,
 };
 
 /// Build the router from scanned sites and configured proxies plus the config's
@@ -48,38 +53,81 @@ use yerd_core::{
 /// never attached. Each site's path-prefix rules are then
 /// attached (linked keyed by name, parked by document-root); a rule set for a
 /// dropped/absent site is harmless, as it is only ever consulted for a site the
-/// router actually resolved.
+/// router actually resolved. Finally the planned `web_tools` are installed;
+/// one whose domain a site or proxy already claims is kept (it routes again as
+/// soon as the claim goes away) and logged at debug level, since this runs on
+/// every rebuild and watcher tick.
 #[must_use]
-pub(crate) fn build(cfg: &Config, sites: Vec<Site>) -> SiteRouter {
+pub(crate) fn build(cfg: &Config, sites: Vec<Site>, web_tools: Vec<WebTool>) -> SiteRouter {
     let plans = plan_sites(cfg, sites);
     let proxy_plans = plan_proxies(cfg, &plans);
     let claims = build_claims(&claimants(&plans, &proxy_plans));
 
     let mut router = SiteRouter::new(RouterConfig::with_tld(cfg.tld.clone()));
+    insert_sites(&mut router, &plans, &claims);
+    insert_proxies(&mut router, cfg, &proxy_plans, plans.len(), &claims);
+    for plan in &plans {
+        attach_site_rules(&mut router, cfg, &plan.site);
+    }
+    for tool in &web_tools {
+        if let Some(owner) = web_tool_conflict(&router, tool.domain()) {
+            tracing::debug!(
+                tool = tool.kind().id(),
+                domain = tool.domain().as_str(),
+                owner = %owner,
+                "web tool domain is claimed by a site or proxy"
+            );
+        }
+    }
+    router.set_web_tools(web_tools);
+    router
+}
+
+/// The name of the site or proxy that `domain` routes to in `router`, if any,
+/// which is the claimant that shadows a web tool on that domain.
+#[must_use]
+pub(crate) fn web_tool_conflict(router: &SiteRouter, domain: &Domain) -> Option<String> {
+    let fqdn = domain.to_fqdn(router.config().tld());
+    match router.resolve_route(&fqdn)? {
+        Route::Php(site) => Some(site.name().to_owned()),
+        Route::Proxy(proxy) => Some(proxy.name().to_owned()),
+        Route::WebTool(_) => None,
+    }
+}
+
+/// The domains in `effective` that claimant `idx` won.
+fn won_domains(effective: &[Domain], claims: &HashMap<String, usize>, idx: usize) -> Vec<Domain> {
+    effective
+        .iter()
+        .filter(|d| claims.get(d.as_str()).is_some_and(|owner| *owner == idx))
+        .cloned()
+        .collect()
+}
+
+fn insert_sites(router: &mut SiteRouter, plans: &[SitePlan], claims: &HashMap<String, usize>) {
     for (idx, plan) in plans.iter().enumerate() {
-        let won: Vec<Domain> = plan
-            .effective
-            .iter()
-            .filter(|d| claims.get(d.as_str()).is_some_and(|owner| *owner == idx))
-            .cloned()
-            .collect();
+        let won = won_domains(&plan.effective, claims, idx);
         let primary = choose_primary(plan.site.name(), &won, Some(&plan.primary));
         if let Err(e) = router.insert_with_domains(plan.site.clone(), won, primary) {
             tracing::error!(site = plan.site.name(), error = %e, "dropping site: router insert failed");
         }
     }
+}
 
+/// Insert every non-name-shadowed proxy; claimant indices continue after the
+/// `first_idx` sites.
+fn insert_proxies(
+    router: &mut SiteRouter,
+    cfg: &Config,
+    proxy_plans: &[ProxyPlan],
+    first_idx: usize,
+    claims: &HashMap<String, usize>,
+) {
     for (offset, plan) in proxy_plans.iter().enumerate() {
         if plan.shadowed {
             continue;
         }
-        let idx = plans.len() + offset;
-        let won: Vec<Domain> = plan
-            .effective
-            .iter()
-            .filter(|d| claims.get(d.as_str()).is_some_and(|owner| *owner == idx))
-            .cloned()
-            .collect();
+        let won = won_domains(&plan.effective, claims, first_idx + offset);
         let primary = choose_primary(plan.proxy.name(), &won, Some(&plan.primary));
         if let Err(e) = router.insert_proxy_with_domains(plan.proxy.clone(), won, primary) {
             tracing::error!(proxy = plan.proxy.name(), error = %e, "dropping proxy: router insert failed");
@@ -87,40 +135,37 @@ pub(crate) fn build(cfg: &Config, sites: Vec<Site>) -> SiteRouter {
             router.set_response_headers(plan.proxy.name(), headers.clone());
         }
     }
+}
 
-    for plan in &plans {
-        let rules = match plan.site.kind() {
-            yerd_core::SiteKind::Linked => cfg.proxy_rules.linked.get(plan.site.name()),
-            yerd_core::SiteKind::Parked => cfg
-                .proxy_rules
-                .parked
-                .get(&plan.site.document_root().to_string_lossy().into_owned()),
-        };
-        if let Some(rules) = rules {
-            router.set_proxy_rules(plan.site.name(), rules.clone());
-        }
-        let route_rules = match plan.site.kind() {
-            yerd_core::SiteKind::Linked => cfg.route_rules.linked.get(plan.site.name()),
-            yerd_core::SiteKind::Parked => cfg
-                .route_rules
-                .parked
-                .get(&plan.site.document_root().to_string_lossy().into_owned()),
-        };
-        if let Some(route_rules) = route_rules {
-            router.set_route_rules(plan.site.name(), route_rules.clone());
-        }
-        let response_headers = match plan.site.kind() {
-            yerd_core::SiteKind::Linked => cfg.response_headers.linked.get(plan.site.name()),
-            yerd_core::SiteKind::Parked => cfg
-                .response_headers
-                .parked
-                .get(&plan.site.document_root().to_string_lossy().into_owned()),
-        };
-        if let Some(response_headers) = response_headers {
-            router.set_response_headers(plan.site.name(), response_headers.clone());
+/// `site`'s entry in a linked (keyed by name) / parked (keyed by
+/// document-root) config table.
+fn site_entry<'a, V>(
+    linked: &'a BTreeMap<String, V>,
+    parked: &'a BTreeMap<String, V>,
+    site: &Site,
+) -> Option<&'a V> {
+    match site.kind() {
+        yerd_core::SiteKind::Linked => linked.get(site.name()),
+        yerd_core::SiteKind::Parked => {
+            parked.get(&site.document_root().to_string_lossy().into_owned())
         }
     }
-    router
+}
+
+fn attach_site_rules(router: &mut SiteRouter, cfg: &Config, site: &Site) {
+    if let Some(rules) = site_entry(&cfg.proxy_rules.linked, &cfg.proxy_rules.parked, site) {
+        router.set_proxy_rules(site.name(), rules.clone());
+    }
+    if let Some(route_rules) = site_entry(&cfg.route_rules.linked, &cfg.route_rules.parked, site) {
+        router.set_route_rules(site.name(), route_rules.clone());
+    }
+    if let Some(response_headers) = site_entry(
+        &cfg.response_headers.linked,
+        &cfg.response_headers.parked,
+        site,
+    ) {
+        router.set_response_headers(site.name(), response_headers.clone());
+    }
 }
 
 /// A domain wanted by more than one claimant. `build` resolves this
@@ -375,7 +420,7 @@ mod tests {
     #[test]
     fn default_sites_are_apex_only() {
         let cfg = cfg_with_tld("test");
-        let r = build(&cfg, vec![linked("foo", "/srv/foo")]);
+        let r = build(&cfg, vec![linked("foo", "/srv/foo")], Vec::new());
         assert_eq!(r.resolve("foo.test").map(Site::name), Some("foo"));
         assert_eq!(r.resolve("api.foo.test"), None);
     }
@@ -409,7 +454,7 @@ mod tests {
             "foo".into(),
             vec![yerd_core::ProxyRule::new("/ws", target("http://127.0.0.1:3001")).unwrap()],
         );
-        let r = build(&cfg, vec![linked("foo", "/srv/foo")]);
+        let r = build(&cfg, vec![linked("foo", "/srv/foo")], Vec::new());
         assert!(matches!(
             r.resolve_route("reverb.test"),
             Some(yerd_core::Route::Proxy(_))
@@ -436,6 +481,7 @@ mod tests {
                 linked("foo", "/srv/foo"),
                 Site::parked("blog", "/srv/blog", v()).unwrap(),
             ],
+            Vec::new(),
         );
         assert_eq!(r.route_rules_for("foo").len(), 1);
         assert_eq!(r.route_rules_for("foo")[0].target(), "api/index.php");
@@ -464,6 +510,7 @@ mod tests {
                 linked("foo", "/srv/foo"),
                 Site::parked("blog", "/srv/blog", v()).unwrap(),
             ],
+            Vec::new(),
         );
         assert_eq!(r.response_headers_for("foo").len(), 1);
         assert_eq!(r.response_headers_for("foo")[0].value(), "*");
@@ -480,7 +527,7 @@ mod tests {
         let mut cfg = cfg_with_tld("test");
         cfg.proxies
             .push(yerd_core::ProxySite::new("app", target("http://127.0.0.1:3000")).unwrap());
-        let r = build(&cfg, vec![linked("app", "/srv/app")]);
+        let r = build(&cfg, vec![linked("app", "/srv/app")], Vec::new());
         assert!(matches!(
             r.resolve_route("app.test"),
             Some(yerd_core::Route::Php(_))
@@ -502,7 +549,7 @@ mod tests {
                 primary: Some(d("corp")),
             },
         );
-        let r = build(&cfg, vec![linked("foo", "/srv/foo")]);
+        let r = build(&cfg, vec![linked("foo", "/srv/foo")], Vec::new());
         assert_eq!(r.resolve("foo.test").map(Site::name), Some("foo"));
         assert_eq!(r.resolve("corp.test").map(Site::name), Some("foo"));
         assert_eq!(r.resolve("x.foo.test").map(Site::name), Some("foo"));
@@ -524,6 +571,7 @@ mod tests {
         let r = build(
             &cfg,
             vec![linked("blog", "/srv/blog"), linked("shop", "/srv/shop")],
+            Vec::new(),
         );
         assert_eq!(r.resolve("blog.test").map(Site::name), Some("shop"));
         assert_eq!(r.apex_shadowed_by("blog"), Some("shop"));
@@ -535,6 +583,7 @@ mod tests {
         let r = build(
             &cfg,
             vec![linked("foo", "/srv/a/foo"), linked("foo", "/srv/b/foo")],
+            Vec::new(),
         );
         assert_eq!(r.len(), 1);
         assert_eq!(
@@ -565,7 +614,11 @@ mod tests {
                 primary: None,
             },
         );
-        let r = build(&cfg, vec![linked("a", "/srv/a"), linked("b", "/srv/b")]);
+        let r = build(
+            &cfg,
+            vec![linked("a", "/srv/a"), linked("b", "/srv/b")],
+            Vec::new(),
+        );
         assert_eq!(r.resolve("x.a.test").map(Site::name), Some("a"));
         assert_eq!(r.primary_fqdn("a"), "a.test");
         assert_eq!(r.resolve("a.test").map(Site::name), Some("b"));
@@ -631,6 +684,7 @@ mod tests {
         let r = build(
             &cfg,
             vec![linked("foo", "/srv/foo"), linked("wild", "/srv/wild")],
+            Vec::new(),
         );
         assert_eq!(r.resolve("foo.test").map(Site::name), Some("foo"));
         assert_eq!(r.resolve("api.foo.test").map(Site::name), Some("wild"));
@@ -644,7 +698,7 @@ mod tests {
             "account-dev".into(),
             added(&["custom-domain", "*.account-dev"]),
         );
-        let r = build(&cfg, vec![]);
+        let r = build(&cfg, vec![], Vec::new());
         assert!(is_proxy(&r, "account-dev.test"));
         assert!(is_proxy(&r, "custom-domain.test"));
         assert!(is_proxy(&r, "api.account-dev.test"));
@@ -659,7 +713,7 @@ mod tests {
         cfg.domains
             .proxy
             .insert("api".into(), added(&["corp", "extra"]));
-        let r = build(&cfg, vec![linked("shop", "/srv/shop")]);
+        let r = build(&cfg, vec![linked("shop", "/srv/shop")], Vec::new());
         assert_eq!(r.resolve("corp.test").map(Site::name), Some("shop"));
         assert!(is_proxy(&r, "api.test"));
         assert!(is_proxy(&r, "extra.test"));
@@ -670,7 +724,7 @@ mod tests {
         let mut cfg = cfg_with_tld("test");
         cfg.proxies.push(proxy("api"));
         cfg.domains.proxy.insert("api".into(), added(&["blog"]));
-        let r = build(&cfg, vec![linked("blog", "/srv/blog")]);
+        let r = build(&cfg, vec![linked("blog", "/srv/blog")], Vec::new());
         assert!(is_proxy(&r, "blog.test"));
         assert_eq!(r.apex_shadowed_by("blog"), Some("api"));
         assert!(is_proxy(&r, "api.test"));
@@ -685,7 +739,7 @@ mod tests {
         cfg.domains
             .proxy
             .insert("second".into(), added(&["shared"]));
-        let r = build(&cfg, vec![]);
+        let r = build(&cfg, vec![], Vec::new());
         assert_eq!(r.domain_owner(&d("shared")), Some("first"));
         assert!(is_proxy(&r, "second.test"));
     }
@@ -697,7 +751,7 @@ mod tests {
         cfg.domains.proxy.insert("app".into(), added(&["corp"]));
         let parked_app = || Site::parked("app", "/srv/app", v()).unwrap();
 
-        let r = build(&cfg, vec![parked_app()]);
+        let r = build(&cfg, vec![parked_app()], Vec::new());
         assert_eq!(r.resolve("app.test").map(Site::name), Some("app"));
         assert_eq!(
             r.domain_owner(&d("corp")),
@@ -706,7 +760,11 @@ mod tests {
         );
         assert!(r.resolve_route("corp.test").is_none());
 
-        let r = build(&cfg, vec![parked_app(), linked("corp", "/srv/corp")]);
+        let r = build(
+            &cfg,
+            vec![parked_app(), linked("corp", "/srv/corp")],
+            Vec::new(),
+        );
         assert_eq!(r.resolve("corp.test").map(Site::name), Some("corp"));
     }
 
@@ -721,7 +779,7 @@ mod tests {
         cfg.response_headers
             .proxy
             .insert("reverb".into(), vec![header("X-A", "1")]);
-        let r = build(&cfg, vec![]);
+        let r = build(&cfg, vec![], Vec::new());
         let shared = r.shared_response_headers("reverb").unwrap();
         assert_eq!(shared.len(), 1);
         assert_eq!(shared[0].value(), "1");
@@ -734,7 +792,11 @@ mod tests {
         cfg.response_headers
             .proxy
             .insert("app".into(), vec![header("X-A", "1")]);
-        let r = build(&cfg, vec![Site::parked("app", "/srv/app", v()).unwrap()]);
+        let r = build(
+            &cfg,
+            vec![Site::parked("app", "/srv/app", v()).unwrap()],
+            Vec::new(),
+        );
         assert_eq!(r.resolve("app.test").map(Site::name), Some("app"));
         assert!(r.response_headers_for("app").is_empty());
     }
@@ -745,7 +807,7 @@ mod tests {
         cfg.response_headers
             .proxy
             .insert("ghost".into(), vec![header("X-A", "1")]);
-        let r = build(&cfg, vec![]);
+        let r = build(&cfg, vec![], Vec::new());
         assert!(r.shared_response_headers("ghost").is_none());
     }
 
@@ -764,5 +826,101 @@ mod tests {
             blog.losers,
             vec!["blog".to_owned(), "proxy:shop".to_owned()]
         );
+    }
+
+    fn tool(sub: &str) -> WebTool {
+        WebTool::new(
+            yerd_core::WebToolKind::Adminer,
+            d(sub),
+            yerd_core::WebToolBackend::Php {
+                entry: std::path::PathBuf::from("/d/web-tools/adminer/index.php"),
+                php: v(),
+            },
+        )
+    }
+
+    fn served_by(r: &SiteRouter, host: &str) -> String {
+        match r.resolve_route(host) {
+            Some(Route::Php(s)) => format!("site:{}", s.name()),
+            Some(Route::Proxy(p)) => format!("proxy:{}", p.name()),
+            Some(Route::WebTool(t)) => format!("tool:{}", t.kind().id()),
+            None => "none".to_owned(),
+        }
+    }
+
+    #[test]
+    fn web_tools_rank_below_sites_and_proxies() {
+        type Prep = fn(&mut Config, &mut Vec<Site>);
+        type Case<'a> = (&'a str, Prep, &'a str, &'a str, &'a str, Option<&'a str>);
+        let cases: &[Case] = &[
+            (
+                "free domain",
+                |_, _| {},
+                "adminer",
+                "adminer.test",
+                "tool:adminer",
+                None,
+            ),
+            (
+                "site beats tool",
+                |_, sites| sites.push(linked("adminer", "/srv/adminer")),
+                "adminer",
+                "adminer.test",
+                "site:adminer",
+                Some("adminer"),
+            ),
+            (
+                "proxy beats tool",
+                |cfg, _| cfg.proxies.push(proxy("adminer")),
+                "adminer",
+                "adminer.test",
+                "proxy:adminer",
+                Some("adminer"),
+            ),
+            (
+                "site domain beats tool",
+                |cfg, sites| {
+                    sites.push(linked("shop", "/srv/shop"));
+                    cfg.domains
+                        .linked
+                        .insert("shop".into(), added(&["adminer"]));
+                },
+                "adminer",
+                "adminer.test",
+                "site:shop",
+                Some("shop"),
+            ),
+            (
+                "wildcard beats moved tool",
+                |cfg, sites| {
+                    sites.push(linked("shop", "/srv/shop"));
+                    cfg.domains.linked.insert("shop".into(), added(&["*.shop"]));
+                },
+                "db.shop",
+                "db.shop.test",
+                "site:shop",
+                Some("shop"),
+            ),
+        ];
+        for (name, prep, sub, host, want, owner) in cases {
+            let mut cfg = cfg_with_tld("test");
+            let mut sites = Vec::new();
+            prep(&mut cfg, &mut sites);
+            let r = build(&cfg, sites, vec![tool(sub)]);
+            assert_eq!(served_by(&r, host), *want, "{name}");
+            assert_eq!(web_tool_conflict(&r, &d(sub)).as_deref(), *owner, "{name}");
+            assert!(
+                r.web_tool(yerd_core::WebToolKind::Adminer).is_some(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn web_tool_conflict_is_none_for_an_unclaimed_domain() {
+        let cfg = cfg_with_tld("test");
+        let r = build(&cfg, vec![linked("app", "/srv/app")], Vec::new());
+        assert_eq!(web_tool_conflict(&r, &d("adminer")), None);
+        assert_eq!(web_tool_conflict(&r, &d("app")).as_deref(), Some("app"));
     }
 }

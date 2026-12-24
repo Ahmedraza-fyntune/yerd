@@ -8,6 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 use yerd_core::network::ProxyUrl;
+use yerd_core::site_process::{
+    ProcessKind, ProcessMode, Readiness, SiteProcess, SiteProcessDefaultField, SiteProcessDefaults,
+    StopSignal,
+};
 use yerd_core::tunnel_provider::TunnelProvider;
 
 use crate::{Config, ConfigError, CURRENT_VERSION};
@@ -34,12 +38,20 @@ struct WireSer<'a> {
     // emitted so the LAN toggle and its port are visible/editable in the file.
     lan_enabled: bool,
     lan_setup_port: u16,
+    // v39 scalar - must stay in the scalar region above the sub-tables. Omitted
+    // until the daemon seeds it, so an unseeded file stays byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    language: Option<yerd_core::Language>,
+    // v40 scalar - must stay in the scalar region above the sub-tables. Omitted
+    // when unset, so a default file stays byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    db_snapshot_keep: Option<u32>,
     ports: PortsSer<'a>,
     php: PhpSectionSer<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     node: Option<NodeSectionSer<'a>>,
     parked: ParkedSectionSer<'a>,
-    linked: &'a [yerd_core::Site],
+    linked: Vec<LinkedSiteSer<'a>>,
     // Array-of-tables (`[[overrides]]`), a sub-table region like `linked` - any
     // order among the tables is fine for `to_string_pretty`. Skipped when empty
     // so a default config emits no `[[overrides]]` (load-bearing for the
@@ -110,6 +122,193 @@ struct WireSer<'a> {
     // existing config's byte shape is untouched. `None` (skipped) when empty.
     #[serde(skip_serializing_if = "Option::is_none")]
     added: Option<AddedSectionSer<'a>>,
+    // v35: optional `[insights]` table, emitted after `[added]` so an existing
+    // config's byte shape is untouched. `None` (skipped) when empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    insights: Option<InsightsSectionSer<'a>>,
+    // v36: optional `[site_processes]` and `[site_process_defaults]` tables,
+    // emitted last so an existing config's byte shape is untouched. Each is
+    // `None` (skipped) when empty or all-default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    site_processes: Option<SiteProcessesSectionSer<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    site_process_defaults: Option<SiteProcessDefaultsSer>,
+    // v37: optional `[laravel_rust]` table, emitted last so an existing
+    // config's byte shape is untouched. `None` (skipped) when empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    laravel_rust: Option<LaravelRustSectionSer<'a>>,
+    // v38: optional `[laravel_go]` table, emitted after `[laravel_rust]`.
+    // `None` (skipped) when empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    laravel_go: Option<LaravelRustSectionSer<'a>>,
+    // v41: optional `[web_tools]` table, emitted after `[laravel_go]` so an existing config's
+    // byte shape is untouched. `None` (skipped) when every tool is default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web_tools: Option<WebToolsSectionSer<'a>>,
+    // v42: optional `[lan_ports]` table, emitted after `[web_tools]`.
+    // `None` (skipped) when empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lan_ports: Option<LaravelRustSectionSer<'a>>,
+}
+
+#[derive(Serialize)]
+struct WebToolsSectionSer<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adminer: Option<WebToolSettingsSer<'a>>,
+}
+
+#[derive(Serialize)]
+struct WebToolSettingsSer<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    domain: Option<&'a str>,
+}
+
+fn web_tool_settings_ser(s: &crate::WebToolSettings) -> Option<WebToolSettingsSer<'_>> {
+    (!s.is_default()).then(|| WebToolSettingsSer {
+        domain: s.domain.as_ref().map(yerd_core::Domain::as_str),
+    })
+}
+
+#[derive(Serialize)]
+struct LaravelRustSectionSer<'a> {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    linked: &'a BTreeMap<String, u16>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    parked: &'a BTreeMap<String, u16>,
+}
+
+#[derive(Serialize)]
+struct InsightsSectionSer<'a> {
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    sites: &'a BTreeSet<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thresholds: Option<InsightsThresholdsSer>,
+}
+
+#[derive(Serialize)]
+struct InsightsThresholdsSer {
+    n_plus_one_min: u32,
+    duplicate_min: u32,
+    slow_query_ms: u32,
+    large_read_rows: u32,
+    max_queries: u32,
+}
+
+#[derive(Serialize)]
+struct SiteProcessesSectionSer<'a> {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    linked: BTreeMap<&'a str, SiteProcessesEntrySer<'a>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    parked: BTreeMap<&'a str, SiteProcessesEntrySer<'a>>,
+}
+
+#[derive(Serialize)]
+struct SiteProcessesEntrySer<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idle_timeout: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wake_on_shared: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_trust: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    processes: Vec<SiteProcessSer<'a>>,
+}
+
+/// One borrowed `[[...processes]]` definition with defaults omitted. Shared
+/// with the project file's `[[processes]]` block.
+#[derive(Serialize)]
+pub(crate) struct SiteProcessSer<'a> {
+    name: &'a str,
+    command: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cwd: Option<&'a str>,
+    #[serde(skip_serializing_if = "is_default_kind")]
+    kind: ProcessKind,
+    #[serde(skip_serializing_if = "is_default_mode")]
+    mode: ProcessMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ready: Option<InlineReadiness<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_signal: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_grace: Option<u32>,
+}
+
+impl<'a> SiteProcessSer<'a> {
+    pub(crate) fn from_process(p: &'a SiteProcess) -> Self {
+        Self {
+            name: p.name(),
+            command: p.command(),
+            cwd: p.cwd(),
+            kind: p.kind(),
+            mode: p.mode(),
+            ready: p.readiness().map(InlineReadiness),
+            stop_signal: (p.stop_signal() != StopSignal::default())
+                .then(|| p.stop_signal().as_str()),
+            stop_grace: p.stop_grace_secs(),
+        }
+    }
+}
+
+/// A readiness check emitted as an inline table (`ready = { tcp = 5173 }`).
+struct InlineReadiness<'a>(&'a Readiness);
+
+impl Serialize for InlineReadiness<'_> {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(ser)
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_kind(k: &ProcessKind) -> bool {
+    *k == ProcessKind::default()
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_mode(m: &ProcessMode) -> bool {
+    *m == ProcessMode::default()
+}
+
+#[derive(Serialize)]
+struct SiteProcessDefaultsSer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idle_minutes: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hold_secs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_cooldown_secs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_timeout_secs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alive_secs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_grace_secs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wake_on_shared: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    log_max_mb: Option<u32>,
+}
+
+impl SiteProcessDefaultsSer {
+    fn from_defaults(d: &SiteProcessDefaults) -> Option<Self> {
+        if *d == SiteProcessDefaults::default() {
+            return None;
+        }
+        let keep = |field: SiteProcessDefaultField| !d.is_builtin(field);
+        Some(Self {
+            idle_minutes: keep(SiteProcessDefaultField::IdleMinutes).then_some(d.idle_minutes),
+            hold_secs: keep(SiteProcessDefaultField::HoldSecs).then_some(d.hold_secs),
+            failure_cooldown_secs: keep(SiteProcessDefaultField::FailureCooldownSecs)
+                .then_some(d.failure_cooldown_secs),
+            run_timeout_secs: keep(SiteProcessDefaultField::RunTimeoutSecs)
+                .then_some(d.run_timeout_secs),
+            alive_secs: keep(SiteProcessDefaultField::AliveSecs).then_some(d.alive_secs),
+            stop_grace_secs: keep(SiteProcessDefaultField::StopGraceSecs)
+                .then_some(d.stop_grace_secs),
+            wake_on_shared: keep(SiteProcessDefaultField::WakeOnShared).then_some(d.wake_on_shared),
+            log_max_mb: keep(SiteProcessDefaultField::LogMaxMb).then_some(d.log_max_mb),
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -370,6 +569,40 @@ struct MailSectionSer {
     port: u16,
 }
 
+/// One `[[linked]]` table: `Site`'s own serde shape, except that `php` is
+/// written only when pinned (v43).
+#[derive(Serialize)]
+struct LinkedSiteSer<'a> {
+    name: &'a str,
+    document_root: &'a std::path::Path,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web_subpath: Option<&'a std::path::Path>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    php: Option<yerd_core::PhpVersion>,
+    secure: bool,
+    kind: yerd_core::SiteKind,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    wp_auto_login: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wp_auto_login_user: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    front_controller: Option<bool>,
+}
+
+fn linked_ser(s: &yerd_core::Site) -> LinkedSiteSer<'_> {
+    LinkedSiteSer {
+        name: s.name(),
+        document_root: s.document_root(),
+        web_subpath: Some(s.web_subpath()).filter(|p| !p.as_os_str().is_empty()),
+        php: s.php_pinned().then(|| s.php()),
+        secure: s.secure(),
+        kind: s.kind(),
+        wp_auto_login: s.wp_auto_login(),
+        wp_auto_login_user: s.wp_auto_login_user(),
+        front_controller: s.front_controller(),
+    }
+}
+
 #[derive(Serialize)]
 struct OverrideSer<'a> {
     path: &'a str,
@@ -400,6 +633,8 @@ pub(crate) fn to_toml(c: &Config) -> Result<String, ConfigError> {
         mcp_enabled: c.mcp_enabled,
         lan_enabled: c.lan_enabled,
         lan_setup_port: c.lan_setup_port,
+        language: c.language,
+        db_snapshot_keep: c.db_snapshot_keep,
         ports: PortsSer {
             http: &c.ports.http,
             https: &c.ports.https,
@@ -465,7 +700,7 @@ pub(crate) fn to_toml(c: &Config) -> Result<String, ConfigError> {
                 })
                 .collect(),
         },
-        linked: &c.linked,
+        linked: c.linked.iter().map(linked_ser).collect(),
         overrides: c
             .overrides
             .iter()
@@ -496,66 +731,11 @@ pub(crate) fn to_toml(c: &Config) -> Result<String, ConfigError> {
                 )
             })
             .collect(),
-        mail: if c.mail == crate::MailSection::default() {
-            None
-        } else {
-            Some(MailSectionSer {
-                enabled: c.mail.enabled,
-                port: c.mail.port,
-            })
-        },
-        dumps: if c.dumps == crate::schema::DumpsSection::default() {
-            None
-        } else {
-            Some(DumpsSectionSer {
-                enabled: c.dumps.enabled,
-                port: c.dumps.port,
-                persist: c.dumps.persist,
-                features: &c.dumps.features,
-            })
-        },
-        tunnel: if c.tunnel == crate::schema::TunnelSection::default() {
-            None
-        } else {
-            Some(TunnelSectionSer {
-                default_provider: c.tunnel.default_provider,
-                named: &c.tunnel.named,
-                sites: &c.tunnel.sites,
-                passwords: &c.tunnel.passwords,
-                ngrok: if c.tunnel.ngrok.is_empty() {
-                    None
-                } else {
-                    Some(NgrokSer {
-                        authtoken: c.tunnel.ngrok.authtoken.as_deref(),
-                        domain: c.tunnel.ngrok.domain.as_deref(),
-                    })
-                },
-            })
-        },
-        groups: if c.groups.is_empty() {
-            None
-        } else {
-            Some(GroupsSectionSer {
-                order: &c.groups.order,
-                members: &c.groups.members,
-            })
-        },
-        domains: if c
-            .domains
-            .linked
-            .values()
-            .chain(c.domains.parked.values())
-            .chain(c.domains.proxy.values())
-            .all(crate::schema::DomainDelta::is_empty)
-        {
-            None
-        } else {
-            Some(DomainsSectionSer {
-                linked: domain_delta_map(&c.domains.linked),
-                parked: domain_delta_map(&c.domains.parked),
-                proxy: domain_delta_map(&c.domains.proxy),
-            })
-        },
+        mail: mail_ser(c),
+        dumps: dumps_ser(c),
+        tunnel: tunnel_ser(c),
+        groups: groups_ser(c),
+        domains: domains_ser(c),
         proxies: c
             .proxies
             .iter()
@@ -565,74 +745,226 @@ pub(crate) fn to_toml(c: &Config) -> Result<String, ConfigError> {
                 secure: p.secure(),
             })
             .collect(),
-        proxy_rules: {
-            let linked = proxy_rule_map(&c.proxy_rules.linked);
-            let parked = proxy_rule_map(&c.proxy_rules.parked);
-            if linked.is_empty() && parked.is_empty() {
-                None
-            } else {
-                Some(ProxyRulesSectionSer { linked, parked })
-            }
-        },
-        node: if c.node == crate::NodeSection::default() {
-            None
-        } else {
-            Some(NodeSectionSer {
-                default: c.node.default.as_deref(),
-                sites: &c.node.sites,
-            })
-        },
-        route_rules: {
-            let linked = route_rule_map(&c.route_rules.linked);
-            let parked = route_rule_map(&c.route_rules.parked);
-            if linked.is_empty() && parked.is_empty() {
-                None
-            } else {
-                Some(RouteRulesSectionSer { linked, parked })
-            }
-        },
-        response_headers: {
-            let linked = response_header_map(&c.response_headers.linked);
-            let parked = response_header_map(&c.response_headers.parked);
-            let proxy = response_header_map(&c.response_headers.proxy);
-            if linked.is_empty() && parked.is_empty() && proxy.is_empty() {
-                None
-            } else {
-                Some(ResponseHeadersSectionSer {
-                    linked,
-                    parked,
-                    proxy,
-                })
-            }
-        },
-        network: if c.network == crate::NetworkSection::default() {
-            None
-        } else {
-            Some(NetworkSectionSer {
-                mode: c.network.mode.as_str(),
-                http_proxy: c.network.http_proxy.as_ref().map(ProxyUrl::as_str),
-                https_proxy: c.network.https_proxy.as_ref().map(ProxyUrl::as_str),
-                no_proxy: &c.network.no_proxy,
-            })
-        },
-        favourites: if c.favourites.is_empty() {
-            None
-        } else {
-            Some(FavouritesSectionSer {
-                sites: &c.favourites.sites,
-            })
-        },
-        added: if c.added.is_empty() {
-            None
-        } else {
-            Some(AddedSectionSer {
-                baseline_pending: &c.added.baseline_pending,
-                linked: &c.added.linked,
-                parked: &c.added.parked,
-            })
-        },
+        proxy_rules: proxy_rules_ser(c),
+        node: node_ser(c),
+        route_rules: route_rules_ser(c),
+        response_headers: response_headers_ser(c),
+        network: network_ser(c),
+        favourites: favourites_ser(c),
+        added: added_ser(c),
+        insights: insights_ser(c),
+        site_processes: site_processes_ser(c),
+        site_process_defaults: SiteProcessDefaultsSer::from_defaults(&c.site_process_defaults),
+        laravel_rust: (!c.laravel_rust.is_empty()).then_some(LaravelRustSectionSer {
+            linked: &c.laravel_rust.linked,
+            parked: &c.laravel_rust.parked,
+        }),
+        laravel_go: (!c.laravel_go.is_empty()).then_some(LaravelRustSectionSer {
+            linked: &c.laravel_go.linked,
+            parked: &c.laravel_go.parked,
+        }),
+        web_tools: (!c.web_tools.is_empty()).then(|| WebToolsSectionSer {
+            adminer: web_tool_settings_ser(&c.web_tools.adminer),
+        }),
+        lan_ports: (!c.lan_ports.is_empty()).then_some(LaravelRustSectionSer {
+            linked: &c.lan_ports.linked,
+            parked: &c.lan_ports.parked,
+        }),
     };
     toml::to_string_pretty(&w).map_err(Into::into)
+}
+
+fn mail_ser(c: &Config) -> Option<MailSectionSer> {
+    if c.mail == crate::MailSection::default() {
+        None
+    } else {
+        Some(MailSectionSer {
+            enabled: c.mail.enabled,
+            port: c.mail.port,
+        })
+    }
+}
+
+fn dumps_ser(c: &Config) -> Option<DumpsSectionSer<'_>> {
+    if c.dumps == crate::schema::DumpsSection::default() {
+        None
+    } else {
+        Some(DumpsSectionSer {
+            enabled: c.dumps.enabled,
+            port: c.dumps.port,
+            persist: c.dumps.persist,
+            features: &c.dumps.features,
+        })
+    }
+}
+
+fn tunnel_ser(c: &Config) -> Option<TunnelSectionSer<'_>> {
+    if c.tunnel == crate::schema::TunnelSection::default() {
+        None
+    } else {
+        Some(TunnelSectionSer {
+            default_provider: c.tunnel.default_provider,
+            named: &c.tunnel.named,
+            sites: &c.tunnel.sites,
+            passwords: &c.tunnel.passwords,
+            ngrok: if c.tunnel.ngrok.is_empty() {
+                None
+            } else {
+                Some(NgrokSer {
+                    authtoken: c.tunnel.ngrok.authtoken.as_deref(),
+                    domain: c.tunnel.ngrok.domain.as_deref(),
+                })
+            },
+        })
+    }
+}
+
+fn groups_ser(c: &Config) -> Option<GroupsSectionSer<'_>> {
+    if c.groups.is_empty() {
+        None
+    } else {
+        Some(GroupsSectionSer {
+            order: &c.groups.order,
+            members: &c.groups.members,
+        })
+    }
+}
+
+fn domains_ser(c: &Config) -> Option<DomainsSectionSer<'_>> {
+    if c.domains
+        .linked
+        .values()
+        .chain(c.domains.parked.values())
+        .chain(c.domains.proxy.values())
+        .all(crate::schema::DomainDelta::is_empty)
+    {
+        None
+    } else {
+        Some(DomainsSectionSer {
+            linked: domain_delta_map(&c.domains.linked),
+            parked: domain_delta_map(&c.domains.parked),
+            proxy: domain_delta_map(&c.domains.proxy),
+        })
+    }
+}
+
+fn proxy_rules_ser(c: &Config) -> Option<ProxyRulesSectionSer<'_>> {
+    {
+        let linked = proxy_rule_map(&c.proxy_rules.linked);
+        let parked = proxy_rule_map(&c.proxy_rules.parked);
+        if linked.is_empty() && parked.is_empty() {
+            None
+        } else {
+            Some(ProxyRulesSectionSer { linked, parked })
+        }
+    }
+}
+
+fn node_ser(c: &Config) -> Option<NodeSectionSer<'_>> {
+    if c.node == crate::NodeSection::default() {
+        None
+    } else {
+        Some(NodeSectionSer {
+            default: c.node.default.as_deref(),
+            sites: &c.node.sites,
+        })
+    }
+}
+
+fn route_rules_ser(c: &Config) -> Option<RouteRulesSectionSer<'_>> {
+    {
+        let linked = route_rule_map(&c.route_rules.linked);
+        let parked = route_rule_map(&c.route_rules.parked);
+        if linked.is_empty() && parked.is_empty() {
+            None
+        } else {
+            Some(RouteRulesSectionSer { linked, parked })
+        }
+    }
+}
+
+fn response_headers_ser(c: &Config) -> Option<ResponseHeadersSectionSer<'_>> {
+    {
+        let linked = response_header_map(&c.response_headers.linked);
+        let parked = response_header_map(&c.response_headers.parked);
+        let proxy = response_header_map(&c.response_headers.proxy);
+        if linked.is_empty() && parked.is_empty() && proxy.is_empty() {
+            None
+        } else {
+            Some(ResponseHeadersSectionSer {
+                linked,
+                parked,
+                proxy,
+            })
+        }
+    }
+}
+
+fn network_ser(c: &Config) -> Option<NetworkSectionSer<'_>> {
+    if c.network == crate::NetworkSection::default() {
+        None
+    } else {
+        Some(NetworkSectionSer {
+            mode: c.network.mode.as_str(),
+            http_proxy: c.network.http_proxy.as_ref().map(ProxyUrl::as_str),
+            https_proxy: c.network.https_proxy.as_ref().map(ProxyUrl::as_str),
+            no_proxy: &c.network.no_proxy,
+        })
+    }
+}
+
+fn favourites_ser(c: &Config) -> Option<FavouritesSectionSer<'_>> {
+    if c.favourites.is_empty() {
+        None
+    } else {
+        Some(FavouritesSectionSer {
+            sites: &c.favourites.sites,
+        })
+    }
+}
+
+fn added_ser(c: &Config) -> Option<AddedSectionSer<'_>> {
+    if c.added.is_empty() {
+        None
+    } else {
+        Some(AddedSectionSer {
+            baseline_pending: &c.added.baseline_pending,
+            linked: &c.added.linked,
+            parked: &c.added.parked,
+        })
+    }
+}
+
+fn insights_ser(c: &Config) -> Option<InsightsSectionSer<'_>> {
+    if c.insights.is_empty() {
+        None
+    } else {
+        let t = c.insights.thresholds;
+        Some(InsightsSectionSer {
+            sites: &c.insights.sites,
+            thresholds: (t != crate::InsightsThresholds::default()).then_some(
+                InsightsThresholdsSer {
+                    n_plus_one_min: t.n_plus_one_min,
+                    duplicate_min: t.duplicate_min,
+                    slow_query_ms: t.slow_query_ms,
+                    large_read_rows: t.large_read_rows,
+                    max_queries: t.max_queries,
+                },
+            ),
+        })
+    }
+}
+
+fn site_processes_ser(c: &Config) -> Option<SiteProcessesSectionSer<'_>> {
+    {
+        let linked = site_process_map(&c.site_processes.linked);
+        let parked = site_process_map(&c.site_processes.parked);
+        if linked.is_empty() && parked.is_empty() {
+            None
+        } else {
+            Some(SiteProcessesSectionSer { linked, parked })
+        }
+    }
 }
 
 /// Build a borrowed `[response_headers.*]` map, pruning any site whose header
@@ -652,6 +984,33 @@ fn response_header_map(
                         value: h.value(),
                     })
                     .collect(),
+            )
+        })
+        .collect()
+}
+
+/// Build a borrowed `[site_processes.*]` map, pruning empty entries so removing
+/// a site's last process round-trips to a byte-identical config. Processes keep
+/// declaration order.
+fn site_process_map(
+    src: &BTreeMap<String, crate::SiteProcessesConfigEntry>,
+) -> BTreeMap<&str, SiteProcessesEntrySer<'_>> {
+    src.iter()
+        .filter(|(_, entry)| !entry.is_empty())
+        .map(|(k, entry)| {
+            (
+                k.as_str(),
+                SiteProcessesEntrySer {
+                    idle_timeout: entry.set.idle_timeout_minutes(),
+                    wake_on_shared: entry.set.wake_on_shared(),
+                    project_trust: entry.project_trust.as_deref(),
+                    processes: entry
+                        .set
+                        .processes()
+                        .iter()
+                        .map(SiteProcessSer::from_process)
+                        .collect(),
+                },
             )
         })
         .collect()
@@ -744,8 +1103,8 @@ mod tests {
     fn default_to_toml_starts_with_version_line() {
         let s = to_toml(&Config::default()).unwrap();
         assert!(
-            s.starts_with("version = 34\n"),
-            "expected `version = 34` first line; got: {s}"
+            s.starts_with("version = 43\n"),
+            "expected `version = 43` first line; got: {s}"
         );
     }
 

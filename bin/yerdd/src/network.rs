@@ -19,10 +19,12 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use tokio::io::AsyncWriteExt as _;
 use yerd_core::network::{
     child_env_plan as plan_for, from_env_lookup, render_env_file, resolve, scrub, ChildEnvPlan,
     ProxyUrl, ResolveInput, ResolvedProxy, SystemProxy,
 };
+use yerd_i18n::tr;
 use yerd_php::{DownloadError, Downloader};
 use yerd_platform::SystemProxySource;
 
@@ -360,8 +362,21 @@ pub async fn child_env_plan(state: &DaemonState) -> ChildEnvPlan {
     plan_for(&state.network.resolved(state).await)
 }
 
-/// Apply `plan` to `cmd`: the one place a child's proxy env is set.
+/// Apply `plan` to `cmd`. This and [`apply_plan_std`] are the only places a
+/// child's proxy env is set.
 pub fn apply_plan(cmd: &mut tokio::process::Command, plan: &ChildEnvPlan) {
+    for key in &plan.remove {
+        cmd.env_remove(key);
+    }
+    for (key, value) in &plan.set {
+        cmd.env(key, value);
+    }
+}
+
+/// [`apply_plan`] for a `std::process::Command`, as handed to a
+/// `yerd_supervise::ProcessSpawner`. This and [`apply_plan`] are the only
+/// places a child's proxy env is set.
+pub fn apply_plan_std(cmd: &mut std::process::Command, plan: &ChildEnvPlan) {
     for key in &plan.remove {
         cmd.env_remove(key);
     }
@@ -427,6 +442,28 @@ impl ReqwestDownloader {
         let refs: Vec<&ProxyUrl> = self.secrets.iter().collect();
         scrub(text, &refs)
     }
+
+    fn transport_error(&self, url: &str, e: &reqwest::Error) -> DownloadError {
+        DownloadError::Transport {
+            url: url.to_owned(),
+            reason: self.scrub(&e.to_string()),
+        }
+    }
+
+    /// Send the GET and reject a non-success status, before any body is read.
+    async fn start(&self, url: &str) -> Result<reqwest::Response, DownloadError> {
+        let client = self.client.as_ref().map_err(|e| DownloadError::Transport {
+            url: url.to_owned(),
+            reason: format!("{INVALID_CONFIG_PREFIX}: {e}"),
+        })?;
+        client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| self.transport_error(url, &e))?
+            .error_for_status()
+            .map_err(|e| self.transport_error(url, &e))
+    }
 }
 
 #[async_trait]
@@ -445,30 +482,49 @@ impl Downloader for ReqwestDownloader {
         url: &str,
         progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
     ) -> Result<Vec<u8>, DownloadError> {
-        let client = self.client.as_ref().map_err(|e| DownloadError::Transport {
-            url: url.to_owned(),
-            reason: format!("{INVALID_CONFIG_PREFIX}: {e}"),
-        })?;
-        let transport = |e: reqwest::Error| DownloadError::Transport {
-            url: url.to_owned(),
-            reason: self.scrub(&e.to_string()),
-        };
-        let mut resp = client
-            .get(url)
-            .send()
-            .await
-            .map_err(transport)?
-            .error_for_status()
-            .map_err(transport)?;
+        let mut resp = self.start(url).await?;
         let total = resp.content_length();
         let cap = total.map_or(0, |n| n.min(64 * 1024 * 1024) as usize);
         let mut buf = Vec::with_capacity(cap);
         progress(0, total);
-        while let Some(chunk) = resp.chunk().await.map_err(transport)? {
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| self.transport_error(url, &e))?
+        {
             buf.extend_from_slice(&chunk);
             progress(buf.len() as u64, total);
         }
         Ok(buf)
+    }
+
+    /// Writes each body chunk to `sink` as it arrives, so an install archive is
+    /// never held whole in memory (issue #355).
+    async fn download_into(
+        &self,
+        url: &str,
+        sink: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+        progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+    ) -> Result<(), DownloadError> {
+        let mut resp = self.start(url).await?;
+        let total = resp.content_length();
+        let mut done: u64 = 0;
+        progress(0, total);
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| self.transport_error(url, &e))?
+        {
+            sink.write_all(&chunk)
+                .await
+                .map_err(|e| DownloadError::Write {
+                    url: url.to_owned(),
+                    reason: e.to_string(),
+                })?;
+            done = done.saturating_add(chunk.len() as u64);
+            progress(done, total);
+        }
+        Ok(())
     }
 }
 
@@ -567,14 +623,26 @@ pub async fn set_settings(
         if let Some(submitted) = for_http {
             match yerd_core::network::merge_submitted(&submitted, new.network.http_proxy.as_ref()) {
                 Ok(url) => new.network.http_proxy = url,
-                Err(e) => return invalid(format!("HTTP proxy: {e}")),
+                Err(e) => {
+                    return invalid(tr!(
+                        state.lang(),
+                        "daemon-network-http-proxy-invalid",
+                        error = e.to_string()
+                    ))
+                }
             }
         }
         if let Some(submitted) = for_https {
             match yerd_core::network::merge_submitted(&submitted, new.network.https_proxy.as_ref())
             {
                 Ok(url) => new.network.https_proxy = url,
-                Err(e) => return invalid(format!("HTTPS proxy: {e}")),
+                Err(e) => {
+                    return invalid(tr!(
+                        state.lang(),
+                        "daemon-network-https-proxy-invalid",
+                        error = e.to_string()
+                    ))
+                }
             }
         }
         if let Some(entries) = no_proxy {
@@ -585,7 +653,11 @@ pub async fn set_settings(
             return invalid(e.to_string());
         }
         if let Err(e) = new.save(&state.config_path) {
-            return crate::ipc_server::internal(format!("config save failed: {e}"));
+            return crate::ipc_server::internal(tr!(
+                state.lang(),
+                "daemon-ipc-config-save-failed",
+                error = e.to_string()
+            ));
         }
         *guard = new;
     }
@@ -634,7 +706,13 @@ async fn test_network_with(state: &DaemonState, url: &str) -> yerd_ipc::Response
         },
     };
     match build_client(&resolved) {
-        Err(e) => result.error = Some(format!("{INVALID_CONFIG_PREFIX}: {e}")),
+        Err(e) => {
+            result.error = Some(tr!(
+                state.lang(),
+                "daemon-network-config-invalid",
+                error = e.as_str()
+            ));
+        }
         Ok(client) => match client.get(url).timeout(TEST_TIMEOUT).send().await {
             Ok(resp) => {
                 result.status = Some(resp.status().as_u16());
@@ -679,6 +757,27 @@ mod tests {
                 ("HTTPS_PROXY".into(), "http://p:2".into()),
             ]
         );
+    }
+
+    #[test]
+    fn apply_plan_std_sets_and_removes_the_planned_keys() {
+        let plan = ChildEnvPlan {
+            set: vec![("HTTPS_PROXY".to_owned(), "http://p:2".to_owned())],
+            remove: vec!["all_proxy".to_owned()],
+        };
+        let mut cmd = std::process::Command::new("true");
+        apply_plan_std(&mut cmd, &plan);
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.contains(&("HTTPS_PROXY".to_owned(), Some("http://p:2".to_owned()))));
+        assert!(envs.contains(&("all_proxy".to_owned(), None)));
     }
 
     struct SwitchSource(StdMutex<Option<SystemProxy>>);
@@ -1107,6 +1206,81 @@ mod tests {
             }
             other => panic!("expected Transport, got {other:?}"),
         }
+    }
+
+    async fn body_origin(body: Vec<u8>) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if head.starts_with("GET /archive ") {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                } else {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope",
+                        )
+                        .await;
+                }
+                let _ = stream.shutdown().await;
+            }
+        });
+        (port, task)
+    }
+
+    #[tokio::test]
+    async fn download_into_streams_the_body_to_a_file_with_progress() {
+        let body: Vec<u8> = (0u8..=250).cycle().take(200 * 1024).collect();
+        let (port, task) = body_origin(body.clone()).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("archive.part");
+        let mut file = tokio::fs::File::create(&path).await.unwrap();
+        let seen: StdMutex<Vec<(u64, Option<u64>)>> = StdMutex::new(Vec::new());
+        let record = |done: u64, total: Option<u64>| seen.lock().unwrap().push((done, total));
+
+        ReqwestDownloader::direct()
+            .download_into(
+                &format!("http://127.0.0.1:{port}/archive"),
+                &mut file,
+                &record,
+            )
+            .await
+            .unwrap();
+        file.flush().await.unwrap();
+        drop(file);
+
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        let seen = seen.into_inner().unwrap();
+        let len = body.len() as u64;
+        assert_eq!(seen.first(), Some(&(0, Some(len))));
+        assert_eq!(seen.last(), Some(&(len, Some(len))));
+        assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0), "{seen:?}");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn download_into_rejects_a_non_success_status_and_writes_nothing() {
+        let (port, task) = body_origin(b"unused".to_vec()).await;
+        let mut sink: Vec<u8> = Vec::new();
+        let err = ReqwestDownloader::direct()
+            .download_into(
+                &format!("http://127.0.0.1:{port}/missing"),
+                &mut sink,
+                &|_, _| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DownloadError::Transport { .. }), "{err:?}");
+        assert!(sink.is_empty());
+        task.abort();
     }
 
     #[test]

@@ -6,7 +6,7 @@ the same [`yerdd` daemon](./daemon) that already runs your sites, PHP, HTTPS, an
 DNS. No Docker, no containers, no VM. A single `yerd status` shows the whole
 stack.
 
-The six engines:
+The seven engines:
 
 | Service | `id` | Kind | Default port |
 |---|---|---|---|
@@ -14,6 +14,7 @@ The six engines:
 | MySQL | `mysql` | SQL database | 3306 |
 | MariaDB | `mariadb` | SQL database | 3306 |
 | PostgreSQL | `postgres` | SQL database | 5432 |
+| MongoDB | `mongodb` | Document database | 27017 |
 | Meilisearch | `meilisearch` | Search index | 7700 |
 | S3 (versitygw) | `versitygw` | S3-compatible object storage | 7070 |
 
@@ -24,11 +25,12 @@ your Redis clients work unchanged. Yerd shows it as `Redis (Valkey)`.
 :::
 
 ::: tip Engine availability
-All six engines are implemented end-to-end. Whether a specific engine/version
+All seven engines are implemented end-to-end. Whether a specific engine/version
 installs depends on whether a prebuilt build is published for your platform in
-Yerd's hosted distribution - run `yerd service available` to see what you can
-install right now. MySQL/MariaDB share port 3306, so only one can be enabled on it
-at a time.
+Yerd's hosted distribution (or, for MongoDB, in
+[MongoDB's own downloads](#mongodb)) - run `yerd service available` to see what
+you can install right now. MySQL/MariaDB share port 3306, so only one can be
+enabled on it at a time.
 :::
 
 ## How it works
@@ -37,6 +39,8 @@ Service support follows the same model as [PHP versions](./php-versions):
 
 - **Native processes, not Docker.** Prebuilt binaries are downloaded on demand
   from Yerd's own hosted distribution, then run as your user on loopback.
+  MongoDB is the exception: Yerd downloads MongoDB's official builds straight
+  from MongoDB (see [MongoDB](#mongodb)).
 - **Supervised.** `yerdd` runs one process per enabled service, restarts it on
   crash with backoff, and reports health - the same supervision substrate the PHP
   pools use ([`yerd-supervise`](../developer/crates/yerd-supervise)).
@@ -50,18 +54,19 @@ Service support follows the same model as [PHP versions](./php-versions):
 
 ## In the desktop app
 
-The [desktop app](./desktop-app) surfaces every engine on its **Services** page,
-under the **Developer** group in the sidebar.
+The [desktop app](./desktop-app) surfaces every engine on its **Services** page
+in the sidebar.
 
-<ThemedImage light="/images/services-light.png" dark="/images/services-dark.png" alt="The Services page in the Yerd desktop app" />
+<ThemedImage light="/images/services-light.webp" dark="/images/services-dark.webp" alt="The Services page in the Yerd desktop app" />
 
 **Add service** opens a one-step
-dialog: pick a tile (installed engines read *Added*), then the version (or, for
-Reverb, the Laravel site), the port (the next free one is filled in) and whether
+dialog: pick a tile (installed engines read *Added*), then the version (only
+the newest patch of each line is offered) or, for Reverb, the Laravel site, the
+port (the next free one is filled in) and whether
 it starts with Yerd. The daemon auto-starts every engine set to start with Yerd,
 so what you install stays running across reboots.
 
-<ThemedImage light="/images/services-add-light.png" dark="/images/services-add-dark.png" alt="The Add a service dialog with MariaDB picked, its version, the next free port and Start with Yerd" />
+<ThemedImage light="/images/services-add-light.webp" dark="/images/services-add-dark.webp" alt="The Add a service dialog with MariaDB picked, its version, the next free port and Start with Yerd" />
 
 The list groups services under **Databases**, **Cache & search**, **Storage**
 and **Per-site**, each row showing its version, state, port and (for a running
@@ -72,7 +77,7 @@ buckets. Selecting one opens its inspector:
   every two seconds, with Copy). **Start**, **Restart** and **Stop** appear when
   they apply.
 
-  <ThemedImage light="/images/services-logs-light.png" dark="/images/services-logs-dark.png" alt="The MySQL logs dialog, a live tail of the service log with an error line in red" />
+  <ThemedImage light="/images/services-logs-light.webp" dark="/images/services-logs-dark.webp" alt="The MySQL logs dialog, a live tail of the service log with an error line in red" />
 
 - The `···` menu holds **Uninstall** for an engine, with an *Also delete the
   stored data* option (without it your data stays on disk for a reinstall), or
@@ -80,31 +85,52 @@ buckets. Selecting one opens its inspector:
 - The facts strip shows the **Address** with **Edit port** (applies on next
   start), the **Version** with **Change** or, for Reverb, the **Site** with
   **Open**, and the **Start with Yerd** switch. **Change** installs the chosen
-  version, restarts the engine onto it and removes the old binaries. It
-  preselects the newest version newer than the one you run, and won't move
-  MySQL, MariaDB or PostgreSQL to an older version, since an older engine can't
-  read data a newer one wrote. MySQL, MariaDB and Redis keep their data across
+  version, restarts the engine onto it and removes the old binaries.
+  Superseded patches are left out of the list. It preselects the newest version
+  newer than the one you run, and doesn't offer older versions of MySQL, MariaDB
+  or PostgreSQL, since an older engine can't read data a newer one wrote. MySQL, MariaDB and Redis keep their data across
   the change, as does PostgreSQL within one major. A new PostgreSQL major starts
   with an empty cluster: the old major's databases stay on disk (each major has
   its own data directory) and come back if you switch back to that major.
-  Meilisearch indexes don't carry over; rebuild them with Laravel Scout.
+  MongoDB works the same way per release line (`8.0`, `8.2`, ...): each line
+  has its own data directory (empty the first time you use that line), and the
+  old line's data comes back if you switch back to it, so **Change** can move MongoDB to an
+  older release line too. Meilisearch indexes don't carry over; rebuild them with
+  Laravel Scout.
 
-  <ThemedImage light="/images/services-change-version-light.png" dark="/images/services-change-version-dark.png" alt="The Change MySQL version dialog, preselecting a newer version" />
+  <ThemedImage light="/images/services-change-version-light.webp" dark="/images/services-change-version-dark.webp" alt="The Change MySQL version dialog, preselecting a newer version" />
 
-- **Databases** (SQL engines): **New database**, a filter, and **Hide test
-  copies**, which folds Laravel's parallel-testing copies (`app_test_1`, …)
-  under the database they came from. Each row's `···` menu offers **Back up to
-  file…**, **Restore from file…**, **Use in Connect** and **Delete database**;
-  delete and restore confirm in the row itself.
+- When a newer patch of the version you run is published, the row shows an
+  **Update** pill beside the version, the sidebar's **Services** row counts the
+  engines with one, and the inspector shows a banner above the facts strip
+  naming the new version, with an **Update** button. It moves the engine to
+  that patch the way [`yerd service update`](#updating-a-service) does,
+  keeping its data.
 
-  <ThemedImage light="/images/manage-databases-light.png" dark="/images/manage-databases-dark.png" alt="The MySQL Databases card with a database's menu open: Back up to file, Restore from file, Use in Connect and Delete database" />
+- **Databases** (SQL engines): **New database**, **Import**, a filter, and
+  **Hide test copies**, which folds Laravel's parallel-testing copies
+  (`app_test_1`, …) under the database they came from. Each row's `···` menu
+  offers **Back up to file…**, **Restore from file…**, **Snapshots…**, **Use in
+  Connect**, **Open in Adminer** (once [Adminer](./tooling#adminer) is
+  installed: opens the database in your browser, already signed in) and
+  **Delete database**; delete and restore confirm in the row itself. Restore saves a snapshot of the database's current state, then drops
+  and recreates it before replaying the file.
+  **Import** picks a `.sql` or `.sql.gz` file and asks which database to load it
+  into, creating it when missing. **Snapshots…** (with the database's snapshot count)
+  opens a dialog to take a snapshot (optionally named), restore or delete one, and set how many
+  unnamed snapshots to keep. Imports and snapshots show their progress with a
+  **Cancel** button, and the other database actions wait until they finish.
+
+  <ThemedImage light="/images/manage-databases-light.webp" dark="/images/manage-databases-dark.webp" alt="The MySQL Databases card with a database's menu open: Back up to file, Restore from file, Snapshots…, Use in Connect, Open in Adminer and Delete database" />
+
+  <ThemedImage light="/images/database-snapshots-light.webp" dark="/images/database-snapshots-dark.webp" alt="The Snapshots of crm dialog: a name field with Take snapshot, a list of named and unnamed snapshots with their date and size and restore and delete buttons, and the number of unnamed snapshots to keep" />
 
 - **Connect a Laravel app**: the ready-made `.env` block for the engine, with a
   database picker that fills in `DB_DATABASE` for SQL engines, and **Copy for
-  .env**. A Reverb instance shows its server and browser (Echo) halves side by
+  .env**. MongoDB shows a fixed block (see [MongoDB](#mongodb)). A Reverb instance shows its server and browser (Echo) halves side by
   side.
 
-  <ThemedImage light="/images/services-reverb-light.png" dark="/images/services-reverb-dark.png" alt="A per-site Reverb instance in the Services inspector, with its server and browser .env blocks side by side" />
+  <ThemedImage light="/images/services-reverb-light.webp" dark="/images/services-reverb-dark.webp" alt="A per-site Reverb instance in the Services inspector, with its server and browser .env blocks side by side" />
 
 - **Config overrides**: your own engine config directives (config-backed engines
   only; see [below](#service-configuration-overrides)). They apply on the next
@@ -115,7 +141,7 @@ buckets. Selecting one opens its inspector:
 In a narrow window the list becomes a table (version, port, status, details)
 and the inspector slides in as a drawer when you click a row.
 
-<ThemedImage light="/images/services-compact-light.png" dark="/images/services-compact-dark.png" alt="The Services page in a narrow window, listing services as a table with version, port, status and details" />
+<ThemedImage light="/images/services-compact-light.webp" dark="/images/services-compact-dark.webp" alt="The Services page in a narrow window, listing services as a table with version, port, status and details" />
 
 ## From the command line
 
@@ -128,7 +154,7 @@ yerd service install postgres 17-full  # PostGIS build (see below)
 yerd services                     # list everything: version, state, port
 
 yerd service start redis        # start it now
-yerd service stop redis         # stop for this session (returns on next daemon start)
+yerd service stop redis         # stop now (auto-start unchanged; see set-autostart)
 yerd service restart redis
 
 yerd service set-port redis 6380   # change the loopback port (next start)
@@ -145,17 +171,45 @@ yerd service uninstall redis 8 --purge  # remove binaries AND data
 
 See the [Services CLI reference](../reference/cli/services) for every flag.
 
+### Updating a service
+
+```sh
+yerd services               # the UPDATE column names a newer patch, or -
+yerd service update redis   # move to the newest patch of its release line
+```
+
+`yerd service update` moves an installed engine to the newest published patch
+of its own release line, for example Redis `9.1.0` to `9.1.5` or PostgreSQL
+`17.10` to `17.12`. It never crosses a release line (MySQL 8.4 stays on 8.4,
+PostgreSQL 17 on 17; use `change-version` for that), and a PostgreSQL `full`
+build stays a `full` build.
+
+- The data is kept: the new patch uses the same data directory.
+- The engine restarts on the new patch only if it was running. A stopped engine
+  stays stopped.
+- If the new patch fails to start, Yerd restarts the previous version, removes
+  the new one and shows why it failed.
+
+Yerd checks for new patches every 12 hours, alongside its PHP, Node and tool
+checks, and never installs them on its own. MongoDB patches come from MongoDB's
+own downloads feed. Meilisearch is never offered an update, because each
+Meilisearch version keeps its own data directory: use `change-version` and
+rebuild the indexes.
+
 ### Managing databases
 
 For the SQL engines (`mysql`, `mariadb`, `postgres`), Yerd can create, drop, list,
-back up, and restore databases without you reaching for a separate client. The
-engine must be running.
+back up, restore, import, and snapshot databases without you reaching for a
+separate client. The engine must be running.
 
 ```sh
 yerd db create mysql my_app
 yerd db list mysql
-yerd db backup mysql my_app ./my_app.sql      # plain-SQL dump
-yerd db restore mysql my_app ./my_app.sql     # replay into an existing db
+yerd db backup mysql my_app ./my_app.sql.gz   # gzip dump (plain SQL without .gz)
+yerd db restore mysql my_app ./my_app.sql.gz  # snapshot, drop, recreate, replay (asks first)
+yerd db import mysql other ./dump.sql         # create if missing, never drops
+yerd db snapshot create mysql my_app before-upgrade
+yerd db snapshot list mysql my_app
 yerd db drop mysql my_app
 ```
 
@@ -163,8 +217,20 @@ Database names are validated to a strict allowlist (letters, digits, and
 underscores; must start with a letter or `_`; at most 63 characters) so the
 generated SQL is injection-proof. Engine-internal databases are protected and
 can't be dropped. `backup` writes to a temp file and atomically renames it, so a
-failed dump never clobbers an existing one. See the [Databases CLI
-reference](../reference/cli/db) for details.
+failed dump never clobbers an existing one. `restore` replaces the database, so it
+confirms first (pass `--yes` in scripts) and saves the current state as an
+unnamed snapshot before dropping anything (`--no-snapshot` skips it). `import` never drops the database, but
+the file's own `DROP` or `CREATE` statements still run. Snapshots are gzip dumps
+stored under `<data>/snapshots/<service>/<database>/` (a name with characters other than
+lowercase letters, digits and `_` is stored hex-encoded as `x-<hex>`, or as
+`h-<sha256>` when that would be too long); the 10 newest unnamed snapshots of
+each database are kept (configurable, and a restore's safety snapshot counts
+toward them), named ones are never pruned, and a restore never prunes the
+snapshot it restores from. See the
+[Databases CLI reference](../reference/cli/db) for details.
+
+To browse a database in [Adminer](./tooling#adminer), run
+`yerd adminer open mysql my_app`: it opens your browser already signed in.
 
 ## S3 storage (versitygw)
 
@@ -259,7 +325,9 @@ In the desktop app, the S3 inspector holds three cards:
 removes the binary and keeps your buckets and access keys, so reinstalling picks
 both back up. `--purge` (*Also delete the stored buckets* in the app) also
 deletes every bucket and the `credentials` file; the next install generates new
-keys, so update any `.env` that used the old ones.
+keys, so update any `.env` that used the old ones. If another installed version
+of versitygw still uses the same buckets, the purge is refused and nothing is
+removed.
 
 ::: info Filesystem requirements
 The POSIX backend stores object metadata in extended attributes, so the data
@@ -279,6 +347,7 @@ in `{data}/bin`, the same directory as the managed `php` and `composer` commands
 | MariaDB | `mariadb`, `mariadb-dump` |
 | PostgreSQL | `psql`, `pg_dump`, `pg_dumpall`, `pg_restore`, `createdb` |
 | Redis (Valkey) | `valkey-cli` |
+| MongoDB | `mongosh` |
 
 Each command runs the client from the version Yerd runs: the configured version
 if it is installed, otherwise the newest installed version. Changing or
@@ -296,6 +365,15 @@ The clients connect to Yerd's instance by default:
   host, or `PGHOST`/`PGHOSTADDR`/`PGSERVICE` in your environment), in which
   case none of them is added.
 - **Valkey** gets `-p <port>` when the service is not on the default 6379.
+- **mongosh** gets `--port <port>` when the service is not on the default
+  27017, unless you name a server yourself (`--host`, `--port`, or a
+  `mongodb://` URI, `mongodb+srv://` URI or `host:port/db` address as the
+  first argument that isn't a flag or a `.js`/`.mongodb` script). The
+  value after a flag such as `--eval`, `--file` or `--password` is never read
+  as an address, so `mongosh --eval 'db.t.find({a: 1})'` still reaches Yerd's
+  port. `--nodb` also turns the port off. It also
+  gets Yerd's [outbound proxy](./corporate-networks) settings, since it can reach
+  remote servers.
 
 Your own settings always win: an explicit `-h`, `-S`, or `--protocol` flag, a
 `[client]` `host` or `socket` in `~/.my.cnf`, a Postgres `-U`/`--username` or
@@ -313,6 +391,7 @@ mysql -u root my_app
 mysqldump -u root my_app > my_app.sql
 psql my_app
 valkey-cli ping
+mongosh --eval 'db.runCommand({ ping: 1 })'
 ```
 
 If you created a Postgres role matching your OS username and relied on
@@ -328,7 +407,8 @@ wherever `{data}/bin` comes first.
 
 Installed services are recorded in your [config file](../reference/configuration)
 under per-service `[services.<id>]` tables, each carrying the pinned `version`,
-the `port`, and an `enabled` flag (a record of the last start/stop intent):
+the `port`, and an `enabled` flag (whether the daemon starts it on boot; see
+`yerd service set-autostart`):
 
 ```toml
 [services.redis]
@@ -345,10 +425,15 @@ below.
 
 ### Auto-start on boot
 
-The daemon auto-starts **every installed engine** when it starts (in the
-background, so a slow database cold-boot never delays the proxy or DNS). The
-`enabled` flag does **not** gate this - a service you `stop` returns on the next
-daemon start. To keep an engine off for good, `uninstall` it.
+The daemon auto-starts **every service whose auto-start (`enabled`) is on** when
+it starts (in the background, so a slow database cold-boot never delays the proxy
+or DNS). An engine's auto-start is on by default as soon as Yerd saves settings for it
+(adding or installing it, a first start, or a port or override change), unless
+you added it with `yerd service add --autostart off`. Per-site app servers
+default to off when added, but a first start (or any other saved setting) on one
+with no saved entry turns it on. `stop` leaves the setting unchanged: a stopped
+service returns on the next daemon start only if its auto-start is on. To keep
+one off, run `yerd service set-autostart <id> off`.
 
 ::: tip MySQL and MariaDB share port 3306
 Only one can listen on `3306` at a time. If both are installed, whichever binds
@@ -390,9 +475,9 @@ precedence comes from.
 **Precedence:** `50-local` beats `10-yerd`, which beats Yerd's own defaults.
 
 ::: info Which engines support this
-`mysql`, `mariadb`, `postgres`, and `redis`. Meilisearch and S3 (versitygw) take
-their settings from command-line flags and environment variables rather than a
-config file, so they refuse with `does not support configuration overrides` (the same goes for
+`mysql`, `mariadb`, `postgres`, and `redis`. Meilisearch, MongoDB and S3
+(versitygw) take their settings from command-line flags and environment
+variables rather than a config file, so they refuse with `does not support configuration overrides` (the same goes for
 per-site app servers such as Reverb). In the desktop app the **Config
 overrides** card simply doesn't appear for them.
 :::
@@ -507,6 +592,146 @@ raises a warning per line that names a directive Yerd manages or that isn't a
 directive at all, with the file and line number. It never edits the file - that
 one is yours, which is the whole point of it.
 
+## MongoDB
+
+The `mongodb` service runs **MongoDB Community Server** on `127.0.0.1:27017`,
+with the `mongosh` shell on your PATH.
+
+```sh
+yerd service available               # MongoDB's current patch of each release line
+yerd service install mongodb 8.0.38  # download, verify, install and start
+mongosh                              # connects to Yerd's instance
+```
+
+::: info Licensing: SSPL, downloaded from MongoDB
+MongoDB Community Server is licensed by MongoDB, Inc. under the
+[Server Side Public License (SSPL)](https://www.mongodb.com/legal/licensing/server-side-public-license).
+Yerd hosts and redistributes nothing for it: every install downloads MongoDB's
+official, unmodified archives directly from MongoDB's servers
+(`fastdl.mongodb.org` for the server, `downloads.mongodb.com` for `mongosh`),
+through Yerd's [outbound proxy](./corporate-networks) settings, and checks each
+one against the SHA-256 MongoDB publishes before unpacking it. If the newest
+`mongosh` fails that check (MongoDB's feed has listed a wrong digest for a new
+release before), Yerd tries up to two older `mongosh` releases instead of
+skipping the check; a server archive that fails it stops the install. A one-line
+notice says so when you install MongoDB: the CLI prints it for `install`,
+`change-version` and `add`, the desktop app shows it in the **Add service**
+dialog, and `yerd init` adds it to the apply output.
+:::
+
+<ThemedImage light="/images/services-add-mongodb-light.webp" dark="/images/services-add-mongodb-dark.webp" alt="The Add a service dialog with MongoDB picked, version 8.0.38, port 27017, Start with Yerd on and the SSPL licence notice below" />
+
+### Versions
+
+The version list comes from MongoDB's downloads feed, which lists only the
+**current patch of each release line** (for example `8.0.38`, `7.0.48`). Once
+MongoDB ships `8.0.39`, `8.0.38` can no longer be newly installed. A copy you
+already have keeps running, and still satisfies a `.yerd.toml` pin that matches
+it, because installed versions are checked before the feed. On the CLI,
+`install`, `change-version` and `add` take an exact version from
+`yerd service available`; a prefix such as `8` is not resolved there. In
+[`.yerd.toml`](./project-file), pin a prefix instead:
+
+```toml
+[services]
+mongodb = "8"   # or "8.0"
+```
+
+When nothing matching is installed, it resolves to the newest matching version
+the feed offers. Release lines without a build for your platform are left out (for example,
+MongoDB 6.0 has no macOS build in the feed).
+
+### Which build Yerd picks
+
+- **macOS**: the `arm64` or `x86_64` build for your Mac.
+- **Linux**: Yerd reads `/etc/os-release` and uses MongoDB's build for your
+  distribution and release when the feed has one: Ubuntu, Debian, RHEL and its
+  rebuilds (CentOS, Rocky, AlmaLinux, Oracle Linux), Amazon Linux and SUSE.
+  For RHEL-family hosts it picks the closest `rhel` build that isn't newer than
+  your minor release. If every `rhel` build for your major is newer than your
+  minor (for example only `rhel93` on a RHEL 9.1 host), it takes the lowest one
+  for that major, which may expect newer system libraries than you have. On Ubuntu 22.04 or later and Debian 12 or later with no
+  build of their own, on derivatives such as Linux Mint, and on any other
+  distribution (Arch, Fedora, ...), it falls back to the **Ubuntu 22.04
+  build**, or the oldest newer Ubuntu build the release line offers.
+- **No fallback**: RHEL and its rebuilds, Amazon Linux, SUSE, Ubuntu before
+  22.04 and Debian before 12 never get the Ubuntu build, since it needs a newer
+  glibc and OpenSSL 3 than they ship. A release line MongoDB doesn't build for
+  your release is simply not offered.
+
+::: warning The Ubuntu fallback needs OpenSSL 3 and libcurl
+MongoDB's Linux builds link against the system's OpenSSL and libcurl. The
+Ubuntu fallback needs **OpenSSL 3** (`libssl.so.3`) and **libcurl** installed.
+If they are missing, the install succeeds but `mongod` fails to start, and
+`yerd service logs mongodb` shows the loader error.
+:::
+
+MongoDB's own hardware requirements apply too: MongoDB 5.0 and later need a CPU
+with AVX on x86_64, and ARMv8.2-A on aarch64 (a Raspberry Pi 4 can't run it).
+
+On Linux the shell is the self-contained `mongosh` build, so it runs whichever
+server build was picked.
+
+### Data and version changes
+
+Data lives in one directory per release line (`data-8.0`, `data-8.2`,
+`data-7.0`, ... under `<data>/services/mongodb/`), because a MongoDB data
+directory is tied to its release line. Switching to another release line, newer
+or older, uses that line's own data directory, which is empty unless you have
+run that line before; the old line's data stays on disk and comes back if you switch back to that line, and the CLI and the
+desktop app both say so when you switch. Yerd doesn't migrate data between
+release lines or touch `featureCompatibilityVersion`; use `mongodump` and
+`mongorestore` (MongoDB Database Tools, installed separately) to carry data
+across. A newer patch of the same line keeps the data.
+
+`yerd service uninstall mongodb <version>` keeps the data directory;
+`--purge` deletes that release line's data directory, unless another installed
+version of the same release line still uses it, in which case the purge is
+refused and nothing is removed.
+
+MongoDB has no SQL databases, so the `yerd db` commands and the desktop app's
+**Databases** card don't apply to it: MongoDB creates a database the first time
+you write to it. There is no authentication; `mongod` binds to `127.0.0.1`
+only, like every other engine.
+
+### Connect a Laravel app
+
+Laravel talks to MongoDB through the
+[`mongodb/laravel-mongodb`](https://www.mongodb.com/docs/drivers/php/laravel-mongodb/)
+package, which needs the `mongodb` PHP extension. Yerd doesn't bundle that
+extension: build or install `mongodb.so` (for example with PECL) and load it
+into a PHP version with [`yerd php ext add`](./php-versions#custom-extensions):
+
+```sh
+yerd php ext add 8.4 /path/to/mongodb.so
+composer require mongodb/laravel-mongodb
+```
+
+Laravel's default `config/database.php` has no `mongodb` connection, so add
+one that reads the two variables below:
+
+```php
+'connections' => [
+    // ...
+    'mongodb' => [
+        'driver' => 'mongodb',
+        'dsn' => env('MONGODB_URI', 'mongodb://127.0.0.1:27017'),
+        'database' => env('MONGODB_DATABASE', 'laravel'),
+    ],
+],
+```
+
+Then point Laravel at Yerd's instance (the desktop app's **Connect** card shows
+this block with your port):
+
+```ini
+DB_CONNECTION=mongodb
+MONGODB_URI=mongodb://127.0.0.1:27017
+MONGODB_DATABASE=your_database
+```
+
+<ThemedImage light="/images/services-mongodb-light.webp" dark="/images/services-mongodb-dark.webp" alt="MongoDB 8.0.38 selected on the Services page, its inspector showing the address 127.0.0.1:27017 and the Connect card with the laravel-mongodb .env block" />
+
 ## PostgreSQL: base and PostGIS (`full`) builds
 
 PostgreSQL ships in **two flavours**, and you choose which one you install by its
@@ -554,8 +779,10 @@ be *used*. The base build still starts against the shared datadir and your regul
 tables are fine, but queries that touch PostGIS types or functions only work while
 `full` is running - so enable `full` before you start using PostGIS.
 
-Uninstalling with `--purge` deletes the shared datadir, so `yerd service uninstall
-postgres <label> --purge` removes the databases for **both** flavours of that major.
+Because both flavours share the datadir, `yerd service uninstall postgres <label>
+--purge` is refused while the other flavour (or another version of that major) is
+still installed, so its databases are never deleted from under it. Uninstall the
+other one first, or uninstall without `--purge` to keep the data.
 
 ::: warning `full` is GPL-encumbered
 The base build stays **100% PostgreSQL License** (permissive). The `full` build
@@ -574,8 +801,8 @@ target, because those objects need the PostGIS `.so`.
 ## Windows and Redis licensing
 
 [Windows service support is still on the roadmap](../developer/cross-platform)
-alongside the rest of the Windows platform work. On macOS and Linux all four
-engines run today (subject to a published build for your architecture).
+alongside the rest of the Windows platform work. On macOS and Linux every
+engine runs today (subject to a published build for your architecture).
 
 ## See also
 

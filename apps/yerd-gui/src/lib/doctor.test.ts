@@ -7,7 +7,7 @@ import {
   hasActionable,
   permissionCopy,
   permissionKey,
-  SEVERITY_CHIP,
+  severityChip,
 } from "./doctor";
 import type { PrivilegeItem } from "./elevation";
 
@@ -77,7 +77,7 @@ describe("defaultSelection", () => {
   });
 });
 
-describe("hasActionable and SEVERITY_CHIP", () => {
+describe("hasActionable and severityChip", () => {
   it.each([
     [[d("no_sites", "ok")], false],
     [[d("no_sites", "ok"), d("bin_dir_not_on_path", "warn")], true],
@@ -87,7 +87,11 @@ describe("hasActionable and SEVERITY_CHIP", () => {
   });
 
   it("labels each severity", () => {
-    expect(SEVERITY_CHIP).toEqual({ fail: "Problem", warn: "Warning", ok: "Info" });
+    expect([severityChip("fail"), severityChip("warn"), severityChip("ok")]).toEqual([
+      "Problem",
+      "Warning",
+      "Info",
+    ]);
   });
 });
 
@@ -106,13 +110,19 @@ describe("permissionCopy", () => {
       /can't fix/,
     ],
   ])("%s", (_label, item, summary, chip, cardTitle, body) => {
-    const copy = permissionCopy(item);
+    const copy = permissionCopy(item, "test");
     expect(copy).toMatchObject({ summary, chip, cardTitle });
     expect(copy.cardBody).toMatch(body);
   });
 
   it.each([["trust"], ["resolver"], ["ports"]] as const)("describes %s", (target) => {
-    expect(permissionCopy(perm({ target })).description).not.toBe("");
+    expect(permissionCopy(perm({ target }), "test").description).not.toBe("");
+  });
+
+  it("names the configured TLD in the resolver description", () => {
+    expect(permissionCopy(perm({ target: "resolver" }), "yerd").description).toBe(
+      "Every .yerd name resolves to Yerd, so sites open by their domain.",
+    );
   });
 
   it("keys permission rows by target", () => {

@@ -88,12 +88,21 @@ fn catalog_names_are_pinned() {
         "list_services",
         "list_databases",
         "create_database",
+        "snapshot_database",
+        "start_service",
+        "restart_service",
+        "list_site_processes",
+        "start_site_processes",
+        "restart_site_process",
+        "read_logs",
         "set_mail_enabled",
         "list_mails",
         "get_mail",
         "set_dumps_enabled",
         "dumps_status",
         "list_dumps",
+        "insights_requests",
+        "get_insights_request",
         "status",
         "diagnose",
         "job_status",
@@ -117,9 +126,22 @@ fn no_destructive_tools_are_exposed() {
         "clear_dumps",
         "delete_dump",
         "stop_service",
+        "stop_site_processes",
+        "restore_database",
+        "backup_database",
+        "restore_snapshot",
+        "restore_database_snapshot",
+        "delete_snapshot",
+        "delete_database_snapshot",
+        "set_snapshot_keep",
+        "import_database",
+        "clear_insights",
+        "start_tunnel",
         "doctor_fix",
         "job_cancel",
         "restart_daemon",
+        "tinker",
+        "run_tinker",
     ];
     for name in tool_names() {
         assert!(
@@ -149,10 +171,39 @@ fn every_tool_entry_is_well_formed() {
         assert!(schema.get("properties").is_some(), "{name} has properties");
         assert_eq!(
             tool.as_object().map(serde_json::Map::len),
-            Some(3),
-            "{name} should carry exactly name/description/inputSchema"
+            Some(4),
+            "{name} should carry exactly name/description/inputSchema/annotations"
         );
+        let annotations = tool["annotations"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{name} has no annotations object"));
+        assert!(
+            annotations
+                .get("openWorldHint")
+                .is_some_and(Value::is_boolean),
+            "{name} must state openWorldHint (the spec defaults it to true)"
+        );
+        if annotations.get("readOnlyHint") != Some(&json!(true)) {
+            for hint in ["destructiveHint", "idempotentHint"] {
+                assert!(
+                    annotations.get(hint).is_some_and(Value::is_boolean),
+                    "{name} changes state, so it must state {hint}"
+                );
+            }
+        }
     }
+}
+
+#[test]
+fn set_dumps_enabled_points_per_site_recording_at_insights() {
+    let tool = tools_list()
+        .into_iter()
+        .find(|t| t["name"] == json!("set_dumps_enabled"))
+        .expect("set_dumps_enabled is listed");
+    assert_eq!(
+        tool["description"],
+        json!("Turn extension telemetry capture (dumps, queries, jobs) on or off globally; per-site recording is enabled in Insights.")
+    );
 }
 
 #[test]
@@ -174,9 +225,17 @@ fn required_arguments_are_declared_in_the_schema() {
         ("set_php_setting", vec!["name", "value"]),
         ("list_databases", vec!["service"]),
         ("create_database", vec!["service", "name"]),
+        ("snapshot_database", vec!["service", "name"]),
+        ("start_service", vec!["service"]),
+        ("restart_service", vec!["service"]),
+        ("start_site_processes", vec!["site"]),
+        ("restart_site_process", vec!["site", "name"]),
+        ("read_logs", vec!["source"]),
         ("set_mail_enabled", vec!["enabled"]),
         ("get_mail", vec!["id"]),
         ("set_dumps_enabled", vec!["enabled"]),
+        ("insights_requests", vec!["site"]),
+        ("get_insights_request", vec!["site", "request_id", "ts_ms"]),
         ("job_status", vec!["job_id"]),
     ]
     .into_iter()
@@ -237,10 +296,24 @@ fn schema_property_names_match_the_builder() {
         ("set_xdebug", vec!["enabled", "modes", "start", "version"]),
         ("list_databases", vec!["service"]),
         ("create_database", vec!["name", "service"]),
+        ("snapshot_database", vec!["name", "service"]),
+        ("start_service", vec!["service"]),
+        ("restart_service", vec!["service"]),
+        ("start_site_processes", vec!["name", "site"]),
+        ("restart_site_process", vec!["name", "site"]),
+        (
+            "read_logs",
+            vec!["lines", "name", "service", "site", "source", "version"],
+        ),
         ("set_mail_enabled", vec!["enabled"]),
         ("get_mail", vec!["id"]),
         ("set_dumps_enabled", vec!["enabled"]),
         ("list_dumps", vec!["since_id"]),
+        (
+            "insights_requests",
+            vec!["limit", "query", "range", "site", "sort"],
+        ),
+        ("get_insights_request", vec!["request_id", "site", "ts_ms"]),
         ("job_status", vec!["cursor", "job_id"]),
     ]
     .into_iter()
@@ -377,10 +450,27 @@ fn every_tool_builds_a_request() {
             "create_database",
             json!({ "service": "mysql", "name": "db" }),
         ),
+        (
+            "snapshot_database",
+            json!({ "service": "mysql", "name": "db" }),
+        ),
         ("set_mail_enabled", json!({ "enabled": true })),
         ("get_mail", json!({ "id": "000001" })),
         ("set_dumps_enabled", json!({ "enabled": true })),
         ("set_xdebug", json!({ "enabled": true })),
+        ("start_service", json!({ "service": "mysql" })),
+        ("restart_service", json!({ "service": "mysql" })),
+        ("start_site_processes", json!({ "site": "app" })),
+        (
+            "restart_site_process",
+            json!({ "site": "app", "name": "queue" }),
+        ),
+        ("read_logs", json!({ "source": "php", "version": "8.4" })),
+        ("insights_requests", json!({ "site": "app" })),
+        (
+            "get_insights_request",
+            json!({ "site": "app", "request_id": "r", "ts_ms": 1 }),
+        ),
         ("job_status", json!({ "job_id": "j1" })),
     ]
     .into_iter()
@@ -730,14 +820,14 @@ fn paging_tools_default_their_cursors_to_zero() {
     );
     assert_eq!(
         built("job_status", json!({ "job_id": "j1" })),
-        Request::JobStatus {
+        Request::AgentJobStatus {
             job_id: "j1".to_owned(),
             cursor: 0,
         }
     );
     assert_eq!(
         built("job_status", json!({ "job_id": "j1", "cursor": 12 })),
-        Request::JobStatus {
+        Request::AgentJobStatus {
             job_id: "j1".to_owned(),
             cursor: 12,
         }
@@ -893,5 +983,295 @@ fn set_xdebug_needs_something_to_change() {
             matches!(built("set_xdebug", args), Request::SetXdebug { .. }),
             "one changing argument is enough"
         );
+    }
+}
+
+#[test]
+fn service_and_process_tools_map_to_their_requests() {
+    assert_eq!(
+        built("start_service", json!({ "service": "redis" })),
+        Request::StartService {
+            service: "redis".into()
+        }
+    );
+    assert_eq!(
+        built("restart_service", json!({ "service": "redis" })),
+        Request::RestartService {
+            service: "redis".into()
+        }
+    );
+    assert_eq!(
+        built("list_site_processes", json!({})),
+        Request::ListSiteProcesses
+    );
+    assert_eq!(
+        built("start_site_processes", json!({ "site": "app" })),
+        Request::AgentStartSiteProcesses {
+            site: "app".into(),
+            name: None,
+        }
+    );
+    assert_eq!(
+        built(
+            "start_site_processes",
+            json!({ "site": "app", "name": "vite" })
+        ),
+        Request::AgentStartSiteProcesses {
+            site: "app".into(),
+            name: Some("vite".into()),
+        }
+    );
+    assert_eq!(
+        built(
+            "restart_site_process",
+            json!({ "site": "app", "name": "queue" })
+        ),
+        Request::AgentRestartSiteProcess {
+            site: "app".into(),
+            name: "queue".into(),
+        }
+    );
+}
+
+/// The snapshot is always unnamed: unnamed snapshots rotate under the
+/// per-database keep-count, while named ones are never pruned and no tool can
+/// delete them, so an agent could otherwise grow the disk without bound.
+#[test]
+fn snapshot_database_maps_to_an_unnamed_snapshot() {
+    for (args, service, name) in [
+        (json!({ "service": "mysql", "name": "app" }), "mysql", "app"),
+        (
+            json!({ "service": "postgres", "name": "shop_dev" }),
+            "postgres",
+            "shop_dev",
+        ),
+        (
+            json!({ "service": "mariadb", "name": "legacy-db" }),
+            "mariadb",
+            "legacy-db",
+        ),
+    ] {
+        assert_eq!(
+            built("snapshot_database", args.clone()),
+            Request::CreateDbSnapshot {
+                service: service.into(),
+                name: name.into(),
+                snapshot_name: None,
+            },
+            "{args}"
+        );
+    }
+}
+
+/// No argument may steer where or under what name the snapshot is written.
+#[test]
+fn snapshot_database_rejects_bad_or_extra_arguments() {
+    for (args, needle) in [
+        (json!({ "name": "app" }), "service"),
+        (json!({ "service": "mysql" }), "name"),
+        (json!({ "service": "mysql", "name": 7 }), "name"),
+        (json!({ "service": true, "name": "app" }), "service"),
+        (
+            json!({ "service": "mysql", "name": "app", "snapshot_name": "keep" }),
+            "snapshot_name",
+        ),
+        (
+            json!({ "service": "mysql", "name": "app", "path": "/tmp/app.sql.gz" }),
+            "path",
+        ),
+    ] {
+        let message = invalid_params_message("snapshot_database", args.clone());
+        assert!(message.contains(needle), "{args}: {message}");
+    }
+}
+
+#[test]
+fn read_logs_maps_each_source_to_its_request() {
+    assert_eq!(
+        built(
+            "read_logs",
+            json!({ "source": "service", "service": "mysql" })
+        ),
+        Request::ServiceLogs {
+            service: "mysql".into(),
+            lines: 100
+        }
+    );
+    assert_eq!(
+        built(
+            "read_logs",
+            json!({ "source": "site_process", "site": "app", "name": "queue", "lines": 20 })
+        ),
+        Request::SiteProcessLogs {
+            site: "app".into(),
+            name: "queue".into(),
+            lines: 20
+        }
+    );
+    assert_eq!(
+        built(
+            "read_logs",
+            json!({ "source": "php", "version": "8.4", "lines": 500 })
+        ),
+        Request::PhpLogs {
+            version: PhpVersion::new(8, 4),
+            lines: 500
+        }
+    );
+}
+
+#[test]
+fn read_logs_rejects_incomplete_or_oversized_calls() {
+    for (args, needle) in [
+        (json!({ "service": "mysql" }), "source"),
+        (json!({ "source": "disk" }), "source"),
+        (json!({ "source": "service" }), "service"),
+        (json!({ "source": "site_process", "site": "app" }), "name"),
+        (json!({ "source": "php" }), "version"),
+        (json!({ "source": "php", "version": "eight" }), "version"),
+        (
+            json!({ "source": "php", "version": "8.4", "lines": 501 }),
+            "lines",
+        ),
+        (
+            json!({ "source": "php", "version": "8.4", "lines": 0 }),
+            "lines",
+        ),
+    ] {
+        let message = invalid_params_message("read_logs", args.clone());
+        assert!(message.contains(needle), "{args}: {message}");
+    }
+}
+
+#[test]
+fn insights_requests_rejects_an_out_of_range_limit() {
+    for limit in [0, 101] {
+        let message = invalid_params_message(
+            "insights_requests",
+            json!({ "site": "app", "limit": limit }),
+        );
+        assert!(message.contains("limit"), "limit {limit}: {message}");
+    }
+}
+
+#[test]
+fn insights_tools_map_to_their_requests() {
+    assert_eq!(
+        built("insights_requests", json!({ "site": "app" })),
+        Request::ListInsightsRequests {
+            site: "app".into(),
+            range: yerd_ipc::InsightsRange::OneHour,
+            query: None,
+            sort: yerd_ipc::InsightsSort::Recent,
+            limit: 50,
+        }
+    );
+    assert_eq!(
+        built(
+            "insights_requests",
+            json!({ "site": "app", "range": "24h", "sort": "slowest", "query": "/orders", "limit": 10 })
+        ),
+        Request::ListInsightsRequests {
+            site: "app".into(),
+            range: yerd_ipc::InsightsRange::OneDay,
+            query: Some("/orders".into()),
+            sort: yerd_ipc::InsightsSort::Slowest,
+            limit: 10,
+        }
+    );
+    assert_eq!(
+        built(
+            "get_insights_request",
+            json!({ "site": "app", "request_id": "abc", "ts_ms": 1_700_000_000_000_u64 })
+        ),
+        Request::GetInsightsRequest {
+            site: "app".into(),
+            request_id: "abc".into(),
+            ts_ms: 1_700_000_000_000,
+        }
+    );
+}
+
+/// Clients auto-approve on these hints, so each tool's class is pinned: a
+/// read-only tool marked as changing state only costs a prompt, but the reverse
+/// would let a client run a state change unasked.
+#[test]
+fn annotations_classify_every_tool() {
+    let read_only = [
+        "list_sites",
+        "list_parked",
+        "list_proxies",
+        "list_php",
+        "list_available_php",
+        "list_services",
+        "list_databases",
+        "list_site_processes",
+        "read_logs",
+        "list_mails",
+        "get_mail",
+        "dumps_status",
+        "list_dumps",
+        "insights_requests",
+        "get_insights_request",
+        "status",
+        "diagnose",
+        "job_status",
+    ];
+    let additive = [
+        "create_site",
+        "park_directory",
+        "add_domain",
+        "add_proxy",
+        "add_proxy_rule",
+        "install_php",
+        "create_database",
+        "start_service",
+    ];
+    let open_world = [
+        "create_site",
+        "list_available_php",
+        "install_php",
+        "set_xdebug",
+        "diagnose",
+    ];
+    let idempotent = [
+        "set_site_php",
+        "set_site_secure",
+        "remove_domain",
+        "remove_proxy",
+        "remove_proxy_rule",
+        "set_default_php",
+        "set_php_setting",
+        "set_xdebug",
+        "start_service",
+        "set_mail_enabled",
+        "set_dumps_enabled",
+    ];
+
+    for tool in tools_list() {
+        let name = tool["name"].as_str().unwrap();
+        let a = &tool["annotations"];
+        assert_eq!(
+            a["readOnlyHint"],
+            json!(read_only.contains(&name)),
+            "{name} readOnlyHint"
+        );
+        assert_eq!(
+            a["openWorldHint"],
+            json!(open_world.contains(&name)),
+            "{name} openWorldHint"
+        );
+        if !read_only.contains(&name) {
+            assert_eq!(
+                a["destructiveHint"],
+                json!(!additive.contains(&name)),
+                "{name} destructiveHint"
+            );
+            assert_eq!(
+                a["idempotentHint"],
+                json!(idempotent.contains(&name)),
+                "{name} idempotentHint"
+            );
+        }
     }
 }

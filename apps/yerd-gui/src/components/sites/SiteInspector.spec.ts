@@ -12,7 +12,8 @@ const getPreferredIde = vi.fn();
 const getSiteIdeOverrides = vi.fn();
 const setSiteIdeOverride = vi.fn();
 const pickDirectory = vi.fn();
-const showDumpsWindow = vi.fn();
+const routerPush = vi.fn();
+const emitEvent = vi.fn(async (..._args: unknown[]) => {});
 const mintWordPressLoginToken = vi.fn();
 const wordpressAdminUsers = vi.fn();
 const addDomain = vi.fn();
@@ -25,6 +26,10 @@ const removeRouteRule = vi.fn();
 const listResponseHeaders = vi.fn();
 const setResponseHeader = vi.fn();
 const removeResponseHeader = vi.fn();
+const laravelRustStatus = vi.fn();
+const setLaravelRustServer = vi.fn();
+const laravelGoStatus = vi.fn();
+const setLaravelGoServer = vi.fn();
 const clipboardWriteText = vi.fn();
 vi.mock("@/ipc/client", () => ({
   openInBrowser: (...args: unknown[]) => openInBrowser(...args),
@@ -37,7 +42,6 @@ vi.mock("@/ipc/client", () => ({
   getSiteIdeOverrides: (...args: unknown[]) => getSiteIdeOverrides(...args),
   setSiteIdeOverride: (...args: unknown[]) => setSiteIdeOverride(...args),
   pickDirectory: (...args: unknown[]) => pickDirectory(...args),
-  showDumpsWindow: (...args: unknown[]) => showDumpsWindow(...args),
   mintWordPressLoginToken: (...args: unknown[]) => mintWordPressLoginToken(...args),
   wordpressAdminUsers: (...args: unknown[]) => wordpressAdminUsers(...args),
   addDomain: (...args: unknown[]) => addDomain(...args),
@@ -50,6 +54,10 @@ vi.mock("@/ipc/client", () => ({
   listResponseHeaders: (...args: unknown[]) => listResponseHeaders(...args),
   setResponseHeader: (...args: unknown[]) => setResponseHeader(...args),
   removeResponseHeader: (...args: unknown[]) => removeResponseHeader(...args),
+  laravelRustStatus: (...args: unknown[]) => laravelRustStatus(...args),
+  setLaravelRustServer: (...args: unknown[]) => setLaravelRustServer(...args),
+  laravelGoStatus: (...args: unknown[]) => laravelGoStatus(...args),
+  setLaravelGoServer: (...args: unknown[]) => setLaravelGoServer(...args),
   IpcError: class IpcError extends Error {},
 }));
 
@@ -60,7 +68,12 @@ vi.mock("@/composables/useToast", () => ({
 }));
 
 vi.mock("vue-router", () => ({
-  useRouter: () => ({ push: vi.fn() }),
+  useRouter: () => ({ push: routerPush }),
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  emit: (...args: unknown[]) => emitEvent(...args),
+  listen: vi.fn(async () => () => {}),
 }));
 
 const hostPlatform = ref("linux");
@@ -86,6 +99,7 @@ function site(overrides: Partial<SiteEntry> = {}): SiteEntry {
     name: "blog",
     document_root: "/srv/blog",
     php: "8.3",
+    php_pinned: true,
     secure: true,
     kind: "linked",
     is_laravel: true,
@@ -106,6 +120,14 @@ function wpSite(overrides: Partial<SiteEntry> = {}): SiteEntry {
   });
 }
 
+function rustSite(overrides: Partial<SiteEntry> = {}): SiteEntry {
+  return site({ is_laravel: false, framework: "laravel_rust", ...overrides });
+}
+
+function goSite(overrides: Partial<SiteEntry> = {}): SiteEntry {
+  return site({ is_laravel: false, framework: "laravel_go", ...overrides });
+}
+
 function report(overrides: Partial<StatusReport> = {}): StatusReport {
   return {
     tld: "test",
@@ -122,6 +144,10 @@ const GROUPS: GroupsState = { order: ["Client work", "Personal"], members: {} };
 const Pass = { template: "<div><slot /></div>" };
 const stubs = {
   teleport: true,
+  SiteProcessesCard: {
+    emits: ["processesChanged"],
+    template: '<i data-testid="processes-stub" @click="$emit(\'processesChanged\')"></i>',
+  },
   SiteNodePanel: {
     emits: ["changed"],
     template: '<button data-testid="node-stub" @click="$emit(\'changed\')">node</button>',
@@ -213,6 +239,18 @@ beforeEach(() => {
   removeRouteRule.mockResolvedValue(undefined);
   listResponseHeaders.mockResolvedValue([]);
   removeResponseHeader.mockResolvedValue(undefined);
+  laravelRustStatus.mockResolvedValue({
+    site: "blog",
+    port: 8100,
+    managed: false,
+    manual_command: "SERVER_HOST=127.0.0.1 SERVER_PORT=8100 npm run dev",
+  });
+  laravelGoStatus.mockResolvedValue({
+    site: "blog",
+    port: 8101,
+    managed: true,
+    manual_command: "SERVER_HOST=127.0.0.1 SERVER_PORT=8101 npm run dev",
+  });
   clipboardWriteText.mockResolvedValue(undefined);
   hostPlatform.value = "linux";
   resetIdes();
@@ -302,17 +340,35 @@ describe("SiteInspector environment", () => {
     await radio?.trigger("click");
     expect(w.emitted("changePhp")).toEqual([[site(), "8.4"]]);
     expect(w.text()).toContain("Global default is 8.4");
+    expect(mountInspector(site({ php_pinned: undefined })).text()).toContain(
+      "Follows the global default (8.4)",
+    );
   });
 
   it("writes no PHP change while arrow keys move through the versions", async () => {
     const w = mountInspector();
     const radios = w.get('[aria-label="Site PHP version"]').findAll('[role="radio"]');
-    await radios[0]?.trigger("keydown", { key: "ArrowRight" });
-    await radios[1]?.trigger("click");
+    await radios[1]?.trigger("keydown", { key: "ArrowRight" });
+    await radios[2]?.trigger("click");
     expect(w.emitted("changePhp")).toBeUndefined();
-    await radios[1]?.trigger("keyup", { key: "ArrowRight" });
-    await radios[1]?.trigger("click");
+    await radios[2]?.trigger("keyup", { key: "ArrowRight" });
+    await radios[2]?.trigger("click");
     expect(w.emitted("changePhp")).toEqual([[site(), "8.4"]]);
+  });
+
+  it.each([
+    [site(), "Default", [[site()]], undefined],
+    [site({ php: "8.4", php_pinned: undefined }), "8.4", undefined, [[site({ php: "8.4", php_pinned: undefined }), "8.4"]]],
+    [site({ php: "8.4", php_pinned: undefined }), "Default", undefined, undefined],
+  ])("pins and unpins the PHP version (%#)", async (s, label, cleared, changed) => {
+    const w = mountInspector(s);
+    const radio = w
+      .get('[aria-label="Site PHP version"]')
+      .findAll('[role="radio"]')
+      .find((r) => r.text() === label);
+    await radio?.trigger("click");
+    expect(w.emitted("clearPhp")).toEqual(cleared);
+    expect(w.emitted("changePhp")).toEqual(changed);
   });
 
   it("toggles HTTPS and words the certificate by trust", async () => {
@@ -339,6 +395,52 @@ describe("SiteInspector environment", () => {
     expect(w.text()).toContain("Detected · front controller at /public");
     expect(w.get('[data-testid="source-chip"]').text()).toBe("Parked");
     expect(w.text()).toContain("Parked in ~/Herd, served automatically");
+  });
+
+  it("shows the Laravel Rust card and no PHP version for a Laravel Rust site", async () => {
+    const w = mountInspector(rustSite());
+    await flushPromises();
+    expect(w.find('[data-testid="php-version-row"]').exists()).toBe(false);
+    expect(w.get('[data-testid="framework-label"]').text()).toBe("Laravel Rust");
+    expect(w.get('[data-testid="laravel-rust-address"]').text()).toBe("127.0.0.1:8100");
+    expect(laravelRustStatus).toHaveBeenCalledWith("blog");
+  });
+
+  it("refetches the Laravel Rust status when the Processes card changes processes", async () => {
+    const w = mountInspector(rustSite());
+    await flushPromises();
+    expect(laravelRustStatus).toHaveBeenCalledTimes(1);
+    await w.get('[data-testid="processes-stub"]').trigger("click");
+    await flushPromises();
+    expect(laravelRustStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows the Laravel Go card and no PHP version for a Laravel Go site", async () => {
+    const w = mountInspector(goSite());
+    await flushPromises();
+    expect(w.find('[data-testid="php-version-row"]').exists()).toBe(false);
+    expect(w.get('[data-testid="framework-label"]').text()).toBe("Laravel Go");
+    expect(w.text()).toContain("Detected · served by its own server");
+    expect(w.get('[data-testid="laravel-go-address"]').text()).toBe("127.0.0.1:8101");
+    expect(w.find('[data-testid="laravel-rust-card"]').exists()).toBe(false);
+    expect(laravelGoStatus).toHaveBeenCalledWith("blog");
+    expect(laravelRustStatus).not.toHaveBeenCalled();
+  });
+
+  it("refetches the Laravel Go status when the Processes card changes processes", async () => {
+    const w = mountInspector(goSite());
+    await flushPromises();
+    expect(laravelGoStatus).toHaveBeenCalledTimes(1);
+    await w.get('[data-testid="processes-stub"]').trigger("click");
+    await flushPromises();
+    expect(laravelGoStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the PHP version and no Laravel Rust card for a PHP site", () => {
+    const w = mountInspector();
+    expect(w.find('[data-testid="php-version-row"]').exists()).toBe(true);
+    expect(w.find('[data-testid="laravel-rust-card"]').exists()).toBe(false);
+    expect(laravelRustStatus).not.toHaveBeenCalled();
   });
 
   it("forwards a Node change", async () => {
@@ -372,11 +474,11 @@ describe("SiteInspector domains", () => {
 });
 
 describe("SiteInspector menu", () => {
-  it("offers web root and Dumps for a non-WordPress linked site", () => {
+  it("offers web root and Insights for a non-WordPress linked site", () => {
     const w = mountInspector();
     const items = menuItems(w);
     expect(items.some((t) => t.includes("Change web root"))).toBe(true);
-    expect(items.some((t) => t.includes("Dumps viewer"))).toBe(true);
+    expect(items.some((t) => t.includes("Insights"))).toBe(true);
     expect(items.some((t) => t.includes("WP Admin"))).toBe(false);
     expect(items.some((t) => t.includes("Remove site"))).toBe(true);
     expect(items.some((t) => t.includes("Unpark"))).toBe(false);
@@ -385,7 +487,12 @@ describe("SiteInspector menu", () => {
   it("offers WP Admin and no web root for WordPress", () => {
     const items = menuItems(mountInspector(wpSite()));
     expect(items.some((t) => t.includes("WP Admin"))).toBe(true);
-    expect(items.some((t) => t.includes("Dumps viewer"))).toBe(false);
+    expect(items.some((t) => t.includes("Insights"))).toBe(false);
+    expect(items.some((t) => t.includes("Change web root"))).toBe(false);
+  });
+
+  it("offers no web root for a Laravel Rust site", () => {
+    const items = menuItems(mountInspector(rustSite()));
     expect(items.some((t) => t.includes("Change web root"))).toBe(false);
   });
 
@@ -403,10 +510,11 @@ describe("SiteInspector menu", () => {
     expect(w.emitted("unlink")).toEqual([[site()]]);
   });
 
-  it("opens the Dumps viewer", async () => {
+  it("opens Insights on this site", async () => {
     const w = mountInspector();
-    await pick(w, "Dumps viewer");
-    expect(showDumpsWindow).toHaveBeenCalledOnce();
+    await pick(w, "Insights");
+    expect(emitEvent).toHaveBeenCalledWith("yerd:insights-site-changed", "blog");
+    expect(routerPush).toHaveBeenCalledWith("/insights");
   });
 
   it("copies the URL from the menu", async () => {
@@ -548,6 +656,13 @@ describe("SiteInspector routing and headers", () => {
   it("hides the front-controller switch for WordPress", async () => {
     const w = mountInspector(wpSite({ uses_front_controller: true }));
     await pick(w, "Routing rules");
+    expect(w.find('[aria-label="Route through front controller"]').exists()).toBe(false);
+  });
+
+  it("offers no routing rules or front-controller switch for a Laravel Rust site", async () => {
+    const w = mountInspector(rustSite());
+    await flushPromises();
+    expect(menuItems(w).some((t) => t.includes("Routing rules"))).toBe(false);
     expect(w.find('[aria-label="Route through front controller"]').exists()).toBe(false);
   });
 

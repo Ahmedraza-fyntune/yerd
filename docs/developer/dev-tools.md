@@ -118,10 +118,19 @@ shared helpers in `mod.rs`:
   `.version` marker, remove any existing `{data}/tools/<id>`, then atomic
   `rename`. So a reinstall/update replaces in place and always leaves exactly one
   versioned child (keeping `extract_root_dir`'s invariant true across updates).
-- **Trust boundary.** The tar/zip unpackers validate member *names* against
-  traversal (`yerd_php::is_safe_member`) and preserve symlinks (Node needs its
-  internal `bin/npm → ../lib/node_modules/npm/bin/npm-cli.js` links); the sha256
-  verification before unpack is the integrity boundary.
+- **Trust boundary.** Node, pnpm and Go unpack through `tools::unpack_tar_gz`,
+  which wraps the daemon's shared `service_install::extract_tar_gz`. Use it for
+  any new full-tree tar tool. It keeps every member inside the staging dir:
+  names can't traverse (`yerd_php::is_safe_member`), nothing is written through
+  a symlink, symlink targets must stay in the tree
+  (`yerd_php::is_safe_link_target`), and hard links must name a regular file
+  already extracted there. In-tree symlinks are kept (Node needs its internal
+  `bin/npm → ../lib/node_modules/npm/bin/npm-cli.js` links), but only when the
+  target's `..` all come first: a target with `..` after a normal component,
+  such as `../lib/../bin/tool-real`, is rejected and the whole archive fails to
+  unpack rather than keeping that link. The zip unpacker
+  (Bun) validates names and never creates links. The sha256 verification
+  before unpack is the integrity boundary.
 
 The `reqwest`-backed `ReqwestDownloader` (from `php_install`) is reused; it sets
 a `User-Agent` (the GitHub API used for Bun rejects requests without one).
@@ -133,7 +142,7 @@ a `User-Agent` (the GitHub API used for Bun rejects requests without one).
 | `composer.rs` | `getcomposer.org/versions` → newest stable the installed PHP can run (honours each entry's `min-php` `PHP_VERSION_ID`) | `…/download/<ver>/composer.phar` | `composer.phar.sha256sum` (single line) | `{data}/tools/composer/composer.phar` |
 | `node.rs` | `nodejs.org/dist/index.json` → first entry with a string `lts` (newest LTS) | `node-<ver>-<os>-<arch>.tar.gz` | per-release `SHASUMS256.txt` | unpacked tree under a versioned dir |
 | `bun.rs` | GitHub `releases/latest` → `tag_name` (`bun-v…`) | `bun-<os>-<arch>.zip` (plain, non-baseline) | per-release `SHASUMS256.txt` | `bun-<os>-<arch>/bun` |
-| `pnpm.rs` | GitHub `releases/latest` → `tag_name` (`v…`) | `pnpm-<os>-<arch>.tar.gz` (glibc, non-musl; unpacked with `unpack_in` for its hard-link members) | the release API's per-asset `digest` | `pnpm-<os>-<arch>/{pnpm,pnpx,dist}` |
+| `pnpm.rs` | GitHub `releases/latest` → `tag_name` (`v…`) | `pnpm-<os>-<arch>.tar.gz` (glibc, non-musl; its hard-link members are resolved inside the install) | the release API's per-asset `digest` | `pnpm-<os>-<arch>/{pnpm,pnpx,dist}` |
 | `cloudflared.rs` | GitHub `releases/latest` JSON → `tag_name` (`YYYY.M.N`) | `cloudflared-linux-<amd64\|arm64>` (bare binary) or `cloudflared-darwin-<amd64\|arm64>.tgz` | a compiled-in pinned hash when present, else the release API's per-asset `digest`; fail-closed, and the asset URL must be on a trusted GitHub host | `{data}/tools/cloudflared/cloudflared` |
 | `ngrok.rs` | ngrok's official download archive page (`ngrok_archive`, HTML) → first `<h2>Version X.Y.Z` | `ngrok-v3-<ver>-<darwin\|linux>-<amd64\|arm64>.tar.gz` from `bin.ngrok.com`, single `ngrok` member | the SHA256 listed beside that link in the newest release block; fail-closed, and the link must be `https` on exactly `bin.ngrok.com` | `{data}/tools/ngrok/ngrok` |
 | `zrok.rs` | GitHub `/releases?per_page=30` → highest stable `v2.x.y` tag (not `releases/latest`: v1 maintenance releases interleave) | `zrok_<ver>_<darwin\|linux>_<amd64\|arm64>.tar.gz`, single `zrok2` member | the release API's per-asset `digest`; fail-closed | `{data}/tools/zrok/zrok2` |
@@ -188,6 +197,12 @@ resolves a selector against `index.json` and unpacks into
   and keeps `DaemonState::node_update_count` (served on `Status` as
   `node_updates`) in step via `recount`, which `reconcile_tool_shims_now` also
   calls after any install or uninstall.
+- **Patch replacement.** An Update (`after_node_install` with `update`) and the
+  one-time startup prune (`prune_superseded_node`, guarded by
+  `{data}/.node-patches-pruned`, before the startup shim reconcile) both run
+  `replace_superseded_node`: the pure `plan_update`/`plan_prune` pick the
+  superseded patches and repoint pins that would otherwise resolve to nothing,
+  config is saved first, then each patch goes through `uninstall_version`.
 - **Create-site Node.** A Laravel create with `LaravelOptions.node` set (and
   frontend dependencies not skipped) resolves that installed release in
   preflight, puts its `bin` right after the per-job bin in the job `PATH`
@@ -223,7 +238,7 @@ so Composer itself must already be installed) as a `create-project`:
 
 `install(dirs, progress)` runs `php <composer.phar> create-project --prefer-dist --no-interaction --no-dev <package> <staging-dir>`, streaming output through the same `drain`/`stage_and_swap` helpers the download-based tools use - so a `create-project` failure never leaves a partial install in place. The installed version is read back out of the built `composer.lock` (`wp-cli/wp-cli`'s resolved version for WP-CLI, since `wp-cli-bundle`'s own `composer.lock` has no self-entry for the *root* package the way a dependency does for Laravel's installer). **Integrity is Composer's own** (its `composer.lock` hash pinning and Packagist's TLS), not a yerd-side checksum - consistent with the "Composer needs PHP" trust boundary already described in the [Tooling guide](../guide/tooling#composer-needs-php).
 
-Both shims exec their entry point under `boot_name`'s bare file name with `cwd` set to that file's own directory (not the invocation's cwd) - see [`yerd`'s `wp` shim](./binaries/yerd#cover-shims-yerd-as-a-multi-call-binary-cover_shim-rs) for why (a macOS space-in-path bug in some subcommands' self-re-invocation).
+The `wp` shim execs WP-CLI's absolute `boot-fs.php` path from the caller's own working directory, adding an `auto_prepend_file` for WP-CLI releases before 3.0, which splice that path unescaped into their self-re-invocation and break on a space - see [`yerd`'s `wp` shim](./binaries/yerd#cover-shims-yerd-as-a-multi-call-binary-cover_shim-rs). The daemon-side WordPress helpers still exec the entry point under its bare file name with `cwd` set to that file's own directory, with `--path=` naming the install.
 
 ::: tip WP-CLI deprecation suppression
 WP-CLI's bundled dependencies emit PHP deprecation notices on newer PHP that would otherwise flood streamed job logs. See [`yerdd`'s WordPress support section](./binaries/yerdd#wordpress-support) for `QUIET_DEPRECATIONS` and the `PHP_INI_SCAN_DIR`-based fix for subprocesses WP-CLI spawns internally via `launch_self()`.
@@ -301,16 +316,27 @@ lock held, then call `reconcile_tool_shims_now`; the daemon also reconciles tool
 shims once at startup (self-healing the `composer` link if the `yerd` binary
 moved between runs).
 
+**Update poll.** `tool_updates.rs` polls every installed tool's upstream on the
+shared 12-hour tick (notify-only) and caches the newest version per tool, which
+`ListTools` compares with what is installed. `CheckToolUpdates` runs the same
+poll on demand and replies with a fresh `Tools` listing. The daemon also keeps
+the set of tools with a pending update (`DaemonState::tool_update_ids`), served
+on `Status` as `tool_updates` for the sidebar badge, together with
+`tools_checked_at`, the time of the last poll that reached upstream. Every
+listing republishes the set, the tick refreshes it with a narrow recount (no
+external-tool tagging), and a successful install or uninstall drops that id.
+
 ## GUI & CLI wiring
 
 - **Tauri** (`apps/yerd-gui/src-tauri/src/commands.rs`): `list_tools`,
-  `install_tool(tool)`, `uninstall_tool(tool)` - each `finish(exchange(&Request::…))`,
+  `check_tool_updates`, `install_tool(tool)`, `uninstall_tool(tool)` - each `finish(exchange(&Request::…))`,
   registered in `main.rs`'s `generate_handler!`. No capabilities edit (our
   `#[tauri::command]`s are permitted by registration).
 - **Frontend**: `ipc/types.ts` (`ToolStatus` + the `tools` response), `ipc/client.ts`
-  (`listTools`/`installTool`/`uninstallTool`), `views/ToolingView.vue` (a table
-  copied from the PHP view's pattern - install/update/uninstall with a busy
-  spinner and toasts), plus the `SideNav.vue` + `router.ts` entries that place
+  (`listTools`/`checkToolUpdates`/`installTool`/`uninstallTool`),
+  `views/ToolingView.vue` (Installed / Updates / Available / All tabs, a filter,
+  Check for updates, and tiles grouped into category sections by
+  `lib/tooling.ts`; install/update/uninstall with a busy spinner and toasts), plus the `SideNav.vue` + `router.ts` entries that place
   **Tooling** between Sites and Services. The view filters Node out of the
   `ListTools` reply: Node has its own page, `/node` (`NodeView.vue`), which drives
   the [Node requests](./ipc-protocol) instead of `InstallTool` / `UninstallTool`.

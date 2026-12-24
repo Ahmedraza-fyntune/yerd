@@ -517,6 +517,29 @@ where
         }
     }
 
+    /// The FPM master pid of the pool for `v`, if it is running. A new pid
+    /// after a previous one means the pool was restarted.
+    #[must_use]
+    pub fn master_pid(&self, v: PhpVersion) -> Option<u32> {
+        match self.pools.get(&v)?.state {
+            PoolState::Running { pid } => Some(pid),
+            _ => None,
+        }
+    }
+
+    /// Where `v`'s FPM pool writes its log during this daemon run. The file
+    /// only exists once the pool has started.
+    ///
+    /// # Errors
+    /// [`PhpError::VersionNotInstalled`] when `v` isn't installed.
+    pub fn error_log_path(&self, v: PhpVersion) -> Result<PathBuf, PhpError> {
+        if self.binaries.contains_key(&v) {
+            Ok(PoolConfig::error_log_path(&self.dirs, v, self.instance_id))
+        } else {
+            Err(PhpError::VersionNotInstalled { version: v })
+        }
+    }
+
     /// Report a live snapshot of every supervised pool.
     ///
     /// Read-only intent, but takes `&mut self` because liveness uses
@@ -900,7 +923,10 @@ mod pure_helper_tests {
         let config = PathBuf::from("/run/yerd/fpm-8.3.conf");
         let env: Vec<(String, String)> = vec![];
         let so = Path::new("/lib/yerd-dump.so");
-        let defines = vec![("yerd_dump.state_path".to_owned(), "/var/state".to_owned())];
+        let defines = vec![
+            ("yerd_dump.state_path".to_owned(), "/var/state".to_owned()),
+            ("yerd_dump.protocol".to_owned(), "2".to_owned()),
+        ];
         let cmd = build_cmd(&binary, &config, &env, Some(so), &defines, &[], None);
 
         let args = args_of(&cmd);
@@ -911,6 +937,8 @@ mod pure_helper_tests {
                 "extension=/lib/yerd-dump.so",
                 "-d",
                 "yerd_dump.state_path=/var/state",
+                "-d",
+                "yerd_dump.protocol=2",
                 "--fpm-config",
                 "/run/yerd/fpm-8.3.conf",
             ]

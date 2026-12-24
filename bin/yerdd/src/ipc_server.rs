@@ -9,10 +9,13 @@ use interprocess::local_socket::traits::tokio::Listener as _;
 use interprocess::local_socket::traits::tokio::Stream as _;
 use tokio::sync::watch;
 
+use yerd_core::laravel_app::AppFramework;
 use yerd_ipc::{
     read_message, write_message, ErrorCode, FrameDecoder, IpcError, Request, Response,
     DEFAULT_MAX_FRAME,
 };
+
+use yerd_i18n::tr;
 
 use crate::error::DaemonError;
 use crate::state::DaemonState;
@@ -109,11 +112,57 @@ pub(crate) async fn respond(req: Request, state: &Arc<DaemonState>) -> Response 
             version,
             confirm_legacy,
         } => install_php_streamed(version, confirm_legacy, state.clone()).await,
-        Request::JobStatus { job_id, cursor } => state.jobs.poll(&job_id, cursor).await,
-        Request::JobCancel { job_id } => state.jobs.cancel(&job_id).await,
-        Request::ApplyProjectConfig { path, contents } => {
-            crate::project_file::start_apply(path, contents, state.clone()).await
+        Request::JobStatus { job_id, cursor } => {
+            localize_unknown_job(state.jobs.poll(&job_id, cursor).await, &job_id, state)
         }
+        Request::AgentJobStatus { job_id, cursor } => localize_unknown_job(
+            state.jobs.poll_as_agent(&job_id, cursor).await,
+            &job_id,
+            state,
+        ),
+        Request::RunTinker { site, code } => crate::tinker::start(&site, code, state.clone()).await,
+        Request::SetInsightsEnabled { site, enabled } => {
+            crate::insights::set_enabled(state, &site, enabled).await
+        }
+        Request::JobCancel { job_id } => {
+            localize_unknown_job(state.jobs.cancel(&job_id).await, &job_id, state)
+        }
+        Request::ApplyProjectConfig {
+            path,
+            contents,
+            trust_processes,
+        } => crate::project_file::start_apply(path, contents, trust_processes, state.clone()).await,
+        Request::ApplyMigration {
+            tool,
+            trust_processes,
+        } => crate::migration::start_apply(tool, trust_processes, state.clone()).await,
+        Request::CreateDbSnapshot {
+            service,
+            name,
+            snapshot_name,
+        } => {
+            crate::db_admin::create_snapshot(
+                &service,
+                &name,
+                snapshot_name.as_deref(),
+                state.clone(),
+            )
+            .await
+        }
+        Request::RestoreDbSnapshot {
+            service,
+            name,
+            id,
+            skip_snapshot,
+        } => {
+            crate::db_admin::restore_snapshot(&service, &name, &id, skip_snapshot, state.clone())
+                .await
+        }
+        Request::ImportDatabase {
+            service,
+            name,
+            path,
+        } => crate::db_admin::import(&service, &name, &path, state.clone()).await,
         other => {
             let target = crate::project_file::sync_target(&other);
             let resp = dispatch(other, state).await;
@@ -153,6 +202,7 @@ async fn dispatch(req: Request, state: &DaemonState) -> Response {
                     let is_laravel = laravel_sites.get(name).copied().unwrap_or(false);
                     yerd_ipc::SiteEntry {
                         site: site.clone(),
+                        php_pinned: site.php_pinned(),
                         is_wordpress,
                         primary_domain,
                         domains,
@@ -166,6 +216,7 @@ async fn dispatch(req: Request, state: &DaemonState) -> Response {
                             name,
                             &site.document_root().to_string_lossy(),
                         ),
+                        lan_port: state.lan_listeners.port_of(name),
                     }
                 })
                 .collect();
@@ -202,6 +253,7 @@ async fn dispatch(req: Request, state: &DaemonState) -> Response {
         | Request::Unlink { .. }
         | Request::Unpark { .. }
         | Request::SetPhp { .. }
+        | Request::ClearPhp { .. }
         | Request::SetSecure { .. }
         | Request::SetWebRoot { .. }
         | Request::SetWordpressAutoLogin { .. }
@@ -212,10 +264,70 @@ async fn dispatch(req: Request, state: &DaemonState) -> Response {
         | Request::ResetDomains { .. }
         | Request::RemoveProxy { .. }
         | Request::RemoveProxyRule { .. }
-        | Request::AddRouteRule { .. }
         | Request::RemoveRouteRule { .. }
         | Request::SetResponseHeader { .. }
-        | Request::RemoveResponseHeader { .. } => handle_mutation(req, state).await,
+        | Request::RemoveResponseHeader { .. }
+        | Request::AddSiteProcess { .. }
+        | Request::UpdateSiteProcess { .. }
+        | Request::RemoveSiteProcess { .. }
+        | Request::SetSiteProcessSettings { .. } => handle_mutation(req, state).await,
+        Request::SetSiteProcessDefaults { .. } => match handle_mutation(req, state).await {
+            Response::Ok => site_process_defaults(state).await,
+            other => other,
+        },
+        Request::GetSiteProcessDefaults => site_process_defaults(state).await,
+        Request::AddRouteRule { ref site, .. } => {
+            let name_lc = site.to_ascii_lowercase();
+            add_route_rule(req, state, name_lc).await
+        }
+        Request::SetLaravelRustServer { ref site, enabled } => {
+            let name_lc = site.to_ascii_lowercase();
+            set_app_server(req, state, name_lc, enabled, AppFramework::Rust).await
+        }
+        Request::SetLaravelGoServer { ref site, enabled } => {
+            let name_lc = site.to_ascii_lowercase();
+            set_app_server(req, state, name_lc, enabled, AppFramework::Go).await
+        }
+        Request::LaravelRustStatus { site } => {
+            crate::laravel_app::laravel_rust_status(state, &site).await
+        }
+        Request::LaravelGoStatus { site } => {
+            crate::laravel_app::laravel_go_status(state, &site).await
+        }
+        Request::ListSiteProcesses => state.site_processes.list().await,
+        Request::StartSiteProcesses { site, name } => {
+            state
+                .site_processes
+                .start(state, &site, name.as_deref(), false)
+                .await
+        }
+        Request::AgentStartSiteProcesses { site, name } => {
+            state
+                .site_processes
+                .start(state, &site, name.as_deref(), true)
+                .await
+        }
+        Request::StopSiteProcesses { site, name } => {
+            state
+                .site_processes
+                .stop(state, &site, name.as_deref())
+                .await
+        }
+        Request::RestartSiteProcess { site, name } => {
+            state
+                .site_processes
+                .restart(state, &site, &name, false)
+                .await
+        }
+        Request::AgentRestartSiteProcess { site, name } => {
+            state
+                .site_processes
+                .restart(state, &site, &name, true)
+                .await
+        }
+        Request::SiteProcessLogs { site, name, lines } => {
+            state.site_processes.logs(state, &site, &name, lines).await
+        }
         Request::AddProxy { .. }
         | Request::AddProxyRule { .. }
         | Request::UpdateProxy { .. }
@@ -289,6 +401,7 @@ async fn dispatch(req: Request, state: &DaemonState) -> Response {
         }
         Request::ListPhpExtensions => list_php_extensions(state).await,
         Request::RestartPhp { version } => restart_php(version, state).await,
+        Request::PhpLogs { version, lines } => php_logs(version, lines, state).await,
         Request::RestartAllPhp => restart_all_php(state).await,
         Request::UninstallPhp { version } => uninstall_php(version, state).await,
         Request::Status => Response::Status {
@@ -296,14 +409,19 @@ async fn dispatch(req: Request, state: &DaemonState) -> Response {
         },
         Request::Diagnose => {
             let outbound = crate::network::doctor_probe(state).await;
-            Response::Diagnoses {
-                items: yerd_doctor::diagnose(
-                    &build_status_report(state).await,
-                    path_needs_setup(state).await,
-                    &crate::services::local_override_files(&state.dirs),
-                    Some(&outbound),
-                ),
-            }
+            let report = build_status_report(state).await;
+            let tld_probe = crate::tld_change::doctor_probe(state, &report).await;
+            let mut items = yerd_doctor::diagnose(
+                &report,
+                path_needs_setup(state).await,
+                &crate::services::local_override_files(&state.dirs),
+                Some(&outbound),
+            );
+            crate::tld_change::merge_doctor_findings(
+                &mut items,
+                yerd_doctor::tld_findings(&report, &tld_probe),
+            );
+            Response::Diagnoses { items }
         }
         Request::DoctorFix => run_doctor_fix(state).await,
         #[cfg(unix)]
@@ -316,7 +434,7 @@ async fn dispatch(req: Request, state: &DaemonState) -> Response {
         #[cfg(not(unix))]
         Request::RestartDaemon => Response::Error {
             code: ErrorCode::Internal,
-            message: "daemon restart is not supported on this platform".into(),
+            message: tr!(state.lang(), "daemon-ipc-restart-unsupported"),
         },
         Request::ListServices => crate::services::list_services(state).await,
         Request::AvailableServices => {
@@ -416,7 +534,16 @@ async fn dispatch(req: Request, state: &DaemonState) -> Response {
             service,
             name,
             path,
-        } => crate::db_admin::restore(&service, &name, &path, state).await,
+            replace,
+            skip_snapshot,
+        } => crate::db_admin::restore(&service, &name, &path, replace, skip_snapshot, state).await,
+        Request::ListDbSnapshots { service, name } => {
+            crate::db_admin::list_snapshots(&service, &name, state).await
+        }
+        Request::DeleteDbSnapshot { service, name, id } => {
+            crate::db_admin::delete_snapshot(&service, &name, &id, state).await
+        }
+        Request::SetDbSnapshotKeep { keep } => set_db_snapshot_keep(keep, state).await,
         Request::ListBuckets => crate::s3_admin::list(state).await,
         Request::CreateBucket { name } => crate::s3_admin::create(&name, state).await,
         Request::DropBucket { name } => crate::s3_admin::drop(&name, state).await,
@@ -428,6 +555,12 @@ async fn dispatch(req: Request, state: &DaemonState) -> Response {
             let dl = crate::network::downloader(state).await;
             let response =
                 crate::services::change_service_version(&service, &version, state, &dl).await;
+            reconcile_client_shims_now(state).await;
+            response
+        }
+        Request::UpdateService { service } => {
+            let dl = crate::network::downloader(state).await;
+            let response = crate::services::update_service(&service, state, &dl).await;
             reconcile_client_shims_now(state).await;
             response
         }
@@ -445,6 +578,31 @@ async fn dispatch(req: Request, state: &DaemonState) -> Response {
             crate::dump_server::set_persist(state, persist).await
         }
         Request::DumpsStatus => crate::dump_server::status(state).await,
+        Request::InsightsStatus => crate::insights::status(state).await,
+        Request::SetInsightsThresholds { thresholds } => {
+            crate::insights::set_thresholds(state, &thresholds).await
+        }
+        Request::InsightsOverview { site, range } => {
+            crate::insights::overview(state, &site, range).await
+        }
+        Request::ListInsightsRequests {
+            site,
+            range,
+            query,
+            sort,
+            limit,
+        } => crate::insights::list_requests(state, &site, range, query, sort, limit).await,
+        Request::GetInsightsRequest {
+            site,
+            request_id,
+            ts_ms,
+        } => crate::insights::get_request(state, &site, &request_id, ts_ms).await,
+        Request::DismissInsightsIssue {
+            site,
+            key,
+            dismissed,
+        } => crate::insights::dismiss(state, &site, &key, dismissed).await,
+        Request::ClearInsights { site } => crate::insights::clear(state, &site).await,
         Request::ListMails => Response::Mails {
             mails: state.mail_store.list().await,
         },
@@ -454,21 +612,37 @@ async fn dispatch(req: Request, state: &DaemonState) -> Response {
             },
             Ok(None) => Response::Error {
                 code: ErrorCode::NotFound,
-                message: format!("no captured mail with id {id}"),
+                message: tr!(state.lang(), "daemon-ipc-mail-not-found", id = id.as_str()),
             },
-            Err(e) => internal(format!("mail read failed: {e}")),
+            Err(e) => internal(tr!(
+                state.lang(),
+                "daemon-ipc-mail-read-failed",
+                error = e.to_string()
+            )),
         },
         Request::ClearMails => match state.mail_store.clear().await {
             Ok(()) => Response::Ok,
-            Err(e) => internal(format!("mail clear failed: {e}")),
+            Err(e) => internal(tr!(
+                state.lang(),
+                "daemon-ipc-mail-clear-failed",
+                error = e.to_string()
+            )),
         },
         Request::DeleteMails { ids } => match state.mail_store.delete_many(&ids).await {
             Ok(()) => Response::Ok,
-            Err(e) => internal(format!("mail delete failed: {e}")),
+            Err(e) => internal(tr!(
+                state.lang(),
+                "daemon-ipc-mail-delete-failed",
+                error = e.to_string()
+            )),
         },
         Request::MarkMailsRead { ids } => match state.mail_store.mark_read(&ids).await {
             Ok(()) => Response::Ok,
-            Err(e) => internal(format!("mail mark-read failed: {e}")),
+            Err(e) => internal(tr!(
+                state.lang(),
+                "daemon-ipc-mail-mark-read-failed",
+                error = e.to_string()
+            )),
         },
         Request::SetMailPort { port } => set_mail_port(port, state).await,
         Request::SetFallbackPorts { http, https } => set_fallback_ports(http, https, state).await,
@@ -476,6 +650,13 @@ async fn dispatch(req: Request, state: &DaemonState) -> Response {
         Request::SetMailEnabled { enabled } => set_mail_enabled(enabled, state).await,
         Request::SetSymlinkProtection { enabled } => set_symlink_protection(enabled, state).await,
         Request::SetMcpEnabled { enabled } => set_mcp_enabled(enabled, state).await,
+        Request::SetLanguage { language } => set_language(language, state).await,
+        Request::OpenAdminer { service, database } => {
+            crate::web_tools::open_adminer(&service, database.as_deref(), state).await
+        }
+        Request::SetWebToolDomain { tool, domain } => {
+            crate::web_tools::set_domain(&tool, &domain, state).await
+        }
         Request::GetNetworkSettings => crate::network::get_settings(state).await,
         Request::SetNetworkSettings {
             mode,
@@ -485,11 +666,21 @@ async fn dispatch(req: Request, state: &DaemonState) -> Response {
         } => crate::network::set_settings(state, mode, http_proxy, https_proxy, no_proxy).await,
         Request::TestNetwork => crate::network::test_network(state).await,
         Request::SetLanEnabled { enabled } => set_lan_enabled(enabled, state).await,
+        Request::SetSiteLan { .. } => crate::lan_sites::set_site_lan(req, state).await,
+        Request::ListLanSites => crate::lan_sites::list(state).await,
+        Request::SetTld { tld, stage } => crate::tld_change::set_tld(&tld, stage, state).await,
         Request::MintRemoteSetupCode => mint_remote_setup_code(state).await,
         Request::TrustBrowsers { uninstall } => trust_browsers(uninstall, state).await,
         Request::ListTools => Response::Tools {
             tools: list_tools_with_external(state).await,
         },
+        Request::CheckToolUpdates => {
+            let dl = crate::network::downloader(state).await;
+            crate::tool_updates::poll_and_refresh(state, &dl).await;
+            Response::Tools {
+                tools: list_tools_with_external(state).await,
+            }
+        }
         Request::InstallTool { tool } => install_tool(&tool, state).await,
         Request::InstallNode { version } => install_node(&version, state).await,
         Request::SetNodeVersion { version, site } => {
@@ -557,10 +748,17 @@ async fn dispatch(req: Request, state: &DaemonState) -> Response {
             crate::tunnel::providers::set_default(state, provider).await
         }
         Request::ProjectConfigDraft { path } => crate::project_file::draft(&path, state).await,
+        Request::MigrationPreview { path, tool } => {
+            crate::migration::preview(&path, tool, state).await
+        }
+        Request::MigrationCandidates { root } => {
+            crate::migration::candidates(root.as_deref(), state).await
+        }
+        Request::MigrationPlan { tool } => crate::migration::plan(tool, state).await,
         Request::ExportProjectConfig { site } => crate::project_file::export(&site, state).await,
         _ => Response::Error {
             code: ErrorCode::Internal,
-            message: "unsupported request".into(),
+            message: tr!(state.lang(), "daemon-ipc-unsupported-request"),
         },
     }
 }
@@ -710,7 +908,13 @@ async fn available_php_with(
             .await
         {
             Ok(body) => body,
-            Err(e) => return internal(format!("couldn't load the PHP listing: {e}")),
+            Err(e) => {
+                return internal(tr!(
+                    state.lang(),
+                    "daemon-ipc-php-listing-failed",
+                    error = e.to_string()
+                ))
+            }
         };
     let legacy =
         crate::php_install::fetch_verified_listing(dl, public_key, yerd_php::Channel::Legacy)
@@ -733,7 +937,8 @@ async fn available_php_with(
 /// when no tool is installed or PATH is already wired; `None` when
 /// undeterminable (non-Unix, or `$HOME` unset). Computed on demand from the
 /// `Diagnose` handler, not on the per-poll status path. The cover/pcov shims
-/// alone don't count - the gate is an actual installed dev tool.
+/// alone don't count - the gate is an actual installed dev tool with at least
+/// one command (the Laravel CLI has none).
 async fn path_needs_setup(state: &DaemonState) -> Option<bool> {
     #[cfg(not(unix))]
     {
@@ -747,7 +952,7 @@ async fn path_needs_setup(state: &DaemonState) -> Option<bool> {
         let node_default = state.config.lock().await.node.default.clone();
         let any_tool = crate::tools::list_status(&state.dirs, node_default.as_deref())
             .iter()
-            .any(|t| t.installed);
+            .any(|t| t.installed && !t.binaries.is_empty());
         if !any_tool {
             return Some(false);
         }
@@ -836,7 +1041,7 @@ fn domain_shadows(
 /// `domain_shadows` sees a consistent (config, router) pair rather than one from
 /// either side of a concurrent mutation.
 #[allow(clippy::too_many_lines)]
-async fn build_status_report(state: &DaemonState) -> yerd_ipc::StatusReport {
+pub(crate) async fn build_status_report(state: &DaemonState) -> yerd_ipc::StatusReport {
     use yerd_platform::SystemMetrics;
 
     let (
@@ -964,15 +1169,19 @@ async fn build_status_report(state: &DaemonState) -> yerd_ipc::StatusReport {
 
     let tld_probe = tld.clone();
     let dns_addr = state.dns_addr;
-    let resolver_installed = tokio::task::spawn_blocking(move || {
-        use yerd_platform::ResolverInstaller;
-        yerd_platform::ActiveResolverInstaller::new()
-            .is_installed(&tld_probe, dns_addr)
+    let resolver = Arc::clone(&state.resolver);
+    let (resolver_installed, resolver_points_to) = tokio::task::spawn_blocking(move || {
+        let installed = resolver.is_installed(&tld_probe, dns_addr).ok();
+        let points_to = resolver
+            .resolver_target(&tld_probe)
             .ok()
+            .flatten()
+            .filter(|target| *target != dns_addr)
+            .map(|target| target.to_string());
+        (installed, points_to)
     })
     .await
-    .ok()
-    .flatten();
+    .unwrap_or((None, None));
 
     let (
         port_redirect,
@@ -1006,6 +1215,11 @@ async fn build_status_report(state: &DaemonState) -> yerd_ipc::StatusReport {
 
     let (mail_count, mail_unread) = state.mail_store.counts().await;
     let shared_sites = crate::tunnel::shared_site_count(state).await;
+    let services = crate::services::service_statuses(state).await;
+    let service_updates = services
+        .iter()
+        .filter(|s| s.update_available.is_some())
+        .count();
 
     yerd_ipc::StatusReport {
         daemon_pid: std::process::id(),
@@ -1023,6 +1237,7 @@ async fn build_status_report(state: &DaemonState) -> yerd_ipc::StatusReport {
             browser_trust,
         },
         resolver_installed,
+        resolver_points_to,
         port_redirect,
         foreign_web_listener,
         port_redirect_targets,
@@ -1031,13 +1246,21 @@ async fn build_status_report(state: &DaemonState) -> yerd_ipc::StatusReport {
         node_updates: state
             .node_update_count
             .load(std::sync::atomic::Ordering::Relaxed),
+        tool_updates: u32::try_from(state.tool_update_ids.read().await.len()).unwrap_or(u32::MAX),
+        service_updates: u32::try_from(service_updates).unwrap_or(u32::MAX),
+        tools_checked_at: Some(
+            state
+                .tools_checked_at
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+        .filter(|v| *v > 0),
         resolver_backup,
         default_php,
         php,
         sites,
         load_avg,
         daemon_version: env!("CARGO_PKG_VERSION").to_string(),
-        services: crate::services::service_statuses(state).await,
+        services,
         mail: Some(yerd_ipc::MailStatus {
             enabled: mail_enabled,
             port: mail_port,
@@ -1055,6 +1278,7 @@ async fn build_status_report(state: &DaemonState) -> yerd_ipc::StatusReport {
         lan_enabled,
         lan_ip,
         lan_setup_bound,
+        language: Some(state.lang()),
     }
 }
 
@@ -1132,12 +1356,21 @@ async fn run_doctor_fix(state: &DaemonState) -> Response {
                     Ok(_) => yerd_ipc::FixResult {
                         code: yerd_ipc::DiagnosisCode::FpmPoolFailed,
                         ok: true,
-                        message: format!("restarted PHP {v} FPM pool"),
+                        message: tr!(
+                            state.lang(),
+                            "daemon-ipc-doctor-fpm-restarted",
+                            version = v.to_string()
+                        ),
                     },
                     Err(e) => yerd_ipc::FixResult {
                         code: yerd_ipc::DiagnosisCode::FpmPoolFailed,
                         ok: false,
-                        message: format!("failed to restart PHP {v}: {e}"),
+                        message: tr!(
+                            state.lang(),
+                            "daemon-ipc-doctor-fpm-restart-failed",
+                            version = v.to_string(),
+                            error = e.to_string()
+                        ),
                     },
                 });
             }
@@ -1147,12 +1380,35 @@ async fn run_doctor_fix(state: &DaemonState) -> Response {
                     code: yerd_ipc::DiagnosisCode::PhpCaNotTrusted,
                     ok: rebuilt,
                     message: if rebuilt {
-                        "rebuilt the PHP CA bundle".to_owned()
+                        tr!(state.lang(), "daemon-ipc-doctor-ca-rebuilt")
                     } else {
-                        "could not rebuild the PHP CA bundle; see the daemon logs for details"
-                            .to_owned()
+                        tr!(state.lang(), "daemon-ipc-doctor-ca-rebuild-failed")
                     },
                 });
+            }
+            yerd_doctor::FixAction::ClearStaleServiceEntry(id) => {
+                if let Some(ok) = crate::services::clear_stale_entry(&id, state).await {
+                    let service = crate::services::registry()
+                        .get(&id)
+                        .map_or_else(|| id.clone(), |def| def.display_name().to_owned());
+                    performed.push(yerd_ipc::FixResult {
+                        code: yerd_ipc::DiagnosisCode::StaleServiceEntry,
+                        ok,
+                        message: if ok {
+                            tr!(
+                                state.lang(),
+                                "daemon-ipc-doctor-service-entry-cleared",
+                                service = service
+                            )
+                        } else {
+                            tr!(
+                                state.lang(),
+                                "daemon-ipc-doctor-service-entry-clear-failed",
+                                service = service
+                            )
+                        },
+                    });
+                }
             }
             other => {
                 tracing::warn!(?other, "unhandled doctor auto-fix action");
@@ -1162,20 +1418,26 @@ async fn run_doctor_fix(state: &DaemonState) -> Response {
 
     let after = build_status_report(state).await;
     let outbound = crate::network::doctor_probe(state).await;
-    let manual = yerd_doctor::diagnose(
+    let tld_probe = crate::tld_change::doctor_probe(state, &after).await;
+    let mut manual = yerd_doctor::diagnose(
         &after,
         path_needs_setup(state).await,
         &crate::services::local_override_files(&state.dirs),
         Some(&outbound),
-    )
-    .into_iter()
-    .filter(|d| {
-        matches!(
-            d.severity,
-            yerd_ipc::Severity::Warn | yerd_ipc::Severity::Fail
-        )
-    })
-    .collect();
+    );
+    crate::tld_change::merge_doctor_findings(
+        &mut manual,
+        yerd_doctor::tld_findings(&after, &tld_probe),
+    );
+    let manual = manual
+        .into_iter()
+        .filter(|d| {
+            matches!(
+                d.severity,
+                yerd_ipc::Severity::Warn | yerd_ipc::Severity::Fail
+            )
+        })
+        .collect();
 
     Response::DoctorFix {
         report: yerd_ipc::FixReport { performed, manual },
@@ -1208,87 +1470,35 @@ async fn update_php(version: Option<yerd_core::PhpVersion>, state: &DaemonState)
             }
         }
     };
-    let targets: Vec<yerd_core::PhpVersion> = match version {
-        Some(v) => {
-            if crate::php_install::installed_patch(&state.dirs, v).is_none() {
-                return Response::Error {
-                    code: ErrorCode::NotFound,
-                    message: format!("PHP {v} is not installed - run `yerd install php {v}`"),
-                };
-            }
-            vec![v]
-        }
-        None => crate::php_updates::installed_minors(state),
+    let targets = match update_targets(version, state) {
+        Ok(t) => t,
+        Err(resp) => return resp,
     };
-    let key = yerd_update::PHP_LISTING_PUBLIC_KEY;
-    let has_stable = targets.iter().any(|v| !v.is_legacy());
-    let has_legacy = targets.iter().any(|v| v.is_legacy());
-    let stable = if has_stable {
-        match crate::php_install::fetch_verified_listing(&dl, key, yerd_php::Channel::Stable).await
-        {
-            Ok(body) => Some(body),
-            Err(e) => return internal(format!("listing fetch/verify failed: {e}")),
-        }
-    } else {
-        None
+    let (stable, legacy) = match fetch_update_listings(&dl, &targets, state).await {
+        Ok(listings) => listings,
+        Err(resp) => return resp,
     };
-    let legacy = if has_legacy {
-        crate::php_install::fetch_verified_listing(&dl, key, yerd_php::Channel::Legacy)
-            .await
-            .ok()
-    } else {
-        None
+    let ctx = PhpUpdateCtx {
+        state,
+        dl: &dl,
+        os,
+        arch,
+        explicit: version.is_some(),
+        stable: stable.as_deref(),
+        legacy: legacy.as_deref(),
     };
     let _guard = state.php_mutate.lock().await;
     let mut updated: Vec<yerd_core::PhpVersion> = Vec::new();
     let mut pending_error: Option<yerd_php::PhpError> = None;
     for minor in targets {
-        let Some(installed) = crate::php_install::installed_patch(&state.dirs, minor) else {
-            continue;
-        };
-        let installed_rev = crate::php_install::installed_revision(&state.dirs, minor);
-        let channel = yerd_php::Channel::of(minor);
-        let listing = match channel {
-            yerd_php::Channel::Stable => stable.as_deref().unwrap_or_default(),
-            yerd_php::Channel::Legacy => match legacy.as_deref() {
-                Some(body) => body,
-                None if version.is_some() => {
-                    return internal(
-                        "couldn't load the legacy PHP listing; try again later".to_owned(),
-                    )
-                }
-                None => continue,
-            },
-        };
-        let artifact = match yerd_php::resolve_from_listing(listing, minor, os, arch, channel) {
-            Ok(a) => a,
-            Err(yerd_php::PhpError::VersionUnavailable { .. }) if version.is_none() => continue,
-            Err(e) => {
+        match update_one_php(&ctx, minor).await {
+            PhpUpdateStep::Skip => {}
+            PhpUpdateStep::Updated => updated.push(minor),
+            PhpUpdateStep::Failed(e) => {
                 pending_error = Some(e);
                 break;
             }
-        };
-        if yerd_php::is_newer_build(
-            &installed,
-            installed_rev,
-            &artifact.full_version,
-            artifact.revision,
-        ) {
-            if let Err(e) = crate::php_install::install(
-                minor,
-                &state.dirs,
-                &dl,
-                yerd_update::PHP_LISTING_PUBLIC_KEY,
-                None,
-            )
-            .await
-            {
-                tracing::error!(version = %minor, error = %e, "PHP update failed");
-                pending_error = Some(e);
-                break;
-            }
-            tracing::info!(version = %minor, from = %installed, to = %artifact.full_version, "updated PHP");
-            updated.push(minor);
+            PhpUpdateStep::Abort(resp) => return resp,
         }
     }
     restart_updated_pools(state, &updated).await;
@@ -1300,6 +1510,141 @@ async fn update_php(version: Option<yerd_core::PhpVersion>, state: &DaemonState)
         };
     }
     php_versions_response(state).await
+}
+
+/// The minors an update covers: the requested one (which must be installed) or
+/// every installed minor.
+fn update_targets(
+    version: Option<yerd_core::PhpVersion>,
+    state: &DaemonState,
+) -> Result<Vec<yerd_core::PhpVersion>, Response> {
+    let Some(v) = version else {
+        return Ok(crate::php_updates::installed_minors(state));
+    };
+    if crate::php_install::installed_patch(&state.dirs, v).is_none() {
+        return Err(Response::Error {
+            code: ErrorCode::NotFound,
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-php-not-installed-run-install",
+                version = v.to_string()
+            ),
+        });
+    }
+    Ok(vec![v])
+}
+
+/// Fetches the stable and legacy listings the targets need. A stable listing
+/// failure is fatal; a legacy one is left as `None` for the caller to judge.
+async fn fetch_update_listings(
+    dl: &dyn yerd_php::Downloader,
+    targets: &[yerd_core::PhpVersion],
+    state: &DaemonState,
+) -> Result<(Option<String>, Option<String>), Response> {
+    let key = yerd_update::PHP_LISTING_PUBLIC_KEY;
+    let has_stable = targets.iter().any(|v| !v.is_legacy());
+    let has_legacy = targets.iter().any(|v| v.is_legacy());
+    let stable = if has_stable {
+        match crate::php_install::fetch_verified_listing(dl, key, yerd_php::Channel::Stable).await {
+            Ok(body) => Some(body),
+            Err(e) => {
+                return Err(internal(tr!(
+                    state.lang(),
+                    "daemon-ipc-php-listing-verify-failed",
+                    error = e.to_string()
+                )))
+            }
+        }
+    } else {
+        None
+    };
+    let legacy = if has_legacy {
+        crate::php_install::fetch_verified_listing(dl, key, yerd_php::Channel::Legacy)
+            .await
+            .ok()
+    } else {
+        None
+    };
+    Ok((stable, legacy))
+}
+
+struct PhpUpdateCtx<'a> {
+    state: &'a DaemonState,
+    dl: &'a dyn yerd_php::Downloader,
+    os: yerd_php::Os,
+    arch: yerd_php::Arch,
+    explicit: bool,
+    stable: Option<&'a str>,
+    legacy: Option<&'a str>,
+}
+
+enum PhpUpdateStep {
+    Skip,
+    Updated,
+    Failed(yerd_php::PhpError),
+    Abort(Response),
+}
+
+/// The listing for `channel`, `Ok(None)` when a missing legacy listing should
+/// skip the minor, or an error response when an explicit update needs it.
+fn update_listing<'a>(
+    ctx: &PhpUpdateCtx<'a>,
+    channel: yerd_php::Channel,
+) -> Result<Option<&'a str>, Response> {
+    match channel {
+        yerd_php::Channel::Stable => Ok(Some(ctx.stable.unwrap_or_default())),
+        yerd_php::Channel::Legacy => match ctx.legacy {
+            Some(body) => Ok(Some(body)),
+            None if ctx.explicit => Err(internal(tr!(
+                ctx.state.lang(),
+                "daemon-ipc-php-legacy-listing-failed"
+            ))),
+            None => Ok(None),
+        },
+    }
+}
+
+async fn update_one_php(ctx: &PhpUpdateCtx<'_>, minor: yerd_core::PhpVersion) -> PhpUpdateStep {
+    let state = ctx.state;
+    let Some(installed) = crate::php_install::installed_patch(&state.dirs, minor) else {
+        return PhpUpdateStep::Skip;
+    };
+    let installed_rev = crate::php_install::installed_revision(&state.dirs, minor);
+    let channel = yerd_php::Channel::of(minor);
+    let listing = match update_listing(ctx, channel) {
+        Ok(Some(body)) => body,
+        Ok(None) => return PhpUpdateStep::Skip,
+        Err(resp) => return PhpUpdateStep::Abort(resp),
+    };
+    let artifact = match yerd_php::resolve_from_listing(listing, minor, ctx.os, ctx.arch, channel) {
+        Ok(a) => a,
+        Err(yerd_php::PhpError::VersionUnavailable { .. }) if !ctx.explicit => {
+            return PhpUpdateStep::Skip
+        }
+        Err(e) => return PhpUpdateStep::Failed(e),
+    };
+    if !yerd_php::is_newer_build(
+        &installed,
+        installed_rev,
+        &artifact.full_version,
+        artifact.revision,
+    ) {
+        return PhpUpdateStep::Skip;
+    }
+    if let Err(e) = crate::php_install::install(
+        minor,
+        &state.dirs,
+        ctx.dl,
+        yerd_update::PHP_LISTING_PUBLIC_KEY,
+        None,
+    )
+    .await
+    {
+        tracing::error!(version = %minor, error = %e, "PHP update failed");
+        return PhpUpdateStep::Failed(e);
+    }
+    tracing::info!(version = %minor, from = %installed, to = %artifact.full_version, "updated PHP");
+    PhpUpdateStep::Updated
 }
 
 /// Restart the FPM pool of each just-updated minor that has a **started** pool
@@ -1362,15 +1707,18 @@ fn pools_needing_restart(
 /// carry the explicit `confirm_legacy` opt-in. Defence-in-depth behind the CLI
 /// `--legacy` flag / GUI confirmation checkbox: the daemon never installs a
 /// legacy version "by accident". `None` means the install may proceed.
-fn legacy_install_gate(version: yerd_core::PhpVersion, confirm_legacy: bool) -> Option<Response> {
+fn legacy_install_gate(
+    lang: yerd_core::Language,
+    version: yerd_core::PhpVersion,
+    confirm_legacy: bool,
+) -> Option<Response> {
     if version.is_legacy() && !confirm_legacy {
         return Some(Response::Error {
             code: ErrorCode::LegacyRestricted,
-            message: format!(
-                "PHP {version} is an out-of-support legacy version. Re-run with explicit \
-                 confirmation (CLI `--legacy`, or tick the confirmation box in the GUI). \
-                 Legacy versions get no security support, no code coverage (phpcover), and \
-                 no yerd-dumps, and cannot be set as the default."
+            message: tr!(
+                lang,
+                "daemon-ipc-php-legacy-needs-confirm",
+                version = version.to_string()
             ),
         });
     }
@@ -1394,7 +1742,7 @@ pub(crate) async fn install_php_with(
     state: &DaemonState,
     dl: &dyn yerd_php::Downloader,
 ) -> Response {
-    if let Some(rejection) = legacy_install_gate(version, confirm_legacy) {
+    if let Some(rejection) = legacy_install_gate(state.lang(), version, confirm_legacy) {
         return rejection;
     }
     let _guard = state.php_mutate.lock().await;
@@ -1454,7 +1802,7 @@ pub(crate) async fn install_php_streamed(
     confirm_legacy: bool,
     state: Arc<DaemonState>,
 ) -> Response {
-    if let Some(rejection) = legacy_install_gate(version, confirm_legacy) {
+    if let Some(rejection) = legacy_install_gate(state.lang(), version, confirm_legacy) {
         return rejection;
     }
     let (job_id, mut cancel) = state.jobs.create().await;
@@ -1489,7 +1837,7 @@ pub(crate) async fn install_php_streamed(
             }
         };
         let result = tokio::select! {
-            r = crate::php_install::install(version, &state.dirs, &dl, yerd_update::PHP_LISTING_PUBLIC_KEY, Some(&tx)) => Some(r),
+            r = crate::php_install::install(version, &state.dirs, &dl, yerd_update::PHP_LISTING_PUBLIC_KEY, Some((&tx, state.lang()))) => Some(r),
             _ = cancel.changed() => None,
         };
 
@@ -1537,6 +1885,9 @@ pub(crate) async fn install_php_streamed(
 /// under the config lock, so two concurrent first-installs can't both win.
 /// Best-effort (the install already succeeded) and does NOT reconcile shims -
 /// the caller's `refresh_pcov_and_shims` reconciles against the updated default.
+/// A web tool runs on the default PHP version, so once the config lock is
+/// released the web tool route is refreshed to carry the adopted version, and
+/// the site watcher is woken to rebuild the router so unpinned sites follow it.
 async fn adopt_default_if_unset(version: yerd_core::PhpVersion, state: &DaemonState) {
     if version.is_legacy() {
         return;
@@ -1559,6 +1910,9 @@ async fn adopt_default_if_unset(version: yerd_core::PhpVersion, state: &DaemonSt
         return;
     }
     *cfg_guard = new;
+    drop(cfg_guard);
+    crate::web_tools::refresh(state).await;
+    state.watch_dirty.notify_one();
     tracing::info!(version = %version, "adopted first installed PHP as the default");
 }
 
@@ -1589,9 +1943,60 @@ async fn refresh_php_binaries(state: &DaemonState) {
 /// Absolute path to the `yerd` CLI binary, assumed a sibling of the running
 /// `yerdd` (mirrors `yerd`'s own `elevate::sibling_binaries`). This is the target
 /// the cover shims (`phpcover`/`php<ver>cover`) symlink to.
+///
+/// `YERD_CLI` overrides it for a package manager that installs each version in a
+/// new directory, where a link to the sibling breaks when that version goes.
+///
+/// An override that isn't an existing absolute `yerd` is ignored with a warning,
+/// so a typo or a profile that doesn't hold yerd can't leave every shim dangling.
 fn yerd_sibling() -> Option<std::path::PathBuf> {
-    let exe = yerd_platform::install_mode::current_exe().ok()?;
-    Some(exe.parent()?.join("yerd"))
+    let override_path =
+        match checked_override(std::env::var_os("YERD_CLI"), std::path::Path::is_file) {
+            Ok(path) => path,
+            Err(why) => {
+                tracing::warn!("{why}; linking shims to the `yerd` beside `yerdd` instead");
+                None
+            }
+        };
+    cli_path(
+        override_path.map(Into::into),
+        yerd_platform::install_mode::current_exe().ok().as_deref(),
+    )
+}
+
+/// Pure: the `YERD_CLI` value to use, `Ok(None)` when it is unset or empty, or
+/// why it was rejected: not absolute, not named `yerd`, or not an existing file
+/// (as `is_file` reports).
+fn checked_override(
+    raw: Option<std::ffi::OsString>,
+    is_file: impl Fn(&std::path::Path) -> bool,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let Some(raw) = raw.filter(|raw| !raw.is_empty()) else {
+        return Ok(None);
+    };
+    let path = std::path::PathBuf::from(raw);
+    if !path.is_absolute() || !path.file_name().is_some_and(|name| name == "yerd") {
+        return Err(format!(
+            "YERD_CLI={} is not an absolute path to a binary named `yerd`",
+            path.display()
+        ));
+    }
+    if !is_file(&path) {
+        return Err(format!("YERD_CLI={} does not exist", path.display()));
+    }
+    Ok(Some(path))
+}
+
+/// Pure: an absolute `override_path` named `yerd`, else the `yerd` beside
+/// `daemon_exe`. The name is required because it marks a shim as Yerd's own.
+fn cli_path(
+    override_path: Option<std::ffi::OsString>,
+    daemon_exe: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    override_path
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute() && path.file_name().is_some_and(|name| name == "yerd"))
+        .or_else(|| Some(daemon_exe?.parent()?.join("yerd")))
 }
 
 /// Reconcile the managed PHP shims (`php`/`php<ver>`/`phpcover`/`php<ver>cover`),
@@ -1664,11 +2069,19 @@ async fn trust_browsers(uninstall: bool, state: &DaemonState) -> Response {
         },
         Ok(Err(e)) => Response::Error {
             code: yerd_ipc::ErrorCode::Internal,
-            message: format!("browser NSS trust failed: {e}"),
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-nss-trust-failed",
+                error = e.to_string()
+            ),
         },
         Err(e) => Response::Error {
             code: yerd_ipc::ErrorCode::Internal,
-            message: format!("browser NSS trust task panicked: {e}"),
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-nss-trust-panicked",
+                error = e.to_string()
+            ),
         },
     }
 }
@@ -1778,20 +2191,27 @@ pub(crate) async fn reconcile_client_shims_now(state: &DaemonState) {
 /// installed. Skips the (login-shell) PATH resolution entirely when no remaining
 /// tool could be tagged. `cloudflared` is tagged from the tunnel resolution
 /// instead, which searches the daemon's own `PATH` too, so it is still detected
-/// when the login-shell `PATH` cannot be resolved.
+/// when the login-shell `PATH` cannot be resolved. rustup has no marker: it is
+/// looked for in `~/.cargo/bin` first, and the login-shell `PATH` is resolved
+/// for it only when it isn't there. A usable one is reported as installed with
+/// its `cargo`/`rustc` versions, see [`crate::tools::rustup`]. A `go` found on
+/// `PATH` is probed with `go version`: its path and version are reported either
+/// way, but it is tagged `external` only at Go 1.27 or newer, see
+/// [`crate::tools::go`].
+/// Update availability is filled after detection, so rustup is compared once
+/// it is detected. Adminer's row also carries its web tool domain and any site
+/// or proxy shadowing it, installed or not.
 async fn list_tools_with_external(state: &DaemonState) -> Vec<yerd_ipc::ToolStatus> {
+    let generation = crate::tool_updates::generation(state);
     let node_default = state.config.lock().await.node.default.clone();
     let mut tools = crate::tools::list_status(&state.dirs, node_default.as_deref());
-    crate::tool_updates::fill_update_available(state, &mut tools).await;
     let taggable = |t: &yerd_ipc::ToolStatus| {
         !t.installed
             && crate::tools::Tool::parse(&t.id).is_some_and(crate::tools::Tool::accepts_external)
     };
-    if !tools.iter().any(taggable) {
-        return tools;
-    }
-
-    // 1. Check user-configured custom paths first
+    let data_bin = crate::tools::bin_dir(&state.dirs);
+    let data_root = &state.dirs.data;
+    // Check user-configured custom paths before spawning a login shell.
     for t in &mut tools {
         if !taggable(t) {
             continue;
@@ -1799,42 +2219,37 @@ async fn list_tools_with_external(state: &DaemonState) -> Vec<yerd_ipc::ToolStat
         if let Some(tool) = crate::tools::Tool::parse(&t.id) {
             if let Some(custom) = crate::tools::custom_path(&state.dirs, tool) {
                 if custom.is_file() {
-                    let version = crate::tools::external::probe_external_version(tool, &custom).await;
+                    let version =
+                        crate::tools::external::probe_external_version(tool, &custom).await;
                     t.external = true;
                     t.external_path = Some(custom.display().to_string());
-                    t.version = version;
+                    t.external_version = version;
                 }
             }
         }
     }
-
-    if !tools.iter().any(|t| taggable(t) && !t.external) {
-        return tools;
-    }
-
-    let Some(dirs) = crate::tools::external::resolve_user_path().await else {
-        return tools;
-    let needs_user_path = tools
-        .iter()
-        .any(|t| taggable(t) && t.id != crate::tools::Tool::Cloudflared.id());
+    let home = crate::tools::rustup::user_home();
+    let rustup_in_home = crate::tools::rustup::locate(home.as_deref(), None, &data_bin, data_root);
+    let needs_user_path = rustup_in_home.is_none()
+        || tools
+            .iter()
+            .any(|t| taggable(t) && !t.external && t.id != crate::tools::Tool::Cloudflared.id());
     let dirs = if needs_user_path {
         crate::tools::external::resolve_user_path().await
     } else {
         None
     };
-    let data_bin = crate::tools::bin_dir(&state.dirs);
-    let data_root = &state.dirs.data;
+    let mut rustup_versions = None;
+    if let Some(rustup) = rustup_in_home
+        .or_else(|| crate::tools::rustup::locate(None, dirs.as_deref(), &data_bin, data_root))
+    {
+        let versions = crate::tools::rustup::probe(&rustup, home.as_deref()).await;
+        crate::tools::rustup::apply_detection(&mut tools, Some(&versions));
+        rustup_versions = Some(versions);
+    }
     for t in &mut tools {
         if !taggable(t) || t.external {
             continue;
-        }
-        if let Some(tool) = crate::tools::Tool::parse(&t.id) {
-            if let Some(found) = crate::tools::external::external_tool(&dirs, tool, &data_bin, data_root) {
-                let version = crate::tools::external::probe_external_version(tool, &found).await;
-                t.external = true;
-                t.external_path = Some(found.display().to_string());
-                t.version = version;
-            }
         }
         let Some(tool) = crate::tools::Tool::parse(&t.id) else {
             continue;
@@ -1846,9 +2261,22 @@ async fn list_tools_with_external(state: &DaemonState) -> Vec<yerd_ipc::ToolStat
         } else {
             continue;
         };
+        if let (crate::tools::Tool::Go, Some(path)) = (tool, &found) {
+            crate::tools::go::tag_external(t, path, dirs.as_deref()).await;
+            continue;
+        }
         t.external = found.is_some();
         t.external_path = found.map(|p| p.display().to_string());
     }
+    crate::tool_updates::fill_update_available(state, &mut tools).await;
+    crate::tool_updates::drop_pinned_rustup_update(&mut tools, rustup_versions.as_ref());
+    if let Some(t) = tools
+        .iter_mut()
+        .find(|t| t.id == crate::tools::Tool::Adminer.id())
+    {
+        t.web_tool = Some(crate::web_tools::adminer_status(state).await);
+    }
+    crate::tool_updates::publish_if_current(state, &tools, generation).await;
     tools
 }
 
@@ -1903,7 +2331,11 @@ async fn install_tool(tool: &str, state: &DaemonState) -> Response {
     let Some(t) = crate::tools::Tool::parse(tool) else {
         return Response::Error {
             code: ErrorCode::NotFound,
-            message: format!("unknown tool {tool:?}"),
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-unknown-tool",
+                tool = format!("{tool:?}")
+            ),
         };
     };
     let dl = crate::network::downloader(state).await;
@@ -1911,7 +2343,9 @@ async fn install_tool(tool: &str, state: &DaemonState) -> Response {
     install_tool_with(t, state, &dl).await
 }
 
-/// Injectable core of [`install_tool`]. The caller holds `tool_mutate`.
+/// Injectable core of [`install_tool`]. The caller holds `tool_mutate`, so the
+/// rustup update-or-install decision made inside [`crate::tools::install`]
+/// can't race another install.
 async fn install_tool_with(
     t: crate::tools::Tool,
     state: &DaemonState,
@@ -1919,11 +2353,11 @@ async fn install_tool_with(
 ) -> Response {
     let previous = node_default_before_install(t, state).await;
     let proxy_env = crate::network::child_env_plan(state).await;
-    match crate::tools::install(t, &state.dirs, dl, &proxy_env, None).await {
+    match crate::tools::install(t, &state.dirs, dl, &proxy_env, state.lang(), None).await {
         Ok(()) => finish_tool_install(t, state, dl, previous).await,
         Err(e) => Response::Error {
             code: tool_error_code(&e),
-            message: e.to_string(),
+            message: e.localized(state.lang()),
         },
     }
 }
@@ -1940,13 +2374,17 @@ async fn node_default_before_install(t: crate::tools::Tool, state: &DaemonState)
 /// Follow-up after a successful tool install, shared by the blocking and
 /// streamed paths. For Node, a configured default is kept; otherwise the
 /// previous effective default (a legacy pointer) is persisted when it still
-/// resolves, and otherwise the newly installed release becomes it.
+/// resolves, and otherwise the newly installed release becomes it. For Adminer
+/// the web tool files are written and the route refreshed; if the files can't
+/// be written the install reports an error (the download stays, so a retry
+/// only rewrites them).
 async fn finish_tool_install(
     t: crate::tools::Tool,
     state: &DaemonState,
     dl: &dyn yerd_php::Downloader,
     previous: Option<String>,
 ) -> Response {
+    crate::tool_updates::forget(state, t.id()).await;
     if t == crate::tools::Tool::Node {
         crate::node_updates::poll_and_refresh(state, dl).await;
         let configured = state.config.lock().await.node.default.is_some();
@@ -1965,6 +2403,13 @@ async fn finish_tool_install(
     if t == crate::tools::Tool::Cloudflared {
         crate::tunnel::refresh_cloudflared_cache_after_install(state).await;
     }
+    if t == crate::tools::Tool::Adminer {
+        let written = crate::web_tools::write_files(&state.dirs);
+        crate::web_tools::refresh(state).await;
+        if !written {
+            return internal(tr!(state.lang(), "daemon-adminer-files-failed"));
+        }
+    }
     reconcile_tool_shims_now(state).await;
     Response::Ok
 }
@@ -1976,7 +2421,11 @@ pub(crate) async fn install_tool_streamed(tool: String, state: Arc<DaemonState>)
     let Some(t) = crate::tools::Tool::parse(&tool) else {
         return Response::Error {
             code: ErrorCode::NotFound,
-            message: format!("unknown tool {tool:?}"),
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-unknown-tool",
+                tool = format!("{tool:?}")
+            ),
         };
     };
     let (job_id, mut cancel) = state.jobs.create().await;
@@ -2002,7 +2451,7 @@ pub(crate) async fn install_tool_streamed(tool: String, state: Arc<DaemonState>)
         let previous = node_default_before_install(t, &state).await;
         let proxy_env = crate::network::child_env_plan(&state).await;
         let result = tokio::select! {
-            r = crate::tools::install(t, &state.dirs, &dl, &proxy_env, Some(&tx)) => Some(r),
+            r = crate::tools::install(t, &state.dirs, &dl, &proxy_env, state.lang(), Some(&tx)) => Some(r),
             _ = cancel.changed() => None,
         };
         drop(tx);
@@ -2027,7 +2476,11 @@ pub(crate) async fn install_tool_streamed(tool: String, state: Arc<DaemonState>)
             Some(Err(e)) => {
                 state
                     .jobs
-                    .finish(&id, yerd_ipc::JobState::Failed, Some(e.to_string()))
+                    .finish(
+                        &id,
+                        yerd_ipc::JobState::Failed,
+                        Some(e.localized(state.lang())),
+                    )
                     .await;
             }
             None => {
@@ -2050,14 +2503,25 @@ pub(crate) async fn install_tool_streamed(tool: String, state: Arc<DaemonState>)
 /// cache, and the guard is released before the shims are reconciled. ngrok and
 /// zrok are refused while a share of theirs exists and are removed under
 /// [`crate::tunnel::lock_for_provider_uninstall`] (`tool_mutate`, then
-/// `tunnel_manager`).
+/// `tunnel_manager`). rustup is always refused with `NotFound`: it lives in
+/// `~/.cargo` and `~/.rustup` and is removed with `rustup self uninstall`.
 pub(crate) async fn uninstall_tool(tool: &str, state: &DaemonState) -> Response {
     let Some(t) = crate::tools::Tool::parse(tool) else {
         return Response::Error {
             code: ErrorCode::NotFound,
-            message: format!("unknown tool {tool:?}"),
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-unknown-tool",
+                tool = format!("{tool:?}")
+            ),
         };
     };
+    if t == crate::tools::Tool::Rustup {
+        return Response::Error {
+            code: ErrorCode::NotFound,
+            message: tr!(state.lang(), "daemon-ipc-rustup-uninstall-refused"),
+        };
+    }
     let _mutate = state.tool_mutate.lock().await;
     let share_provider = match t {
         crate::tools::Tool::Ngrok => Some(yerd_core::tunnel_provider::TunnelProvider::Ngrok),
@@ -2081,6 +2545,8 @@ pub(crate) async fn uninstall_tool(tool: &str, state: &DaemonState) -> Response 
         let removed = crate::tools::uninstall(&state.dirs, t);
         drop(guard);
         removed
+    } else if t == crate::tools::Tool::Adminer {
+        crate::web_tools::uninstall(state).await
     } else {
         crate::tools::uninstall(&state.dirs, t)
     };
@@ -2092,16 +2558,21 @@ pub(crate) async fn uninstall_tool(tool: &str, state: &DaemonState) -> Response 
                 new.node.default = None;
                 new.node.sites.clear();
                 if let Err(e) = new.save(&state.config_path) {
-                    return internal(format!("config save failed: {e}"));
+                    return internal(tr!(
+                        state.lang(),
+                        "daemon-ipc-config-save-failed",
+                        error = e.to_string()
+                    ));
                 }
                 *guard = new;
             }
+            crate::tool_updates::forget(state, t.id()).await;
             reconcile_tool_shims_now(state).await;
             Response::Ok
         }
         Err(e) => Response::Error {
             code: tool_error_code(&e),
-            message: e.to_string(),
+            message: e.localized(state.lang()),
         },
     }
 }
@@ -2136,9 +2607,47 @@ async fn restart_php(version: yerd_core::PhpVersion, state: &DaemonState) -> Res
         Ok(_) => Response::Ok,
         Err(yerd_php::PhpError::VersionNotInstalled { version }) => Response::Error {
             code: ErrorCode::NotFound,
-            message: format!("PHP {version} is not installed"),
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-php-not-installed",
+                version = version.to_string()
+            ),
         },
-        Err(e) => internal(format!("restart of PHP {version} failed: {e}")),
+        Err(e) => internal(tr!(
+            state.lang(),
+            "daemon-ipc-php-restart-failed",
+            version = version.to_string(),
+            error = e.to_string()
+        )),
+    }
+}
+
+/// `php logs <ver>` - the tail of the version's FPM log for this daemon run. A
+/// pool that hasn't started yet has no file, which reads as no lines.
+async fn php_logs(version: yerd_core::PhpVersion, lines: u32, state: &DaemonState) -> Response {
+    let path = {
+        let mgr = state.php_manager.lock().await;
+        mgr.error_log_path(version)
+    };
+    match path {
+        Ok(path) => {
+            let count = usize::try_from(lines).unwrap_or(usize::MAX);
+            Response::PhpLogs {
+                lines: tokio::task::spawn_blocking(move || {
+                    crate::site_processes::spawn::read_tail(&path, count)
+                })
+                .await
+                .unwrap_or_default(),
+            }
+        }
+        Err(_) => Response::Error {
+            code: ErrorCode::NotFound,
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-php-not-installed",
+                version = version.to_string()
+            ),
+        },
     }
 }
 
@@ -2174,70 +2683,20 @@ async fn restart_all_php(state: &DaemonState) -> Response {
 async fn uninstall_php(version: yerd_core::PhpVersion, state: &DaemonState) -> Response {
     let installed = installed_versions(state);
     if !installed.contains(&version) {
-        let has_entry = state.config.lock().await.php.xdebug.contains_key(&version);
-        let leftovers = if has_entry {
-            Ok(true)
-        } else {
-            xdebug_files_left(&state.dirs, version)
-        };
-        return match leftovers {
-            Err(e) => internal(format!(
-                "couldn't check for leftover Xdebug files for PHP {version}: {e}; fix and retry \
-                 `yerd uninstall php {version}`"
-            )),
-            Ok(true) => match remove_xdebug_leftovers(state, version).await {
-                Ok(()) => {
-                    tracing::info!(
-                        version = %version,
-                        "PHP {version} isn't installed; removed leftover Xdebug files"
-                    );
-                    php_versions_response(state).await
-                }
-                Err(e) => internal(format!(
-                    "couldn't remove leftover Xdebug files for PHP {version}: {e}; fix and \
-                     retry `yerd uninstall php {version}`"
-                )),
-            },
-            Ok(false) => Response::Error {
-                code: ErrorCode::NotFound,
-                message: format!("PHP {version} is not installed"),
-            },
-        };
+        return uninstall_xdebug_leftovers_only(version, state).await;
     }
 
     let default = state.config.lock().await.php.default;
-    let (sites_using, total_sites) = {
-        let router = state.router.read().await;
-        let using: Vec<String> = router
-            .iter()
-            .filter(|s| s.php() == version)
-            .map(|s| s.name().to_owned())
-            .collect();
-        (using, router.iter().count())
-    };
-
-    if !sites_using.is_empty() {
-        return Response::Error {
-            code: ErrorCode::InvalidPath,
-            message: format!(
-                "PHP {version} is assigned to site(s): {} - reassign them first",
-                sites_using.join(", ")
-            ),
-        };
-    }
-    if installed.len() <= 1 && total_sites > 0 {
-        return Response::Error {
-            code: ErrorCode::InvalidPath,
-            message: format!(
-                "can't uninstall PHP {version}: it's the last installed version and sites still exist"
-            ),
-        };
-    }
-    if version == default && installed.len() > 1 {
-        return Response::Error {
-            code: ErrorCode::InvalidPath,
-            message: format!("PHP {version} is the default - set another version as default first"),
-        };
+    let (sites_using, total_sites) = php_sites_using(state, version).await;
+    if let Some(blocked) = uninstall_php_blocker(
+        state,
+        version,
+        default,
+        installed.len(),
+        &sites_using,
+        total_sites,
+    ) {
+        return blocked;
     }
 
     let _ = state.php_manager.lock().await.stop(version).await;
@@ -2247,20 +2706,138 @@ async fn uninstall_php(version: yerd_core::PhpVersion, state: &DaemonState) -> R
         .join("php")
         .join(format!("php-{}.{}", version.major, version.minor));
     if let Err(e) = std::fs::remove_dir_all(&version_dir) {
-        return internal(format!("failed to remove PHP {version}: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-php-remove-failed",
+            version = version.to_string(),
+            error = e.to_string()
+        ));
     }
     let _ = std::fs::remove_file(crate::ext_install::pcov_so_path(&state.dirs, version));
     let cleanup = remove_xdebug_leftovers(state, version).await;
     refresh_php_binaries(state).await;
     reconcile_shims_now(state).await;
     if let Err(e) = cleanup {
-        return internal(format!(
-            "PHP {version} was removed, but its Xdebug cleanup failed: {e}. Fix that and run \
-             `yerd uninstall php {version}` to finish"
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-php-removed-xdebug-cleanup-failed",
+            version = version.to_string(),
+            error = e
         ));
     }
     tracing::info!(version = %version, "uninstalled PHP");
     php_versions_response(state).await
+}
+
+/// The retry path of [`uninstall_php`] for a version that is no longer
+/// installed: finish any Xdebug cleanup left behind, else report not found.
+async fn uninstall_xdebug_leftovers_only(
+    version: yerd_core::PhpVersion,
+    state: &DaemonState,
+) -> Response {
+    let has_entry = state.config.lock().await.php.xdebug.contains_key(&version);
+    let leftovers = if has_entry {
+        Ok(true)
+    } else {
+        xdebug_files_left(state.lang(), &state.dirs, version)
+    };
+    match leftovers {
+        Err(e) => internal(tr!(
+            state.lang(),
+            "daemon-ipc-xdebug-leftover-check-failed",
+            version = version.to_string(),
+            error = e
+        )),
+        Ok(true) => match remove_xdebug_leftovers(state, version).await {
+            Ok(()) => {
+                tracing::info!(
+                    version = %version,
+                    "PHP {version} isn't installed; removed leftover Xdebug files"
+                );
+                php_versions_response(state).await
+            }
+            Err(e) => internal(tr!(
+                state.lang(),
+                "daemon-ipc-xdebug-leftover-remove-failed",
+                version = version.to_string(),
+                error = e
+            )),
+        },
+        Ok(false) => Response::Error {
+            code: ErrorCode::NotFound,
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-php-not-installed",
+                version = version.to_string()
+            ),
+        },
+    }
+}
+
+/// The PHP (non-app) sites pinned to `version`, and the total PHP site count.
+async fn php_sites_using(
+    state: &DaemonState,
+    version: yerd_core::PhpVersion,
+) -> (Vec<String>, usize) {
+    let router = state.router.read().await;
+    let frameworks = state.framework_sites.read().await;
+    let php_sites: Vec<&yerd_core::Site> = router
+        .iter()
+        .filter(|s| {
+            !frameworks
+                .get(s.name())
+                .is_some_and(|f| yerd_core::SiteFramework::is_app(*f))
+        })
+        .collect();
+    let using: Vec<String> = php_sites
+        .iter()
+        .filter(|s| s.php() == version)
+        .map(|s| s.name().to_owned())
+        .collect();
+    (using, php_sites.len())
+}
+
+/// Why `version` can't be uninstalled right now, if anything blocks it.
+fn uninstall_php_blocker(
+    state: &DaemonState,
+    version: yerd_core::PhpVersion,
+    default: yerd_core::PhpVersion,
+    installed_count: usize,
+    sites_using: &[String],
+    total_sites: usize,
+) -> Option<Response> {
+    if !sites_using.is_empty() {
+        return Some(Response::Error {
+            code: ErrorCode::InvalidPath,
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-php-in-use",
+                version = version.to_string(),
+                sites = sites_using.join(", ")
+            ),
+        });
+    }
+    if installed_count <= 1 && total_sites > 0 {
+        return Some(Response::Error {
+            code: ErrorCode::InvalidPath,
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-php-last-version",
+                version = version.to_string()
+            ),
+        });
+    }
+    if version == default && installed_count > 1 {
+        return Some(Response::Error {
+            code: ErrorCode::InvalidPath,
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-php-is-default",
+                version = version.to_string()
+            ),
+        });
+    }
+    None
 }
 
 /// An uninstalled version's bundled `xdebug.so` and `debug.ini`.
@@ -2281,6 +2858,7 @@ fn xdebug_files(
 /// A human message naming the path when one can't be inspected for any other
 /// reason, so the caller never reports a clean uninstall it couldn't verify.
 fn xdebug_files_left(
+    lang: yerd_core::Language,
     dirs: &yerd_platform::PlatformDirs,
     version: yerd_core::PhpVersion,
 ) -> Result<bool, String> {
@@ -2289,7 +2867,14 @@ fn xdebug_files_left(
         match std::fs::symlink_metadata(&path) {
             Ok(_) => left = true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("couldn't inspect {} ({e})", path.display())),
+            Err(e) => {
+                return Err(tr!(
+                    lang,
+                    "daemon-ipc-path-inspect-failed",
+                    path = path.display().to_string(),
+                    error = e.to_string()
+                ))
+            }
         }
     }
     Ok(left)
@@ -2308,9 +2893,12 @@ async fn remove_xdebug_leftovers(
     let mut failed: Vec<String> = xdebug_files(&state.dirs, version)
         .iter()
         .filter_map(|path| match std::fs::remove_file(path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Some(format!("couldn't remove {} ({e})", path.display()))
-            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(tr!(
+                state.lang(),
+                "daemon-ipc-path-remove-failed",
+                path = path.display().to_string(),
+                error = e.to_string()
+            )),
             _ => None,
         })
         .collect();
@@ -2340,7 +2928,11 @@ async fn forget_xdebug(state: &DaemonState, version: yerd_core::PhpVersion) -> R
             match new.save(&state.config_path) {
                 Ok(()) => *cfg_guard = new,
                 Err(e) => {
-                    saved = Err(format!("dropping its Xdebug settings failed ({e})"));
+                    saved = Err(tr!(
+                        state.lang(),
+                        "daemon-ipc-xdebug-forget-failed",
+                        error = e.to_string()
+                    ));
                 }
             }
         }
@@ -2353,42 +2945,48 @@ async fn forget_xdebug(state: &DaemonState, version: yerd_core::PhpVersion) -> R
     saved
 }
 
-/// `use <ver>` (global) - require the version installed, set the live default +
-/// site fallback (`config.php.default`), persist, and repoint the `php` shim.
+/// `use <ver>` (global) - require the version installed, place the `php` shim,
+/// then set the live default + site fallback (`config.php.default`) through
+/// [`handle_mutation`], so unpinned parked sites are re-resolved and the live
+/// router is swapped straight away. The shim is placed before the config lock is
+/// taken because `handle_mutation` takes that lock itself.
 async fn set_default_php(version: yerd_core::PhpVersion, state: &DaemonState) -> Response {
     if version.is_legacy() {
         return Response::Error {
             code: ErrorCode::LegacyRestricted,
-            message: format!(
-                "PHP {version} is an out-of-support legacy version and cannot be the global \
-                 default. It can still serve individual sites and run via `php{version}`."
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-php-legacy-not-default",
+                version = version.to_string()
             ),
         };
     }
     if !crate::php_install::cli_binary_path(&state.dirs, version).exists() {
         return Response::Error {
             code: ErrorCode::NotFound,
-            message: format!("PHP {version} is not installed - run `yerd install php {version}`"),
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-php-not-installed-run-install",
+                version = version.to_string()
+            ),
         };
     }
-    {
-        let mut cfg_guard = state.config.lock().await;
-        let mut new = cfg_guard.clone();
-        new.php.default = version;
-        if let Some(yerd_bin) = yerd_sibling() {
-            if let Err(e) = crate::php_install::set_default_shim(&state.dirs, &yerd_bin) {
-                return internal(format!("update php shim failed: {e}"));
-            }
-        } else {
-            tracing::warn!("cannot locate the `yerd` binary; skipping php shim update");
+    if let Some(yerd_bin) = yerd_sibling() {
+        if let Err(e) = crate::php_install::set_default_shim(&state.dirs, &yerd_bin) {
+            return internal(tr!(
+                state.lang(),
+                "daemon-ipc-php-shim-failed",
+                error = e.to_string()
+            ));
         }
-        if let Err(e) = new.save(&state.config_path) {
-            return internal(format!("config save failed: {e}"));
-        }
-        *cfg_guard = new;
+    } else {
+        tracing::warn!("cannot locate the `yerd` binary; skipping php shim update");
+    }
+    let resp = handle_mutation(Request::SetDefaultPhp { version }, state).await;
+    if !matches!(resp, Response::Ok) {
+        return resp;
     }
     reconcile_shims_for(state).await;
-    tracing::info!(version = %version, "set default PHP");
     Response::Ok
 }
 
@@ -2402,10 +3000,18 @@ async fn set_mail_port(port: u16, state: &DaemonState) -> Response {
     let mut new = cfg_guard.clone();
     new.mail.port = port;
     if let Err(e) = new.validate() {
-        return internal(format!("config validation failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-validation-failed",
+            error = e.to_string()
+        ));
     }
     if let Err(e) = new.save(&state.config_path) {
-        return internal(format!("config save failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-save-failed",
+            error = e.to_string()
+        ));
     }
     *cfg_guard = new;
     tracing::info!(port, "set mail port (effective on next restart)");
@@ -2424,11 +3030,7 @@ async fn set_fallback_ports(http: u16, https: u16, state: &DaemonState) -> Respo
     .await
     .unwrap_or(None);
     if redirect_active == Some(true) {
-        return internal(
-            "ports are elevated - remove the privileged-port redirect first (un-elevate ports), \
-             change the ports, then re-elevate"
-                .to_owned(),
-        );
+        return internal(tr!(state.lang(), "daemon-ipc-ports-elevated"));
     }
 
     let mut cfg_guard = state.config.lock().await;
@@ -2436,10 +3038,18 @@ async fn set_fallback_ports(http: u16, https: u16, state: &DaemonState) -> Respo
     new.ports.fallback_http = http;
     new.ports.fallback_https = https;
     if let Err(e) = new.validate() {
-        return internal(format!("config validation failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-validation-failed",
+            error = e.to_string()
+        ));
     }
     if let Err(e) = new.save(&state.config_path) {
-        return internal(format!("config save failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-save-failed",
+            error = e.to_string()
+        ));
     }
     *cfg_guard = new;
     tracing::info!(
@@ -2460,17 +3070,25 @@ async fn set_dns_port(port: u16, state: &DaemonState) -> Response {
     if port == 0 {
         return Response::Error {
             code: yerd_ipc::ErrorCode::Internal,
-            message: "DNS port must be non-zero".to_owned(),
+            message: tr!(state.lang(), "daemon-ipc-dns-port-zero"),
         };
     }
     let mut cfg_guard = state.config.lock().await;
     let mut new = cfg_guard.clone();
     new.dns_port = port;
     if let Err(e) = new.validate() {
-        return internal(format!("config validation failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-validation-failed",
+            error = e.to_string()
+        ));
     }
     if let Err(e) = new.save(&state.config_path) {
-        return internal(format!("config save failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-save-failed",
+            error = e.to_string()
+        ));
     }
     *cfg_guard = new;
     tracing::info!(port, "set DNS port (effective on next restart)");
@@ -2484,7 +3102,11 @@ async fn set_mail_enabled(enabled: bool, state: &DaemonState) -> Response {
     let mut new = cfg_guard.clone();
     new.mail.enabled = enabled;
     if let Err(e) = new.save(&state.config_path) {
-        return internal(format!("config save failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-save-failed",
+            error = e.to_string()
+        ));
     }
     *cfg_guard = new;
     tracing::info!(enabled, "set mail enabled (effective on next restart)");
@@ -2499,13 +3121,37 @@ async fn set_symlink_protection(enabled: bool, state: &DaemonState) -> Response 
     let mut new = cfg_guard.clone();
     new.symlink_protection = enabled;
     if let Err(e) = new.save(&state.config_path) {
-        return internal(format!("config save failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-save-failed",
+            error = e.to_string()
+        ));
     }
     *cfg_guard = new;
     state
         .symlink_protection
         .store(enabled, std::sync::atomic::Ordering::Relaxed);
     tracing::info!(enabled, "set symlink protection");
+    Response::Ok
+}
+
+/// Set the user-interface language. Persisted to config and mirrored into the
+/// state's live cell, so the next message the daemon renders uses it.
+async fn set_language(language: yerd_core::Language, state: &DaemonState) -> Response {
+    let mut cfg_guard = state.config.lock().await;
+    let mut new = cfg_guard.clone();
+    new.language = Some(language);
+    if let Err(e) = new.save(&state.config_path) {
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-save-failed",
+            error = e.to_string()
+        ));
+    }
+    *cfg_guard = new;
+    state.language.set(language);
+    state.site_processes.set_language(language);
+    tracing::info!(language = language.as_str(), "set language");
     Response::Ok
 }
 
@@ -2518,10 +3164,38 @@ async fn set_mcp_enabled(enabled: bool, state: &DaemonState) -> Response {
     let mut new = cfg_guard.clone();
     new.mcp_enabled = enabled;
     if let Err(e) = new.save(&state.config_path) {
-        return internal(format!("config save failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-save-failed",
+            error = e.to_string()
+        ));
     }
     *cfg_guard = new;
     tracing::info!(enabled, "set mcp enabled");
+    Response::Ok
+}
+
+/// Persist the global keep-count for unnamed database snapshots. Read at prune
+/// time, so it applies from the next snapshot; `0` is refused.
+async fn set_db_snapshot_keep(keep: u32, state: &DaemonState) -> Response {
+    if keep == 0 {
+        return Response::Error {
+            code: ErrorCode::InvalidSetting,
+            message: tr!(state.lang(), "daemon-db-snapshot-keep-invalid"),
+        };
+    }
+    let mut cfg_guard = state.config.lock().await;
+    let mut new = cfg_guard.clone();
+    new.db_snapshot_keep = Some(keep);
+    if let Err(e) = new.save(&state.config_path) {
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-save-failed",
+            error = e.to_string()
+        ));
+    }
+    *cfg_guard = new;
+    tracing::info!(keep, "set db snapshot keep");
     Response::Ok
 }
 
@@ -2540,7 +3214,11 @@ async fn set_lan_enabled(enabled: bool, state: &DaemonState) -> Response {
     let mut new = cfg_guard.clone();
     new.lan_enabled = enabled;
     if let Err(e) = new.save(&state.config_path) {
-        return internal(format!("config save failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-save-failed",
+            error = e.to_string()
+        ));
     }
     *cfg_guard = new;
     if !enabled {
@@ -2568,26 +3246,21 @@ const REMOTE_SETUP_CODE_TTL: std::time::Duration = std::time::Duration::from_sec
 async fn mint_remote_setup_code(state: &DaemonState) -> Response {
     let cfg_guard = state.config.lock().await;
     if !cfg_guard.lan_enabled {
-        return lan_not_ready("LAN mode is off - run `yerd lan enable` first".to_owned());
+        return lan_not_ready(tr!(state.lang(), "daemon-ipc-lan-off"));
     }
     let lan_setup_port = cfg_guard.lan_setup_port;
     if !state
         .lan_setup_bound
         .load(std::sync::atomic::Ordering::Relaxed)
     {
-        return lan_not_ready(
-            "the remote-setup listener isn't bound (restart the daemon after enabling LAN)"
-                .to_owned(),
-        );
+        return lan_not_ready(tr!(state.lang(), "daemon-ipc-lan-listener-unbound"));
     }
     let Some(lan_ip) = state.lan_ip else {
-        return lan_not_ready("the LAN IP isn't known (restart the daemon)".to_owned());
+        return lan_not_ready(tr!(state.lang(), "daemon-ipc-lan-ip-unknown"));
     };
 
     let Some(script_sha256) = state.lan_setup_script_sha256.lock().await.clone() else {
-        return lan_not_ready(
-            "the installer hash isn't ready (restart the daemon after enabling LAN)".to_owned(),
-        );
+        return lan_not_ready(tr!(state.lang(), "daemon-ipc-lan-hash-not-ready"));
     };
 
     let mut bytes = [0u8; 16];
@@ -2651,10 +3324,18 @@ async fn set_php_settings(
     }
 
     if let Err(e) = new.validate() {
-        return internal(format!("config validation failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-validation-failed",
+            error = e.to_string()
+        ));
     }
     if let Err(e) = new.save(&state.config_path) {
-        return internal(format!("config save failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-save-failed",
+            error = e.to_string()
+        ));
     }
     let applied = new.php.settings.clone();
     let overrides = new.php.version_settings.clone();
@@ -2728,10 +3409,18 @@ async fn set_php_version_settings(
     }
 
     if let Err(e) = new.validate() {
-        return internal(format!("config validation failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-validation-failed",
+            error = e.to_string()
+        ));
     }
     if let Err(e) = new.save(&state.config_path) {
-        return internal(format!("config save failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-save-failed",
+            error = e.to_string()
+        ));
     }
     *cfg_guard = new;
     drop(cfg_guard);
@@ -2758,31 +3447,57 @@ async fn set_php_directives(
     let _mutate_guard = state.php_settings_mutate.lock().await;
     let mut cfg_guard = state.config.lock().await;
     let mut new = cfg_guard.clone();
+    if let Err(resp) = merge_php_directives(&mut new, version, directives, state) {
+        return resp;
+    }
+
+    if new.php.directives == cfg_guard.php.directives {
+        drop(cfg_guard);
+        return php_versions_response(state).await;
+    }
+
+    if let Err(e) = new.validate() {
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-validation-failed",
+            error = e.to_string()
+        ));
+    }
+    if let Err(e) = new.save(&state.config_path) {
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-save-failed",
+            error = e.to_string()
+        ));
+    }
+    *cfg_guard = new;
+    drop(cfg_guard);
+
+    apply_version_php_config(state, version).await;
+    tracing::info!(version = %version, "applied per-version PHP ini directives");
+    php_versions_response(state).await
+}
+
+/// Validates `directives` and merges them into `new`'s entry for `version`;
+/// an empty value removes the directive and an emptied map is dropped.
+fn merge_php_directives(
+    new: &mut yerd_config::Config,
+    version: yerd_core::PhpVersion,
+    directives: std::collections::BTreeMap<String, String>,
+    state: &DaemonState,
+) -> Result<(), Response> {
     for (key, value) in directives {
-        if let Err(e) = yerd_core::php_directives::validate_name(&key) {
-            return Response::Error {
-                code: ErrorCode::InvalidPath,
-                message: e.to_string(),
-            };
-        }
-        if let Some(hint) = yerd_core::php_directives::reserved(&key) {
-            return Response::Error {
-                code: ErrorCode::InvalidPath,
-                message: format!("{key} is managed by Yerd: {hint}"),
-            };
-        }
+        check_directive_name(&key, state)?;
         if value.is_empty() {
             if let Some(map) = new.php.directives.get_mut(&version) {
                 map.remove(&key);
             }
             continue;
         }
-        if let Err(e) = yerd_core::php_directives::validate_value(&value) {
-            return Response::Error {
-                code: ErrorCode::InvalidPath,
-                message: e.to_string(),
-            };
-        }
+        yerd_core::php_directives::validate_value(&value).map_err(|e| Response::Error {
+            code: ErrorCode::InvalidPath,
+            message: e.to_string(),
+        })?;
         new.php
             .directives
             .entry(version)
@@ -2797,24 +3512,28 @@ async fn set_php_directives(
     {
         new.php.directives.remove(&version);
     }
+    Ok(())
+}
 
-    if new.php.directives == cfg_guard.php.directives {
-        drop(cfg_guard);
-        return php_versions_response(state).await;
+fn check_directive_name(key: &str, state: &DaemonState) -> Result<(), Response> {
+    if let Err(e) = yerd_core::php_directives::validate_name(key) {
+        return Err(Response::Error {
+            code: ErrorCode::InvalidPath,
+            message: e.to_string(),
+        });
     }
-
-    if let Err(e) = new.validate() {
-        return internal(format!("config validation failed: {e}"));
+    if let Some(hint) = yerd_core::php_directives::reserved(key) {
+        return Err(Response::Error {
+            code: ErrorCode::InvalidPath,
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-directive-managed",
+                key = key,
+                hint = hint
+            ),
+        });
     }
-    if let Err(e) = new.save(&state.config_path) {
-        return internal(format!("config save failed: {e}"));
-    }
-    *cfg_guard = new;
-    drop(cfg_guard);
-
-    apply_version_php_config(state, version).await;
-    tracing::info!(version = %version, "applied per-version PHP ini directives");
-    php_versions_response(state).await
+    Ok(())
 }
 
 /// `yerd php pool set/unset` - merge per-version FPM pool settings into the
@@ -2877,10 +3596,18 @@ async fn set_php_pool_settings(
     }
 
     if let Err(e) = new.validate() {
-        return internal(format!("config validation failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-validation-failed",
+            error = e.to_string()
+        ));
     }
     if let Err(e) = new.save(&state.config_path) {
-        return internal(format!("config save failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-save-failed",
+            error = e.to_string()
+        ));
     }
     *cfg_guard = new;
     drop(cfg_guard);
@@ -2903,7 +3630,11 @@ pub(crate) fn require_installed(
     }
     Some(Response::Error {
         code: ErrorCode::NotFound,
-        message: format!("PHP {version} is not installed - run `yerd install php {version}`"),
+        message: tr!(
+            state.lang(),
+            "daemon-ipc-php-not-installed-run-install",
+            version = version.to_string()
+        ),
     })
 }
 
@@ -2957,7 +3688,11 @@ async fn add_php_extension(
     if !php_bin.exists() {
         return Response::Error {
             code: ErrorCode::NotFound,
-            message: format!("PHP {version} is not installed - run `yerd install php {version}`"),
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-php-not-installed-run-install",
+                version = version.to_string()
+            ),
         };
     }
     let name = name
@@ -2983,8 +3718,11 @@ async fn add_php_extension(
         {
             return Response::Error {
                 code: ErrorCode::AlreadyExists,
-                message: format!(
-                    "an extension named {name} is already registered for PHP {version}"
+                message: tr!(
+                    state.lang(),
+                    "daemon-ipc-extension-exists",
+                    name = name.as_str(),
+                    version = version.to_string()
                 ),
             };
         }
@@ -2996,7 +3734,12 @@ async fn add_php_extension(
     {
         return Response::Error {
             code: ErrorCode::ExtensionLoadFailed,
-            message: format!("extension failed to load into PHP {version}: {e}"),
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-extension-load-failed",
+                version = version.to_string(),
+                error = e.to_string()
+            ),
         };
     }
 
@@ -3011,17 +3754,28 @@ async fn add_php_extension(
         if list.iter().any(|e| e.name == name) {
             return Response::Error {
                 code: ErrorCode::AlreadyExists,
-                message: format!(
-                    "an extension named {name} is already registered for PHP {version}"
+                message: tr!(
+                    state.lang(),
+                    "daemon-ipc-extension-exists",
+                    name = name.as_str(),
+                    version = version.to_string()
                 ),
             };
         }
         list.push(yerd_config::ExtEntry { name, path, zend });
         if let Err(e) = new.validate() {
-            return internal(format!("config validation failed: {e}"));
+            return internal(tr!(
+                state.lang(),
+                "daemon-ipc-config-validation-failed",
+                error = e.to_string()
+            ));
         }
         if let Err(e) = new.save(&state.config_path) {
-            return internal(format!("config save failed: {e}"));
+            return internal(tr!(
+                state.lang(),
+                "daemon-ipc-config-save-failed",
+                error = e.to_string()
+            ));
         }
         *cfg_guard = new;
     }
@@ -3043,8 +3797,10 @@ fn managed_xdebug_conflict(
     }
     Some(Response::Error {
         code: ErrorCode::AlreadyExists,
-        message: format!(
-            "Xdebug is managed by Yerd for PHP {version}; use `yerd xdebug on/off` instead"
+        message: tr!(
+            cfg.language.unwrap_or_default(),
+            "daemon-ipc-xdebug-managed",
+            version = version.to_string()
         ),
     })
 }
@@ -3063,7 +3819,12 @@ async fn remove_php_extension(
         let Some(list) = new.php.extensions.get_mut(&version) else {
             return Response::Error {
                 code: ErrorCode::NotFound,
-                message: format!("no extension named {name} registered for PHP {version}"),
+                message: tr!(
+                    state.lang(),
+                    "daemon-ipc-extension-not-found",
+                    name = name.as_str(),
+                    version = version.to_string()
+                ),
             };
         };
         let before = list.len();
@@ -3071,14 +3832,23 @@ async fn remove_php_extension(
         if list.len() == before {
             return Response::Error {
                 code: ErrorCode::NotFound,
-                message: format!("no extension named {name} registered for PHP {version}"),
+                message: tr!(
+                    state.lang(),
+                    "daemon-ipc-extension-not-found",
+                    name = name.as_str(),
+                    version = version.to_string()
+                ),
             };
         }
         if list.is_empty() {
             new.php.extensions.remove(&version);
         }
         if let Err(e) = new.save(&state.config_path) {
-            return internal(format!("config save failed: {e}"));
+            return internal(tr!(
+                state.lang(),
+                "daemon-ipc-config-save-failed",
+                error = e.to_string()
+            ));
         }
         *cfg_guard = new;
     }
@@ -3174,81 +3944,46 @@ fn php_error_code(e: &yerd_php::PhpError) -> ErrorCode {
 /// detection scan runs here, before `state.config` is locked, so a slow or
 /// network-mounted project directory can't stall other mutating requests
 /// that share the lock.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn handle_mutation(req: Request, state: &DaemonState) -> Response {
-    let canonical = match &req {
-        Request::Park { path } | Request::Link { path, .. } => match canonicalize_dir(path) {
-            Ok(p) => Some(p),
-            Err(resp) => return resp,
-        },
-        _ => None,
-    };
-    let link_web_subpath = match &req {
-        Request::Link { .. } => canonical.as_deref().map(detect_web_subpath),
-        _ => None,
+    let (canonical, link_web_subpath) = match mutation_paths(&req, state) {
+        Ok(paths) => paths,
+        Err(resp) => return resp,
     };
 
     let mut cfg_guard = state.config.lock().await;
     let mut new = cfg_guard.clone();
 
     let live_default = new.php.default;
-    let applied = match &req {
-        Request::SetWebRoot { name, path } => {
-            match resolve_web_root_mutation(
-                &mut new,
-                &*state.router.read().await,
-                name,
-                path.as_deref(),
-            ) {
-                Ok(a) => a,
-                Err(resp) => return resp,
-            }
-        }
-        _ => match mutate::apply(
-            &mut new,
-            &*state.router.read().await,
-            &req,
-            canonical,
-            live_default,
-        ) {
-            Ok(a) => a,
-            Err(e) => {
-                return Response::Error {
-                    code: mutate::error_code(&e),
-                    message: e.to_string(),
-                }
-            }
-        },
+    let applied = match apply_mutation_delta(&mut new, &req, canonical, live_default, state).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
     };
 
-    if let (Request::Link { name, .. }, Some(subpath)) = (&req, &link_web_subpath) {
-        let name_lc = name.to_ascii_lowercase();
-        if let Some(site) = new.linked.iter_mut().find(|s| s.name() == name_lc) {
-            site.set_web_subpath(subpath);
-        }
-    }
-    if let Request::Link { name, .. } = &req {
-        new.added
-            .linked
-            .entry(name.to_ascii_lowercase())
-            .or_insert_with(crate::self_update::now_epoch);
-    }
+    record_link(&mut new, &req, link_web_subpath.as_deref());
 
     if let Err(e) = new.validate() {
-        return internal(format!("config validation failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-validation-failed",
+            error = e.to_string()
+        ));
+    }
+    if let Some(port) = crate::laravel_app::new_lan_port_clash(&cfg_guard, &new) {
+        return Response::Error {
+            code: ErrorCode::PortInUse,
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-lan-port-clash",
+                port = port.to_string()
+            ),
+        };
     }
 
-    let mut routing = match rebuild_for_mutation(&new, state) {
+    let (routing, renames) = match rebuild_with_parked_renames(&mut new, state).await {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let renames =
-        startup::live_parked_renames(&*state.router.read().await, &routing.0, &new.parked.claims);
-    if startup::rekey_parked_names(&mut new, &renames) {
-        routing = match rebuild_for_mutation(&new, state) {
-            Ok(r) => r,
-            Err(resp) => return resp,
-        };
-    }
     let (candidate, candidate_wordpress, candidate_laravel, candidate_framework) = routing;
     let pending: std::collections::HashSet<&str> =
         renames.iter().map(|r| r.doc_root.as_str()).collect();
@@ -3256,61 +3991,242 @@ pub(crate) async fn handle_mutation(req: Request, state: &DaemonState) -> Respon
     startup::reconcile_parked_added(&mut new, &candidate, crate::self_update::now_epoch(), |p| {
         std::path::Path::new(p).is_dir()
     });
+    let new_app_sites = crate::laravel_app::reconcile_ports(
+        &mut new,
+        &candidate,
+        &candidate_framework,
+        crate::laravel_app::port_is_free,
+    );
 
     if let Err(e) = new.save(&state.config_path) {
-        return internal(format!("config save failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-save-failed",
+            error = e.to_string()
+        ));
     }
 
-    *state.site_added.write().await = new.added.clone();
-    *state.favourite_sites.write().await = new.favourites.sites.clone();
+    startup::publish_name_mirrors(state, &new).await;
     *cfg_guard = new;
     let site_after = site_needing_url_sync(&req, &candidate);
+    *state.app_ports.write().await =
+        crate::laravel_app::ports_map(&cfg_guard, &candidate, &candidate_framework);
     *state.router.write().await = candidate;
     *state.wordpress_sites.write().await = candidate_wordpress;
     *state.laravel_sites.write().await = candidate_laravel;
     *state.framework_sites.write().await = candidate_framework;
     drop(cfg_guard);
     crate::tunnel::rebuild_routes(state).await;
+    crate::lan_sites::reconcile(state).await;
+    crate::site_processes::reconcile(state, crate::site_processes::Launch::Now).await;
 
     state.watch_dirty.notify_one();
 
     if let Some(site) = site_after {
         crate::wordpress_url_sync::sync_site_url(&site, state).await;
         crate::codeigniter_url_sync::sync_base_url(&site, state).await;
+        crate::laravel_app::sync_app_url(&site, state).await;
     }
     startup::sync_renamed_site_urls(state, &startup::renamed_sites(&renames)).await;
+    crate::laravel_app::sync_new_sites(state, &new_app_sites).await;
 
     tracing::info!(summary = %applied.summary, "applied mutation");
     Response::Ok
 }
 
+/// Refuses route rules on a served Laravel app site, otherwise applies the mutation.
+async fn add_route_rule(req: Request, state: &DaemonState, name_lc: String) -> Response {
+    let framework = if state.app_ports.read().await.contains_key(&name_lc) {
+        crate::laravel_app::framework_of(state, &name_lc).await
+    } else {
+        None
+    };
+    match framework {
+        Some(framework) => {
+            crate::laravel_app::route_rules_unsupported(state.lang(), &name_lc, framework)
+        }
+        None => handle_mutation(req, state).await,
+    }
+}
+
+/// Turn `framework`'s managed server on or off for a site that is detected as
+/// that framework (it has a port), or, when turning off, one that still has
+/// leftover config from when it was. Anything else is `not_found`.
+async fn set_app_server(
+    req: Request,
+    state: &DaemonState,
+    name_lc: String,
+    enabled: bool,
+    framework: AppFramework,
+) -> Response {
+    let detected = state.app_ports.read().await.contains_key(&name_lc)
+        && crate::laravel_app::framework_of(state, &name_lc).await == Some(framework);
+    let leftover = !enabled && {
+        let cfg = state.config.lock().await;
+        crate::laravel_app::has_leftover_config(
+            &cfg,
+            &*state.router.read().await,
+            &name_lc,
+            framework,
+        )
+    };
+    if detected || leftover {
+        handle_mutation(req, state).await
+    } else {
+        crate::laravel_app::not_app(state.lang(), &name_lc, framework)
+    }
+}
+
+/// The global site-process defaults in effect, with the built-in values.
+async fn site_process_defaults(state: &DaemonState) -> Response {
+    let defaults = state.config.lock().await.site_process_defaults;
+    Response::SiteProcessDefaults {
+        defaults,
+        built_in: yerd_ipc::SiteProcessDefaults::default(),
+    }
+}
+
 /// The candidate routing for a mutated config, with a duplicate site name
 /// reported as `AlreadyExists` and any other failure as `Internal`.
+type MutationRouting = (
+    yerd_core::SiteRouter,
+    startup::WordpressSites,
+    startup::LaravelSites,
+    startup::FrameworkSites,
+);
+
+/// The canonical directory of a `Park`/`Link` and a `Link`'s detected web
+/// subpath, resolved before `state.config` is locked.
+fn mutation_paths(
+    req: &Request,
+    state: &DaemonState,
+) -> Result<(Option<PathBuf>, Option<String>), Response> {
+    let canonical = match req {
+        Request::Park { path } | Request::Link { path, .. } => {
+            Some(canonicalize_dir(state.lang(), path)?)
+        }
+        _ => None,
+    };
+    let link_web_subpath = match req {
+        Request::Link { .. } => canonical.as_deref().map(detect_web_subpath),
+        _ => None,
+    };
+    Ok((canonical, link_web_subpath))
+}
+
+/// Runs the pure delta for `req` against `new`. `SetSiteLan` probes ports with
+/// blocking socket calls, so it runs on a blocking thread with owned copies of
+/// the config and router; the caller still holds the config lock throughout.
+async fn apply_mutation_delta(
+    new: &mut yerd_config::Config,
+    req: &Request,
+    canonical: Option<PathBuf>,
+    live_default: yerd_core::PhpVersion,
+    state: &DaemonState,
+) -> Result<mutate::Applied, Response> {
+    match req {
+        Request::SetWebRoot { name, path } => {
+            resolve_web_root_mutation(new, &*state.router.read().await, name, path.as_deref())
+        }
+        Request::SetSiteLan { site, open } => {
+            let router = state.router.read().await.clone();
+            let mut owned = std::mem::take(new);
+            let (site, open) = (site.clone(), *open);
+            let (owned, result) = tokio::task::spawn_blocking(move || {
+                let result = mutate::apply_set_site_lan(
+                    &mut owned,
+                    &router,
+                    &site,
+                    open,
+                    crate::laravel_app::port_is_free,
+                );
+                (owned, result)
+            })
+            .await
+            .map_err(|e| Response::Error {
+                code: ErrorCode::Internal,
+                message: e.to_string(),
+            })?;
+            *new = owned;
+            result.map_err(|e| Response::Error {
+                code: mutate::error_code(&e),
+                message: e.to_string(),
+            })
+        }
+        _ => mutate::apply(
+            new,
+            &*state.router.read().await,
+            req,
+            canonical,
+            live_default,
+        )
+        .map_err(|e| Response::Error {
+            code: mutate::error_code(&e),
+            message: e.to_string(),
+        }),
+    }
+}
+
+/// Stamps a `Link`'s detected web subpath and first-added time onto `new`.
+fn record_link(new: &mut yerd_config::Config, req: &Request, web_subpath: Option<&str>) {
+    let Request::Link { name, .. } = req else {
+        return;
+    };
+    if let Some(subpath) = web_subpath {
+        let name_lc = name.to_ascii_lowercase();
+        if let Some(site) = new.linked.iter_mut().find(|s| s.name() == name_lc) {
+            site.set_web_subpath(subpath);
+        }
+    }
+    new.added
+        .linked
+        .entry(name.to_ascii_lowercase())
+        .or_insert_with(crate::self_update::now_epoch);
+}
+
+/// Rebuilds the router for `new`, rekeying parked sites renamed by the
+/// rebuild and rebuilding once more when any were.
+async fn rebuild_with_parked_renames(
+    new: &mut yerd_config::Config,
+    state: &DaemonState,
+) -> Result<(MutationRouting, Vec<startup::ParkedRename>), Response> {
+    let mut routing = rebuild_for_mutation(new, state)?;
+    let renames =
+        startup::live_parked_renames(&*state.router.read().await, &routing.0, &new.parked.claims);
+    if startup::rekey_parked_names(new, &renames) {
+        routing = rebuild_for_mutation(new, state)?;
+    }
+    Ok((routing, renames))
+}
+
 fn rebuild_for_mutation(
     cfg: &yerd_config::Config,
     state: &DaemonState,
-) -> Result<
-    (
-        yerd_core::SiteRouter,
-        startup::WordpressSites,
-        startup::LaravelSites,
-        startup::FrameworkSites,
-    ),
-    Response,
-> {
+) -> Result<MutationRouting, Response> {
     startup::build_router(cfg, &state.dirs, &state.detect_cache).map_err(|e| match e {
         DaemonError::Core(yerd_core::CoreError::DuplicateSite { name }) => Response::Error {
             code: ErrorCode::AlreadyExists,
-            message: format!("duplicate site: {name}"),
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-duplicate-site",
+                name = name.as_str()
+            ),
         },
-        e => internal(format!("router rebuild failed: {e}")),
+        e => internal(tr!(
+            state.lang(),
+            "daemon-ipc-router-rebuild-failed",
+            error = e.to_string()
+        )),
     })
 }
 
-/// The post-mutation site to run [`crate::wordpress_url_sync::sync_site_url`]
-/// and [`crate::codeigniter_url_sync::sync_base_url`] against: `SetSecure`
-/// (which flips the scheme) plus every domain mutation (each of which can
-/// change the primary domain a WordPress install should advertise).
+/// The post-mutation site to run [`crate::wordpress_url_sync::sync_site_url`],
+/// [`crate::codeigniter_url_sync::sync_base_url`] and
+/// [`crate::laravel_app::sync_app_url`] against: `SetSecure` (which flips the
+/// scheme), every domain mutation (each of which can change the primary domain
+/// a WordPress install should advertise), and `SetLaravelRustServer` or
+/// `SetLaravelGoServer`, so turning managed serving on also brings `APP_URL`
+/// in step.
 /// `AddDomain` is included, not just `SetPrimaryDomain`/`ResetDomains`
 /// /`RemoveDomain`: re-adding a previously-suppressed apex when the delta holds no
 /// stored primary flips the derived primary back to the apex (`choose_primary`
@@ -3326,6 +4242,11 @@ fn site_needing_url_sync(
     req: &Request,
     candidate: &yerd_core::SiteRouter,
 ) -> Option<yerd_core::Site> {
+    if let Request::SetLaravelRustServer { site, .. } | Request::SetLaravelGoServer { site, .. } =
+        req
+    {
+        return candidate.get(&site.to_ascii_lowercase()).cloned();
+    }
     let (Request::SetSecure { name, .. }
     | Request::AddDomain { name, .. }
     | Request::RemoveDomain { name, .. }
@@ -3350,7 +4271,7 @@ pub(crate) async fn proxy_mutation(req: Request, state: &DaemonState) -> Respons
     if is_self_forward(url, &[state.http.bound, state.https.bound]) {
         return Response::Error {
             code: ErrorCode::InvalidPath,
-            message: "proxy target points at yerd's own listening port (routing loop)".to_owned(),
+            message: tr!(state.lang(), "daemon-ipc-proxy-self-loop"),
         };
     }
     handle_mutation(req, state).await
@@ -3555,10 +4476,18 @@ async fn handle_group_mutation(req: Request, state: &DaemonState) -> Response {
     };
 
     if let Err(e) = new.validate() {
-        return internal(format!("config validation failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-validation-failed",
+            error = e.to_string()
+        ));
     }
     if let Err(e) = new.save(&state.config_path) {
-        return internal(format!("config save failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-save-failed",
+            error = e.to_string()
+        ));
     }
 
     if matches!(req, Request::SetSiteFavourite { .. }) {
@@ -3591,11 +4520,12 @@ fn resolve_web_root_mutation(
     path: Option<&str>,
 ) -> Result<mutate::Applied, Response> {
     let name_lc = name.to_ascii_lowercase();
+    let lang = new.language.unwrap_or_default();
 
     if let Some(site) = new.linked.iter_mut().find(|s| s.name() == name_lc) {
         let doc_root = site.document_root().to_path_buf();
         let rel = if let Some(p) = path {
-            resolve_web_root_within(&doc_root, p)?
+            resolve_web_root_within(lang, &doc_root, p)?
         } else {
             detect_web_subpath(&doc_root)
         };
@@ -3608,7 +4538,7 @@ fn resolve_web_root_mutation(
     if let Some(parked) = router.get(&name_lc) {
         let key = parked.document_root().to_string_lossy().into_owned();
         if let Some(p) = path {
-            let rel = resolve_web_root_within(parked.document_root(), p)?;
+            let rel = resolve_web_root_within(lang, parked.document_root(), p)?;
             new.overrides.entry(key).or_default().web_root = Some(rel.clone());
             return Ok(mutate::Applied {
                 summary: web_root_summary(&name_lc, &rel),
@@ -3621,7 +4551,11 @@ fn resolve_web_root_mutation(
             }
         }
         return Ok(mutate::Applied {
-            summary: format!("{name_lc} web root reset to auto-detect"),
+            summary: tr!(
+                yerd_core::Language::En,
+                "daemon-ipc-web-root-reset",
+                name = name_lc.as_str()
+            ),
         });
     }
 
@@ -3633,10 +4567,11 @@ fn resolve_web_root_mutation(
 
 /// One-line summary for a web-root change.
 fn web_root_summary(name: &str, rel: &str) -> String {
+    let lang = yerd_core::Language::En;
     if rel.is_empty() {
-        format!("{name} now served from its project root")
+        tr!(lang, "daemon-ipc-web-root-project", name = name)
     } else {
-        format!("{name} now served from {rel}")
+        tr!(lang, "daemon-ipc-web-root-set", name = name, path = rel)
     }
 }
 
@@ -3647,7 +4582,11 @@ fn web_root_summary(name: &str, rel: &str) -> String {
 /// before comparison so a `\\?\` verbatim prefix from `fs::canonicalize` on
 /// Windows doesn't spuriously fail the containment check against the
 /// non-verbatim stored `document_root`.
-fn resolve_web_root_within(doc_root: &Path, input: &str) -> Result<String, Response> {
+fn resolve_web_root_within(
+    lang: yerd_core::Language,
+    doc_root: &Path,
+    input: &str,
+) -> Result<String, Response> {
     let candidate = {
         let p = Path::new(input);
         if p.is_absolute() {
@@ -3657,19 +4596,21 @@ fn resolve_web_root_within(doc_root: &Path, input: &str) -> Result<String, Respo
         }
     };
     let canon_candidate = std::fs::canonicalize(&candidate)
-        .map_err(|e| invalid_path(format!("cannot resolve {}: {e}", candidate.display())))?;
+        .map_err(|e| invalid_path(cannot_resolve(lang, &candidate, &e)))?;
     if !canon_candidate.is_dir() {
-        return Err(invalid_path(format!(
-            "served path is not a directory: {}",
-            canon_candidate.display()
+        return Err(invalid_path(tr!(
+            lang,
+            "daemon-ipc-served-path-not-dir",
+            path = canon_candidate.display().to_string()
         )));
     }
     let canon_root = std::fs::canonicalize(doc_root)
-        .map_err(|e| invalid_path(format!("cannot resolve {}: {e}", doc_root.display())))?;
+        .map_err(|e| invalid_path(cannot_resolve(lang, doc_root, &e)))?;
     let rel = canon_candidate.strip_prefix(&canon_root).map_err(|_| {
-        invalid_path(format!(
-            "served path must be inside the site directory ({})",
-            canon_root.display()
+        invalid_path(tr!(
+            lang,
+            "daemon-ipc-served-path-outside",
+            path = canon_root.display().to_string()
         ))
     })?;
     Ok(rel.to_string_lossy().into_owned())
@@ -3677,14 +4618,43 @@ fn resolve_web_root_within(doc_root: &Path, input: &str) -> Result<String, Respo
 
 /// Canonicalise `path` and require it to be an existing directory, or return a
 /// ready-made `InvalidPath` error response.
-pub(crate) fn canonicalize_dir(path: &Path) -> Result<PathBuf, Response> {
+pub(crate) fn canonicalize_dir(
+    lang: yerd_core::Language,
+    path: &Path,
+) -> Result<PathBuf, Response> {
     match std::fs::canonicalize(path) {
         Ok(p) if p.is_dir() => Ok(p),
-        Ok(p) => Err(invalid_path(format!("not a directory: {}", p.display()))),
-        Err(e) => Err(invalid_path(format!(
-            "cannot resolve {}: {e}",
-            path.display()
+        Ok(p) => Err(invalid_path(tr!(
+            lang,
+            "daemon-ipc-not-a-directory",
+            path = p.display().to_string()
         ))),
+        Err(e) => Err(invalid_path(cannot_resolve(lang, path, &e))),
+    }
+}
+
+/// The "cannot resolve <path>" message for a failed canonicalisation.
+fn cannot_resolve(lang: yerd_core::Language, path: &Path, e: &std::io::Error) -> String {
+    tr!(
+        lang,
+        "daemon-ipc-cannot-resolve",
+        path = path.display().to_string(),
+        error = e.to_string()
+    )
+}
+
+/// Re-renders the job registry's unknown-job error in the state's language;
+/// the registry itself has no language. Every other response passes through.
+fn localize_unknown_job(resp: Response, job_id: &str, state: &DaemonState) -> Response {
+    match resp {
+        Response::Error {
+            code: ErrorCode::NotFound,
+            ..
+        } => Response::Error {
+            code: ErrorCode::NotFound,
+            message: tr!(state.lang(), "daemon-ipc-unknown-job", id = job_id),
+        },
+        other => other,
     }
 }
 
@@ -3725,14 +4695,16 @@ pub(crate) async fn install_node_with(
 ) -> Response {
     let _mutate = state.tool_mutate.lock().await;
     let had_default = node_had_default(state).await;
-    match crate::tools::node::install_release(&state.dirs, dl, Some(version), None).await {
+    match crate::tools::node::install_release(&state.dirs, dl, Some(version), state.lang(), None)
+        .await
+    {
         Ok(installed) => {
             crate::node_updates::store(state, installed.latest).await;
             after_node_install(state, &installed.exact, had_default, false).await
         }
         Err(e) => Response::Error {
             code: tool_error_code(&e),
-            message: e.to_string(),
+            message: e.localized(state.lang()),
         },
     }
 }
@@ -3777,7 +4749,7 @@ pub(crate) async fn install_node_streamed(
         let _guard = state.tool_mutate.lock().await;
         let had_default = node_had_default(&state).await;
         let result = tokio::select! {
-            r = crate::tools::node::install_release(&state.dirs, &dl, Some(&version), Some(&tx)) => Some(r),
+            r = crate::tools::node::install_release(&state.dirs, &dl, Some(&version), state.lang(), Some(&tx)) => Some(r),
             _ = cancel.changed() => None,
         };
         drop(tx);
@@ -3804,7 +4776,11 @@ pub(crate) async fn install_node_streamed(
             Some(Err(e)) => {
                 state
                     .jobs
-                    .finish(&id, yerd_ipc::JobState::Failed, Some(e.to_string()))
+                    .finish(
+                        &id,
+                        yerd_ipc::JobState::Failed,
+                        Some(e.localized(state.lang())),
+                    )
                     .await;
             }
             None => {
@@ -3819,41 +4795,148 @@ pub(crate) async fn install_node_streamed(
 }
 
 /// Config follow-up after a Node install, shared by the blocking and streamed
-/// paths. The caller holds `tool_mutate`. The first install becomes the default;
-/// an Update moves the effective default (config value or legacy pointer) to
-/// `exact` only when it was on an older patch of that major. Site preferences
-/// are never touched. The config guard is dropped before the shim reconcile,
-/// which takes the config lock itself.
+/// paths. The caller holds `tool_mutate`. The first install becomes the default.
+/// An Update then replaces the older installed patches of the major through
+/// [`replace_superseded_node`], moving pins that named them to `exact`. The
+/// config guard is dropped before the shim reconcile, which takes the config
+/// lock itself, and the reconcile runs even when the replacement fails because
+/// the new patch is already installed.
 async fn after_node_install(
     state: &DaemonState,
     exact: &str,
     had_default: bool,
     update: bool,
 ) -> Response {
+    if !had_default {
+        let mut guard = state.config.lock().await;
+        let mut new = guard.clone();
+        new.node.default = Some(exact.to_owned());
+        if let Err(e) = new.save(&state.config_path) {
+            return internal(tr!(
+                state.lang(),
+                "daemon-ipc-config-save-failed",
+                error = e.to_string()
+            ));
+        }
+        *guard = new;
+    }
+    let replaced = if update {
+        replace_superseded_node(state, Some(exact)).await
+    } else {
+        Ok(())
+    };
+    reconcile_tool_shims_now(state).await;
+    match replaced {
+        Ok(()) => Response::Ok,
+        Err(message) => internal(message),
+    }
+}
+
+/// Uninstall installed Node patches superseded by a newer patch of the same
+/// major: only those `update_to` supersedes after an Update, or every one
+/// when `None`. The caller holds `tool_mutate` and reconciles shims after.
+///
+/// Config is saved before any removal, persisting the effective default so a
+/// legacy pointer inside a removed root survives. Nothing is written when
+/// nothing is superseded. The removals run on the blocking pool and the caller
+/// keeps `tool_mutate` until they finish. Every removal is attempted; failures
+/// are returned together once the rest are done.
+async fn replace_superseded_node(
+    state: &DaemonState,
+    update_to: Option<&str>,
+) -> Result<(), String> {
     let installed = yerd_platform::node::installed(&state.dirs);
     let pairs = node_pairs(&installed);
-    {
+    let removed = {
         let mut guard = state.config.lock().await;
-        let effective =
+        let default =
             yerd_platform::node::default_selector(&state.dirs, guard.node.default.as_deref());
-        let next = if had_default {
-            update
-                .then(|| yerd_core::node::moved_default(effective.as_deref(), &pairs, exact))
-                .flatten()
-        } else {
-            Some(exact.to_owned())
-        };
-        if let Some(next) = next {
-            let mut new = guard.clone();
-            new.node.default = Some(next);
-            if let Err(e) = new.save(&state.config_path) {
-                return internal(format!("config save failed: {e}"));
+        let plan = match update_to {
+            Some(exact) => {
+                yerd_core::node::plan_update(&pairs, exact, default.as_deref(), &guard.node.sites)
             }
+            None => yerd_core::node::plan_prune(&pairs, default.as_deref(), &guard.node.sites),
+        };
+        if plan.removed.is_empty() {
+            return Ok(());
+        }
+        let mut new = guard.clone();
+        new.node.default = plan.default;
+        new.node.sites = plan.prefs;
+        if new != *guard {
+            new.save(&state.config_path).map_err(|e| {
+                tr!(
+                    state.lang(),
+                    "daemon-ipc-config-save-failed",
+                    error = e.to_string()
+                )
+            })?;
             *guard = new;
         }
+        plan.removed
+    };
+    let releases: Vec<_> = installed
+        .into_iter()
+        .filter(|n| removed.contains(&n.version))
+        .collect();
+    let dirs = state.dirs.clone();
+    let lang = state.lang();
+    let failures: Vec<String> = tokio::task::spawn_blocking(move || {
+        releases
+            .iter()
+            .filter_map(|release| {
+                crate::tools::node::uninstall_version(&dirs, release, false)
+                    .err()
+                    .map(|e| {
+                        tr!(
+                            lang,
+                            "daemon-ipc-node-remove-failed",
+                            version = release.version.as_str(),
+                            error = e.to_string()
+                        )
+                    })
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_else(|e| {
+        vec![tr!(
+            lang,
+            "daemon-ipc-node-prune-failed",
+            error = e.to_string()
+        )]
+    });
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
     }
-    reconcile_tool_shims_now(state).await;
-    Response::Ok
+}
+
+/// Marker recording that the one-time prune of superseded Node patches ran.
+fn node_prune_marker(state: &DaemonState) -> std::path::PathBuf {
+    state.dirs.data.join(".node-patches-pruned")
+}
+
+/// One-time startup migration: keep only the newest installed patch of each
+/// Node major, clearing duplicates left by Updates from older Yerd versions.
+/// Patches installed on purpose afterwards are left alone. A failed run
+/// leaves no marker, so the next start tries again.
+pub(crate) async fn prune_superseded_node(state: &DaemonState) {
+    let marker = node_prune_marker(state);
+    if marker.exists() {
+        return;
+    }
+    let _mutate = state.tool_mutate.lock().await;
+    if let Err(message) = replace_superseded_node(state, None).await {
+        tracing::warn!(%message, "pruning superseded Node patches failed");
+        return;
+    }
+    if let Err(e) =
+        std::fs::create_dir_all(&state.dirs.data).and_then(|()| std::fs::write(&marker, ""))
+    {
+        tracing::warn!(error = %e, path = %marker.display(), "writing the Node prune marker failed");
+    }
 }
 
 fn node_pairs(
@@ -3906,7 +4989,11 @@ pub(crate) async fn save_node_version(
         new.node.default = Some(selected.version);
     }
     if let Err(e) = new.save(&state.config_path) {
-        return internal(format!("config save failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-save-failed",
+            error = e.to_string()
+        ));
     }
     *guard = new;
     Response::Ok
@@ -3928,10 +5015,16 @@ pub(crate) async fn site_project_root(
     let Some(root) = root else {
         return Err(Response::Error {
             code: ErrorCode::NotFound,
-            message: format!("no site named '{name}'"),
+            message: tr!(state.lang(), "daemon-ipc-no-site-named", name = name),
         });
     };
-    std::fs::canonicalize(root).map_err(|e| internal(format!("cannot resolve site root: {e}")))
+    std::fs::canonicalize(root).map_err(|e| {
+        internal(tr!(
+            state.lang(),
+            "daemon-ipc-site-root-unresolved",
+            error = e.to_string()
+        ))
+    })
 }
 
 /// Every registered site's canonical project root, for naming preference roots.
@@ -4025,7 +5118,11 @@ async fn available_node_with(
             crate::node_updates::store(state, crate::tools::node::latest_by_major(&majors)).await;
             Response::AvailableNode { majors }
         }
-        Err(e) => internal(format!("couldn't load the Node release index: {e}")),
+        Err(e) => internal(tr!(
+            state.lang(),
+            "daemon-ipc-node-index-failed",
+            error = e.to_string()
+        )),
     }
 }
 
@@ -4038,8 +5135,10 @@ async fn uninstall_node(version: &str, state: &DaemonState) -> Response {
     if yerd_core::node::numeric_selector(target).map_or(true, |p| p.len() != 3) {
         return Response::Error {
             code: ErrorCode::NotFound,
-            message: format!(
-                "expected an exact installed Node version such as 24.1.0, got {version:?}"
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-node-version-expected",
+                version = format!("{version:?}")
             ),
         };
     }
@@ -4055,22 +5154,28 @@ async fn uninstall_node(version: &str, state: &DaemonState) -> Response {
         Err(yerd_core::node::UninstallRefusal::NotInstalled) => {
             return Response::Error {
                 code: ErrorCode::NotFound,
-                message: format!("Node {target} is not installed"),
+                message: tr!(
+                    state.lang(),
+                    "daemon-ipc-node-not-installed",
+                    version = target
+                ),
             }
         }
         Err(yerd_core::node::UninstallRefusal::IsDefault) => {
             return Response::Error {
                 code: ErrorCode::InvalidPath,
-                message: format!(
-                    "Node {target} is the global default - set another version as default first"
-                ),
+                message: tr!(state.lang(), "daemon-ipc-node-is-default", version = target),
             }
         }
     };
     let Some(release) = installed.iter().find(|n| n.version == target) else {
         return Response::Error {
             code: ErrorCode::NotFound,
-            message: format!("Node {target} is not installed"),
+            message: tr!(
+                state.lang(),
+                "daemon-ipc-node-not-installed",
+                version = target
+            ),
         };
     };
     {
@@ -4082,7 +5187,11 @@ async fn uninstall_node(version: &str, state: &DaemonState) -> Response {
         }
         if new != *guard {
             if let Err(e) = new.save(&state.config_path) {
-                return internal(format!("config save failed: {e}"));
+                return internal(tr!(
+                    state.lang(),
+                    "daemon-ipc-config-save-failed",
+                    error = e.to_string()
+                ));
             }
             *guard = new;
         }
@@ -4094,7 +5203,7 @@ async fn uninstall_node(version: &str, state: &DaemonState) -> Response {
     ) {
         return Response::Error {
             code: tool_error_code(&e),
-            message: e.to_string(),
+            message: e.localized(state.lang()),
         };
     }
     reconcile_tool_shims_now(state).await;
@@ -4116,7 +5225,11 @@ async fn clear_node_version(site: &str, state: &DaemonState) -> Response {
     let mut new = guard.clone();
     new.node.sites.remove(&key);
     if let Err(e) = new.save(&state.config_path) {
-        return internal(format!("config save failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-ipc-config-save-failed",
+            error = e.to_string()
+        ));
     }
     *guard = new;
     Response::Ok
@@ -4132,7 +5245,10 @@ async fn node_site_response(name: &str, state: &DaemonState) -> Response {
     let entry = match site_project_root(state, name).await {
         Ok(root) => resolve_node(name, &state.dirs, &root, configured.as_deref(), &prefs),
         Err(Response::Error { message, .. }) => node_error_entry(name, message),
-        Err(_) => node_error_entry(name, format!("cannot resolve site '{name}'")),
+        Err(_) => node_error_entry(
+            name,
+            tr!(state.lang(), "daemon-ipc-site-unresolved", name = name),
+        ),
     };
     Response::NodeSite {
         preference: entry.preference,
@@ -4160,19 +5276,31 @@ async fn node_sites_response(state: &DaemonState) -> Response {
         .map(|s| (s.name().to_owned(), s.document_root().to_path_buf()))
         .collect();
     let dirs = state.dirs.clone();
+    let lang = state.lang();
     let sweep = tokio::task::spawn_blocking(move || {
         sites
             .into_iter()
             .map(|(name, root)| match std::fs::canonicalize(root) {
                 Ok(root) => resolve_node(&name, &dirs, &root, configured.as_deref(), &prefs),
-                Err(e) => node_error_entry(&name, format!("cannot resolve site root: {e}")),
+                Err(e) => node_error_entry(
+                    &name,
+                    tr!(
+                        lang,
+                        "daemon-ipc-site-root-unresolved",
+                        error = e.to_string()
+                    ),
+                ),
             })
             .collect()
     })
     .await;
     match sweep {
         Ok(sites) => Response::NodeSites { sites },
-        Err(e) => internal(format!("node sites task failed: {e}")),
+        Err(e) => internal(tr!(
+            state.lang(),
+            "daemon-ipc-node-sites-task-failed",
+            error = e.to_string()
+        )),
     }
 }
 
@@ -4261,6 +5389,50 @@ mod tests {
     use yerd_platform::PlatformDirs;
 
     use crate::test_support::state_in;
+
+    #[test]
+    fn cli_path_prefers_an_absolute_override() {
+        let exe = std::path::Path::new("/opt/yerd-2/bin/yerdd");
+        let cases = [
+            (None, Some(exe), Some("/opt/yerd-2/bin/yerd")),
+            (Some("/sw/bin/yerd"), Some(exe), Some("/sw/bin/yerd")),
+            (Some("/sw/bin/yerd"), None, Some("/sw/bin/yerd")),
+            (Some("bin/yerd"), Some(exe), Some("/opt/yerd-2/bin/yerd")),
+            (Some(""), Some(exe), Some("/opt/yerd-2/bin/yerd")),
+            (
+                Some("/sw/bin/yerd-stable"),
+                Some(exe),
+                Some("/opt/yerd-2/bin/yerd"),
+            ),
+            (None, None, None),
+        ];
+        for (override_path, daemon_exe, want) in cases {
+            assert_eq!(
+                cli_path(override_path.map(Into::into), daemon_exe),
+                want.map(std::path::PathBuf::from),
+                "{override_path:?} {daemon_exe:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn checked_override_rejects_a_missing_or_misnamed_yerd() {
+        let exists = |path: &std::path::Path| path == std::path::Path::new("/sw/bin/yerd");
+        assert_eq!(checked_override(None, exists), Ok(None));
+        assert_eq!(checked_override(Some("".into()), exists), Ok(None));
+        assert_eq!(
+            checked_override(Some("/sw/bin/yerd".into()), exists),
+            Ok(Some("/sw/bin/yerd".into()))
+        );
+        for rejected in [
+            "/run/current-system/sw/bin/yerd",
+            "bin/yerd",
+            "/sw/bin/yerd-stable",
+        ] {
+            let err = checked_override(Some(rejected.into()), exists).unwrap_err();
+            assert!(err.contains(rejected), "{err}");
+        }
+    }
 
     #[test]
     fn self_forward_matches_only_loopback_on_bound_ports() {
@@ -4568,6 +5740,34 @@ mod tests {
             }
             other => panic!("expected ResponseHeaders, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn add_proxy_onto_a_lan_site_port_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        state
+            .config
+            .lock()
+            .await
+            .lan_ports
+            .parked
+            .insert("/srv/shop".to_owned(), 7400);
+
+        let resp = dispatch(
+            Request::AddProxy {
+                name: "vite".into(),
+                url: "http://127.0.0.1:7400".into(),
+            },
+            &state,
+        )
+        .await;
+        match resp {
+            Response::Error { code, .. } => assert_eq!(code, ErrorCode::PortInUse),
+            other => panic!("expected PortInUse error, got {other:?}"),
+        }
+        assert!(state.config.lock().await.proxies.is_empty());
+        assert!(!state.config_path.exists());
     }
 
     #[tokio::test]
@@ -4934,6 +6134,165 @@ Subject: Captured\r\n\r\nhi\r\n";
                 .map(|r| r.site.as_str()),
             Some("blog")
         );
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[tokio::test]
+    async fn site_process_requests_mutate_config_and_reach_the_registry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let docroot = tmp.path().join("blog");
+        std::fs::create_dir_all(&docroot).unwrap();
+        let state = state_in(tmp.path());
+        let linked = dispatch(
+            Request::Link {
+                name: "blog".into(),
+                path: docroot,
+            },
+            &state,
+        )
+        .await;
+        assert!(matches!(linked, Response::Ok), "got {linked:?}");
+        let vite = yerd_ipc::SiteProcessSpec {
+            name: "vite".into(),
+            command: "npm run dev".into(),
+            cwd: None,
+            kind: yerd_ipc::types::ProcessKind::Daemon,
+            mode: yerd_ipc::types::ProcessMode::OnRequest,
+            readiness: Some(yerd_ipc::types::Readiness::Tcp(5173)),
+            stop_signal: yerd_ipc::types::StopSignal::Term,
+            stop_grace_secs: None,
+        };
+        let added = dispatch(
+            Request::AddSiteProcess {
+                site: "blog".into(),
+                process: vite.clone(),
+            },
+            &state,
+        )
+        .await;
+        assert!(matches!(added, Response::Ok), "got {added:?}");
+
+        let Response::SiteProcesses { sites } = dispatch(Request::ListSiteProcesses, &state).await
+        else {
+            panic!("expected SiteProcesses");
+        };
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].site, "blog");
+        assert_eq!(sites[0].processes[0].spec, vite);
+        assert_eq!(sites[0].idle_timeout_minutes, 15);
+
+        let set = dispatch(
+            Request::SetSiteProcessDefaults {
+                idle_minutes: Some(3),
+                hold_secs: None,
+                failure_cooldown_secs: None,
+                run_timeout_secs: None,
+                alive_secs: None,
+                stop_grace_secs: None,
+                wake_on_shared: None,
+                log_max_mb: None,
+                reset: Vec::new(),
+            },
+            &state,
+        )
+        .await;
+        let Response::SiteProcessDefaults { defaults, built_in } = set else {
+            panic!("expected SiteProcessDefaults, got {set:?}");
+        };
+        assert_eq!(defaults.idle_minutes, 3);
+        assert_eq!(built_in, yerd_ipc::SiteProcessDefaults::default());
+        assert!(matches!(
+            dispatch(Request::GetSiteProcessDefaults, &state).await,
+            Response::SiteProcessDefaults { defaults, .. } if defaults.idle_minutes == 3
+        ));
+        let Response::SiteProcesses { sites } = dispatch(Request::ListSiteProcesses, &state).await
+        else {
+            panic!("expected SiteProcesses");
+        };
+        assert_eq!(sites[0].idle_timeout_minutes, 3);
+        assert_eq!(sites[0].idle_timeout_override, None);
+
+        assert!(matches!(
+            dispatch(
+                Request::SetSiteProcessSettings {
+                    site: "blog".into(),
+                    idle_timeout_minutes: Some(0),
+                    wake_on_shared: None,
+                    reset_idle_timeout: false,
+                    reset_wake_on_shared: false,
+                },
+                &state,
+            )
+            .await,
+            Response::Error {
+                code: ErrorCode::InvalidSetting,
+                ..
+            }
+        ));
+        assert!(matches!(
+            dispatch(
+                Request::SetSiteProcessDefaults {
+                    idle_minutes: None,
+                    hold_secs: Some(0),
+                    failure_cooldown_secs: None,
+                    run_timeout_secs: None,
+                    alive_secs: None,
+                    stop_grace_secs: None,
+                    wake_on_shared: None,
+                    log_max_mb: None,
+                    reset: Vec::new(),
+                },
+                &state,
+            )
+            .await,
+            Response::Error {
+                code: ErrorCode::InvalidSetting,
+                ..
+            }
+        ));
+
+        assert!(matches!(
+            dispatch(
+                Request::SiteProcessLogs {
+                    site: "blog".into(),
+                    name: "vite".into(),
+                    lines: 10,
+                },
+                &state,
+            )
+            .await,
+            Response::SiteProcessLogs { lines } if lines.is_empty()
+        ));
+        assert!(matches!(
+            dispatch(
+                Request::StartSiteProcesses {
+                    site: "ghost".into(),
+                    name: None,
+                },
+                &state,
+            )
+            .await,
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+
+        let removed = dispatch(
+            Request::RemoveSiteProcess {
+                site: "blog".into(),
+                name: "vite".into(),
+            },
+            &state,
+        )
+        .await;
+        assert!(matches!(removed, Response::Ok), "got {removed:?}");
+        let Response::SiteProcesses { sites } = dispatch(Request::ListSiteProcesses, &state).await
+        else {
+            panic!("expected SiteProcesses");
+        };
+        assert!(sites.is_empty());
+        state.site_processes.shutdown().await;
     }
 
     #[tokio::test]
@@ -5648,6 +7007,39 @@ Subject: Captured\r\n\r\nhi\r\n";
     }
 
     #[tokio::test]
+    async fn dispatch_status_reads_resolver_through_the_injected_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = state_in(tmp.path());
+        let report = match dispatch(Request::Status, &state).await {
+            Response::Status { report } => report,
+            other => panic!("expected Status, got {other:?}"),
+        };
+        assert_eq!(report.resolver_installed, Some(true));
+        assert_eq!(report.resolver_points_to, None);
+
+        state.resolver = Arc::new(yerd_platform::FakeResolverInstaller {
+            target: Some("127.0.0.1:53".parse().unwrap()),
+            ..yerd_platform::FakeResolverInstaller::default()
+        });
+        let report = match dispatch(Request::Status, &state).await {
+            Response::Status { report } => report,
+            other => panic!("expected Status, got {other:?}"),
+        };
+        assert_eq!(report.resolver_installed, Some(false));
+        assert_eq!(report.resolver_points_to.as_deref(), Some("127.0.0.1:53"));
+
+        state.resolver = Arc::new(yerd_platform::FakeResolverInstaller {
+            target: Some(state.dns_addr),
+            ..yerd_platform::FakeResolverInstaller::default()
+        });
+        let report = match dispatch(Request::Status, &state).await {
+            Response::Status { report } => report,
+            other => panic!("expected Status, got {other:?}"),
+        };
+        assert_eq!(report.resolver_points_to, None);
+    }
+
+    #[tokio::test]
     async fn dispatch_diagnose_flags_missing_php() {
         let tmp = tempfile::tempdir().unwrap();
         let state = state_in(tmp.path());
@@ -5679,6 +7071,73 @@ Subject: Captured\r\n\r\nhi\r\n";
                     .expect("override finding present");
                 assert!(finding.detail.contains("bind-address"), "{finding:?}");
                 assert!(finding.detail.contains("50-local.cnf"), "{finding:?}");
+            }
+            other => panic!("expected Diagnoses, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn diagnose_and_doctor_fix_report_a_stale_resolver() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = state_in(tmp.path());
+        state.resolver = Arc::new(yerd_platform::FakeResolverInstaller {
+            installed: std::collections::BTreeSet::from(["test".to_owned()]),
+            lookup: Some(vec![std::net::IpAddr::from([127, 0, 0, 1])]),
+            resolvers: vec![
+                yerd_platform::InstalledResolver {
+                    tld: "test".to_owned(),
+                    path: "/etc/resolver/test".into(),
+                },
+                yerd_platform::InstalledResolver {
+                    tld: "old".to_owned(),
+                    path: "/etc/resolver/old".into(),
+                },
+            ],
+            ..yerd_platform::FakeResolverInstaller::default()
+        });
+        let stale_remedies = |items: &[yerd_ipc::Diagnosis]| {
+            items
+                .iter()
+                .filter(|d| d.code == yerd_ipc::DiagnosisCode::StaleResolver)
+                .map(|d| d.remedy.clone().unwrap_or_default())
+                .collect::<Vec<_>>()
+        };
+        match dispatch(Request::Diagnose, &state).await {
+            Response::Diagnoses { items } => {
+                assert_eq!(stale_remedies(&items), vec!["sudo rm /etc/resolver/old"]);
+                assert!(!items
+                    .iter()
+                    .any(|d| d.code == yerd_ipc::DiagnosisCode::AllGood));
+                assert!(!items
+                    .iter()
+                    .any(|d| d.code == yerd_ipc::DiagnosisCode::TldNotResolving));
+            }
+            other => panic!("expected Diagnoses, got {other:?}"),
+        }
+        match dispatch(Request::DoctorFix, &state).await {
+            Response::DoctorFix { report } => {
+                assert_eq!(
+                    stale_remedies(&report.manual),
+                    vec!["sudo rm /etc/resolver/old"]
+                );
+            }
+            other => panic!("expected DoctorFix, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn diagnose_flags_a_probe_name_that_does_not_resolve() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = state_in(tmp.path());
+        state.resolver = Arc::new(yerd_platform::FakeResolverInstaller {
+            installed: std::collections::BTreeSet::from(["test".to_owned()]),
+            ..yerd_platform::FakeResolverInstaller::default()
+        });
+        match dispatch(Request::Diagnose, &state).await {
+            Response::Diagnoses { items } => {
+                assert!(items
+                    .iter()
+                    .any(|d| d.code == yerd_ipc::DiagnosisCode::TldNotResolving));
             }
             other => panic!("expected Diagnoses, got {other:?}"),
         }
@@ -5729,6 +7188,92 @@ Subject: Captured\r\n\r\nhi\r\n";
             }
             other => panic!("expected DoctorFix, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_doctor_fix_clears_a_stale_service_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        state.config.lock().await.services.instances.insert(
+            "mariadb".to_owned(),
+            yerd_config::ServiceInstance::default(),
+        );
+
+        match dispatch(Request::Diagnose, &state).await {
+            Response::Diagnoses { items } => assert!(items
+                .iter()
+                .any(|d| d.code == yerd_ipc::DiagnosisCode::StaleServiceEntry)),
+            other => panic!("expected Diagnosis, got {other:?}"),
+        }
+
+        match dispatch(Request::DoctorFix, &state).await {
+            Response::DoctorFix { report } => {
+                let fix = report
+                    .performed
+                    .iter()
+                    .find(|r| r.code == yerd_ipc::DiagnosisCode::StaleServiceEntry)
+                    .expect("stale entry fix should have run");
+                assert!(fix.ok, "{}", fix.message);
+                assert!(fix.message.contains("MariaDB"), "{}", fix.message);
+                assert!(!report
+                    .manual
+                    .iter()
+                    .any(|d| d.code == yerd_ipc::DiagnosisCode::StaleServiceEntry));
+            }
+            other => panic!("expected DoctorFix, got {other:?}"),
+        }
+        assert!(!state
+            .config
+            .lock()
+            .await
+            .services
+            .instances
+            .contains_key("mariadb"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_doctor_fix_clears_a_stale_entry_beside_macos_config_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        state.config.lock().await.services.instances.insert(
+            "mariadb".to_owned(),
+            yerd_config::ServiceInstance::default(),
+        );
+        let data = crate::test_support::seed_macos_service_files(&state.dirs, "mariadb");
+        let lists_stale = |resp: Response| match resp {
+            Response::Diagnoses { items } => items
+                .iter()
+                .any(|d| d.code == yerd_ipc::DiagnosisCode::StaleServiceEntry),
+            other => panic!("expected Diagnosis, got {other:?}"),
+        };
+
+        assert!(lists_stale(dispatch(Request::Diagnose, &state).await));
+
+        match dispatch(Request::DoctorFix, &state).await {
+            Response::DoctorFix { report } => {
+                let fix = report
+                    .performed
+                    .iter()
+                    .find(|r| r.code == yerd_ipc::DiagnosisCode::StaleServiceEntry)
+                    .expect("stale entry fix should have run");
+                assert!(fix.ok, "{}", fix.message);
+                assert!(fix.message.contains("MariaDB"), "{}", fix.message);
+                assert!(!report
+                    .manual
+                    .iter()
+                    .any(|d| d.code == yerd_ipc::DiagnosisCode::StaleServiceEntry));
+            }
+            other => panic!("expected DoctorFix, got {other:?}"),
+        }
+        assert!(!state
+            .config
+            .lock()
+            .await
+            .services
+            .instances
+            .contains_key("mariadb"));
+        assert!(data.is_file());
+        assert!(!lists_stale(dispatch(Request::Diagnose, &state).await));
     }
 
     /// Lay down a fake installed version: `data/php/php-<v>/{sbin/php-fpm,bin/php}`.
@@ -5839,6 +7384,144 @@ Subject: Captured\r\n\r\nhi\r\n";
     }
 
     #[tokio::test]
+    async fn php_logs_not_installed_is_not_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        match dispatch(
+            Request::PhpLogs {
+                version: PhpVersion::new(8, 5),
+                lines: 10,
+            },
+            &state,
+        )
+        .await
+        {
+            Response::Error { code, .. } => assert_eq!(code, ErrorCode::NotFound),
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn php_logs_tails_the_current_runs_fpm_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        let v = PhpVersion::new(8, 4);
+        let log = {
+            let mut mgr = state.php_manager.lock().await;
+            mgr.set_binaries(std::iter::once((v, tmp.path().join("php-fpm"))).collect());
+            mgr.error_log_path(v).unwrap()
+        };
+
+        let empty = dispatch(
+            Request::PhpLogs {
+                version: v,
+                lines: 10,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(empty, Response::PhpLogs { lines: vec![] });
+
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "one\ntwo\nPHP Fatal error: boom\n").unwrap();
+        let tail = dispatch(
+            Request::PhpLogs {
+                version: v,
+                lines: 2,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(
+            tail,
+            Response::PhpLogs {
+                lines: vec!["two".into(), "PHP Fatal error: boom".into()]
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn install_go_through_the_dispatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        let tgz = crate::tools::go::fixtures::go_tarball();
+        let dl = crate::tools::go::fixtures::online(&crate::ext_install::sha256_hex(&tgz), tgz);
+        let tool = crate::tools::Tool::parse("go").unwrap();
+        assert!(matches!(
+            install_tool_with(tool, &state, &dl).await,
+            Response::Ok
+        ));
+        let status = crate::tools::status(&state.dirs, tool, None);
+        assert!(status.installed);
+        assert_eq!(status.version.as_deref(), Some("1.27.4"));
+        assert_eq!(status.binaries, vec!["go", "gofmt"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn install_laravel_cli_through_the_dispatch_reinstalls_and_lists_no_commands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        let dl =
+            crate::tools::laravel_cli::fixtures::online("#!/bin/sh\necho 'Laravel CLI 0.5.0'\n");
+        let tool = crate::tools::Tool::parse("laravel-cli").unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                install_tool_with(tool, &state, &dl).await,
+                Response::Ok
+            ));
+        }
+        let status = crate::tools::list_status(&state.dirs, None)
+            .into_iter()
+            .find(|t| t.id == "laravel-cli")
+            .unwrap();
+        assert!(status.installed);
+        assert_eq!(status.version.as_deref(), Some("0.5.0"));
+        assert!(status.binaries.is_empty());
+        assert!(!status.external);
+        assert!(!tool.accepts_external());
+        assert!(crate::tools::laravel_cli::bin_path(&state.dirs).is_file());
+        assert!(
+            std::fs::symlink_metadata(crate::tools::bin_dir(&state.dirs).join("laravel")).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn uninstall_forgets_pending_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        let dir = state.dirs.data.join("tools").join("composer");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".version"), "2.8.1").unwrap();
+        state
+            .tool_update_ids
+            .write()
+            .await
+            .insert("composer".to_owned());
+        let before = crate::tool_updates::generation(&state);
+        assert!(matches!(
+            uninstall_tool("composer", &state).await,
+            Response::Ok
+        ));
+        assert!(state.tool_update_ids.read().await.is_empty());
+        assert!(crate::tool_updates::generation(&state) > before);
+        assert_eq!(build_status_report(&state).await.tool_updates, 0);
+    }
+
+    #[tokio::test]
+    async fn uninstall_rustup_is_refused_with_not_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        match uninstall_tool("rustup", &state).await {
+            Response::Error { code, message } => {
+                assert_eq!(code, ErrorCode::NotFound);
+                assert!(message.contains("rustup self uninstall"), "{message}");
+            }
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn uninstall_php_not_installed_is_not_found() {
         let tmp = tempfile::tempdir().unwrap();
         let state = state_in(tmp.path());
@@ -5893,6 +7576,44 @@ Subject: Captured\r\n\r\nhi\r\n";
                 assert!(message.contains("app"), "{message}");
             }
             other => panic!("expected InvalidPath (in use), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn uninstall_php_ignores_laravel_rust_sites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        fake_install(&state.dirs, PhpVersion::new(8, 5));
+        let app_dir = tmp.path().join("rusty");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(
+            app_dir.join("Cargo.toml"),
+            "[dependencies]\nlaravel-rust = \"0.1\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            dispatch(
+                Request::Link {
+                    name: "rusty".into(),
+                    path: app_dir,
+                },
+                &state,
+            )
+            .await,
+            Response::Ok
+        ));
+        match dispatch(
+            Request::UninstallPhp {
+                version: PhpVersion::new(8, 5),
+            },
+            &state,
+        )
+        .await
+        {
+            Response::PhpVersions { installed, .. } => {
+                assert!(!installed.contains(&PhpVersion::new(8, 5)), "{installed:?}");
+            }
+            other => panic!("expected PhpVersions, got {other:?}"),
         }
     }
 
@@ -6099,7 +7820,7 @@ Subject: Captured\r\n\r\nhi\r\n";
         std::fs::create_dir_all(ext_dir.parent().unwrap()).unwrap();
         std::fs::write(&ext_dir, b"not a directory").unwrap();
 
-        assert!(xdebug_files_left(&state.dirs, v85).is_err());
+        assert!(xdebug_files_left(yerd_core::Language::En, &state.dirs, v85).is_err());
         let resp = dispatch(Request::UninstallPhp { version: v85 }, &state).await;
         match resp {
             Response::Error { code, message } => {
@@ -6115,7 +7836,10 @@ Subject: Captured\r\n\r\nhi\r\n";
         }
 
         std::fs::remove_file(&ext_dir).unwrap();
-        assert_eq!(xdebug_files_left(&state.dirs, v85), Ok(false));
+        assert_eq!(
+            xdebug_files_left(yerd_core::Language::En, &state.dirs, v85),
+            Ok(false)
+        );
         let again = dispatch(Request::UninstallPhp { version: v85 }, &state).await;
         assert!(
             matches!(
@@ -6267,6 +7991,92 @@ Subject: Captured\r\n\r\nhi\r\n";
             }
             other => panic!("expected Sites, got {other:?}"),
         }
+    }
+
+    /// Regression for #350 and #365: `SetDefaultPhp` re-resolves unpinned parked
+    /// and linked sites, in `ListSites` and in the live router the proxy serves
+    /// from, while a pinned site keeps its version until `ClearPhp`.
+    #[tokio::test]
+    async fn set_default_php_re_resolves_existing_unpinned_sites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        let v84 = PhpVersion::new(8, 4);
+        let v85 = PhpVersion::new(8, 5);
+        fake_install(&state.dirs, v84);
+        fake_install(&state.dirs, v85);
+        assert!(matches!(
+            dispatch(Request::SetDefaultPhp { version: v84 }, &state).await,
+            Response::Ok
+        ));
+
+        let sites_root = tmp.path().join("sites");
+        std::fs::create_dir_all(sites_root.join("alpha")).unwrap();
+        std::fs::create_dir_all(sites_root.join("beta")).unwrap();
+        assert!(matches!(
+            dispatch(Request::Park { path: sites_root }, &state).await,
+            Response::Ok
+        ));
+        assert!(matches!(
+            dispatch(
+                Request::SetPhp {
+                    name: "beta".into(),
+                    version: v84,
+                },
+                &state
+            )
+            .await,
+            Response::Ok
+        ));
+        let app_dir = tmp.path().join("app");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        assert!(matches!(
+            dispatch(
+                Request::Link {
+                    name: "app".into(),
+                    path: app_dir,
+                },
+                &state
+            )
+            .await,
+            Response::Ok
+        ));
+
+        let resp = dispatch(Request::SetDefaultPhp { version: v85 }, &state).await;
+        assert!(matches!(resp, Response::Ok), "got {resp:?}");
+
+        let Response::Sites { sites } = dispatch(Request::ListSites, &state).await else {
+            panic!("expected Sites");
+        };
+        let unpinned_parked = ("alpha", v85);
+        let pinned_parked = ("beta", v84);
+        let linked = ("app", v85);
+        for (name, expected) in [unpinned_parked, pinned_parked, linked] {
+            let listed = sites.iter().find(|s| s.site.name() == name).unwrap();
+            assert_eq!(listed.site.php(), expected, "ListSites {name}");
+            let served = state
+                .router
+                .read()
+                .await
+                .get(name)
+                .map(yerd_core::Site::php);
+            assert_eq!(served, Some(expected), "router {name}");
+        }
+
+        let resp = dispatch(
+            Request::ClearPhp {
+                name: "beta".into(),
+            },
+            &state,
+        )
+        .await;
+        assert!(matches!(resp, Response::Ok), "got {resp:?}");
+        let beta = state
+            .router
+            .read()
+            .await
+            .get("beta")
+            .map(yerd_core::Site::php);
+        assert_eq!(beta, Some(v85));
     }
 
     #[tokio::test]
@@ -7022,6 +8832,33 @@ Subject: Captured\r\n\r\nhi\r\n";
         }
     }
 
+    /// The status report's per-version `update_available` (the sidebar PHP
+    /// badge's source) follows the update cache and clears once the installed
+    /// build catches up, whichever client installed it.
+    #[tokio::test]
+    async fn status_php_rows_follow_cached_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        fake_install_build(&state.dirs, PhpVersion::new(8, 5), "8.5.6", 1);
+        state
+            .php_updates
+            .write()
+            .await
+            .insert(PhpVersion::new(8, 5), ("8.5.7".to_owned(), 1));
+
+        assert_eq!(
+            build_status_report(&state).await.php[0].update_available,
+            Some("8.5.7-1".into())
+        );
+
+        fake_install_build(&state.dirs, PhpVersion::new(8, 5), "8.5.7", 1);
+
+        assert_eq!(
+            build_status_report(&state).await.php[0].update_available,
+            None
+        );
+    }
+
     /// A legacy install (no `.yerd-revision`, so revision 0) is offered the
     /// c-ares-cutover rebuild of the *same* patch - the auto-heal contract.
     #[tokio::test]
@@ -7482,7 +9319,7 @@ Subject: Captured\r\n\r\nhi\r\n";
                 source,
                 ..
             } => {
-                assert_eq!(source, yerd_ipc::UpdateSource::Cached);
+                assert_eq!(source, yerd_ipc::UpdateSource::Unverified);
                 assert_eq!(
                     latest_stable, None,
                     "a bad-signature manifest must not be trusted"
@@ -7491,6 +9328,24 @@ Subject: Captured\r\n\r\nhi\r\n";
             other => panic!("expected UpdateStatus, got {other:?}"),
         }
         assert!(state.yerd_update.read().await.is_empty());
+    }
+
+    /// A captive portal answering the `.minisig` URL with HTML is not a signature
+    /// mismatch, so it must not be reported as unverified.
+    #[tokio::test]
+    async fn check_update_treats_a_non_signature_body_as_unreachable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        let mut signed = crate::test_support::sign_manifest(LATEST_MANIFEST);
+        signed.minisig = "<html>Sign in to the network</html>".to_owned();
+        let dl = ManifestDl(signed);
+        let resp = crate::self_update::check_update(None, &state, &dl, dl.key()).await;
+        match resp {
+            Response::UpdateStatus { source, .. } => {
+                assert_eq!(source, yerd_ipc::UpdateSource::Cached);
+            }
+            other => panic!("expected UpdateStatus, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -7793,6 +9648,53 @@ Subject: Captured\r\n\r\nhi\r\n";
     }
 
     #[tokio::test]
+    async fn stage_update_reports_an_unverified_manifest_apart_from_offline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        let dl = ManifestDl::new(LATEST_MANIFEST);
+        let other = crate::test_support::sign_manifest(LATEST_MANIFEST);
+        let resp = crate::self_update::stage_update(
+            None,
+            &state,
+            &dl,
+            &other.public_key,
+            Ok(InstallMode::Package),
+        )
+        .await;
+        match resp {
+            Response::Error { message, .. } => {
+                assert!(message.contains("couldn't verify"), "got: {message}");
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+        assert!(!state.dirs.cache.join("update").exists());
+    }
+
+    #[tokio::test]
+    async fn stage_update_reports_an_unreachable_server_as_offline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        let dl = ManifestDl::new(LATEST_MANIFEST);
+        let resp = crate::self_update::stage_update(
+            None,
+            &state,
+            &FailingDl,
+            dl.key(),
+            Ok(InstallMode::Package),
+        )
+        .await;
+        match resp {
+            Response::Error { message, .. } => {
+                assert!(
+                    message.contains("could not fetch releases"),
+                    "got: {message}"
+                );
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn stage_update_rejects_verification_failure_and_writes_nothing() {
         if !matches!(
             yerd_update::Platform::current(),
@@ -7918,6 +9820,133 @@ Subject: Captured\r\n\r\nhi\r\n";
             build_status_report(&state).await.symlink_protection,
             "status report back on"
         );
+    }
+
+    #[tokio::test]
+    async fn set_language_persists_config_updates_cell_and_status() {
+        use yerd_core::Language;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        assert_eq!(state.lang(), Language::En);
+        assert_eq!(
+            build_status_report(&state).await.language,
+            Some(Language::En)
+        );
+
+        for language in [
+            Language::Fr,
+            Language::Es,
+            Language::Nl,
+            Language::De,
+            Language::Zh,
+            Language::En,
+        ] {
+            assert_eq!(
+                dispatch(Request::SetLanguage { language }, &state).await,
+                Response::Ok
+            );
+            assert_eq!(state.config.lock().await.language, Some(language));
+            assert_eq!(state.lang(), language);
+            let reloaded = yerd_config::Config::load(&state.config_path).unwrap();
+            assert_eq!(reloaded.language, Some(language));
+            assert_eq!(build_status_report(&state).await.language, Some(language));
+        }
+    }
+
+    /// A failing request on a state whose language cell is French renders its
+    /// error in French, and the same request on an English state stays English.
+    #[tokio::test]
+    async fn error_messages_follow_the_state_language() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(state_in(tmp.path()));
+        let req = || Request::GetMail {
+            id: "nope".to_owned(),
+        };
+        assert_eq!(
+            dispatch(req(), &state).await,
+            Response::Error {
+                code: ErrorCode::NotFound,
+                message: "no captured mail with id nope".to_owned(),
+            }
+        );
+        state.language.set(yerd_core::Language::Fr);
+        assert_eq!(
+            dispatch(req(), &state).await,
+            Response::Error {
+                code: ErrorCode::NotFound,
+                message: "aucun e-mail capturé avec l'id nope".to_owned(),
+            }
+        );
+        state.language.set(yerd_core::Language::Es);
+        let Response::Error { message, .. } = respond(
+            Request::JobStatus {
+                job_id: "job-999".to_owned(),
+                cursor: 0,
+            },
+            &state,
+        )
+        .await
+        else {
+            panic!("expected an error");
+        };
+        assert_eq!(message, "tarea desconocida job-999");
+    }
+
+    #[tokio::test]
+    async fn set_db_snapshot_keep_refuses_zero_and_persists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        match dispatch(Request::SetDbSnapshotKeep { keep: 0 }, &state).await {
+            Response::Error { code, .. } => assert_eq!(code, ErrorCode::InvalidSetting),
+            other => panic!("expected InvalidSetting, got {other:?}"),
+        }
+        assert_eq!(state.config.lock().await.db_snapshot_keep, None);
+
+        assert_eq!(
+            dispatch(Request::SetDbSnapshotKeep { keep: 5 }, &state).await,
+            Response::Ok
+        );
+        assert_eq!(state.config.lock().await.db_snapshot_keep, Some(5));
+        let reloaded = yerd_config::Config::load(&state.config_path).unwrap();
+        assert_eq!(reloaded.db_snapshot_keep, Some(5));
+    }
+
+    #[tokio::test]
+    async fn db_snapshot_jobs_reject_non_sql_services_synchronously() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(state_in(tmp.path()));
+        for req in [
+            Request::CreateDbSnapshot {
+                service: "redis".into(),
+                name: "app".into(),
+                snapshot_name: None,
+            },
+            Request::RestoreDbSnapshot {
+                service: "redis".into(),
+                name: "app".into(),
+                id: "20261209T143005000Z".into(),
+                skip_snapshot: false,
+            },
+            Request::ImportDatabase {
+                service: "redis".into(),
+                name: "app".into(),
+                path: std::path::PathBuf::from("/tmp/app.sql"),
+            },
+            Request::ListDbSnapshots {
+                service: "redis".into(),
+                name: "app".into(),
+            },
+            Request::DeleteDbSnapshot {
+                service: "redis".into(),
+                name: "app".into(),
+                id: "20261209T143005000Z".into(),
+            },
+        ] {
+            match respond(req, &state).await {
+                Response::Error { code, .. } => assert_eq!(code, ErrorCode::InvalidPath),
+                other => panic!("expected a synchronous error, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -8234,9 +10263,13 @@ Subject: Captured\r\n\r\nhi\r\n";
 
     #[test]
     fn legacy_install_gate_blocks_only_unconfirmed_legacy() {
-        assert!(legacy_install_gate(PhpVersion::new(8, 5), false).is_none());
-        assert!(legacy_install_gate(PhpVersion::new(7, 4), true).is_none());
-        match legacy_install_gate(PhpVersion::new(7, 4), false) {
+        assert!(
+            legacy_install_gate(yerd_core::Language::En, PhpVersion::new(8, 5), false).is_none()
+        );
+        assert!(
+            legacy_install_gate(yerd_core::Language::En, PhpVersion::new(7, 4), true).is_none()
+        );
+        match legacy_install_gate(yerd_core::Language::En, PhpVersion::new(7, 4), false) {
             Some(Response::Error { code, .. }) => assert_eq!(code, ErrorCode::LegacyRestricted),
             other => panic!("expected LegacyRestricted, got {other:?}"),
         }
@@ -8281,6 +10314,44 @@ Subject: Captured\r\n\r\nhi\r\n";
         let before = state.config.lock().await.php.default;
         adopt_default_if_unset(PhpVersion::new(7, 4), &state).await;
         assert_eq!(state.config.lock().await.php.default, before);
+    }
+
+    #[tokio::test]
+    async fn adopting_a_default_moves_the_web_tool_to_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        state.config.lock().await.php.default = PhpVersion::new(8, 4);
+        crate::tools::stage_and_swap(&state.dirs, crate::tools::Tool::Adminer, "v6.3.2", |s| {
+            std::fs::write(s.join("adminer.php"), "<?php")
+                .map_err(|e| crate::tools::ToolError::Io(e.to_string()))
+        })
+        .unwrap();
+        assert!(crate::web_tools::write_files(&state.dirs));
+        crate::web_tools::refresh(&state).await;
+        let routed_php = |state: &DaemonState| {
+            let router = state.router.try_read().unwrap();
+            match router
+                .web_tool(yerd_core::WebToolKind::Adminer)
+                .map(yerd_core::WebTool::backend)
+            {
+                Some(yerd_core::WebToolBackend::Php { php, .. }) => Some(*php),
+                _ => None,
+            }
+        };
+        assert_eq!(routed_php(&state), Some(PhpVersion::new(8, 4)));
+
+        adopt_default_if_unset(PhpVersion::new(8, 3), &state).await;
+        assert_eq!(state.config.lock().await.php.default, PhpVersion::new(8, 3));
+        assert_eq!(routed_php(&state), Some(PhpVersion::new(8, 3)));
+        let notified = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            state.watch_dirty.notified(),
+        )
+        .await;
+        assert!(
+            notified.is_ok(),
+            "adopting a default must wake the router rebuild"
+        );
     }
 
     // ---------- pure helpers ----------
@@ -8339,6 +10410,171 @@ Subject: Captured\r\n\r\nhi\r\n";
         assert_eq!(path_needs_setup(&state).await, Some(false));
         #[cfg(not(unix))]
         assert_eq!(path_needs_setup(&state).await, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn path_needs_setup_ignores_a_tool_without_commands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        crate::tools::stage_and_swap(&state.dirs, crate::tools::Tool::LaravelCli, "0.5.0", |s| {
+            std::fs::write(s.join("laravel"), "bin")
+                .map_err(|e| crate::tools::ToolError::Io(e.to_string()))
+        })
+        .unwrap();
+        assert_eq!(path_needs_setup(&state).await, Some(false));
+    }
+
+    #[tokio::test]
+    async fn adminer_install_and_uninstall_refresh_the_route() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        crate::tools::stage_and_swap(&state.dirs, crate::tools::Tool::Adminer, "v6.3.2", |s| {
+            std::fs::write(s.join("adminer.php"), "<?php")
+                .map_err(|e| crate::tools::ToolError::Io(e.to_string()))
+        })
+        .unwrap();
+        let root = crate::web_tools::adminer_root(&state.dirs);
+
+        let resp = finish_tool_install(
+            crate::tools::Tool::Adminer,
+            &state,
+            &crate::test_support::UrlDl::default(),
+            None,
+        )
+        .await;
+        assert!(matches!(resp, Response::Ok), "{resp:?}");
+        assert!(root.join("index.php").is_file());
+        assert!(root.join("yerd-adminer-plugin.php").is_file());
+        assert_eq!(
+            state
+                .router
+                .read()
+                .await
+                .web_tool(yerd_core::WebToolKind::Adminer)
+                .map(|t| t.domain().as_str().to_owned())
+                .as_deref(),
+            Some("adminer")
+        );
+
+        let resp = uninstall_tool("adminer", &state).await;
+        assert!(matches!(resp, Response::Ok), "{resp:?}");
+        assert!(!root.exists());
+        assert!(state
+            .router
+            .read()
+            .await
+            .web_tool(yerd_core::WebToolKind::Adminer)
+            .is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_adminer_uninstall_restores_its_route() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        crate::tools::stage_and_swap(&state.dirs, crate::tools::Tool::Adminer, "v6.3.2", |s| {
+            std::fs::write(s.join("adminer.php"), "<?php")
+                .map_err(|e| crate::tools::ToolError::Io(e.to_string()))
+        })
+        .unwrap();
+        assert!(crate::web_tools::write_files(&state.dirs));
+        crate::web_tools::refresh(&state).await;
+        let tool_dir = crate::tools::tool_dir(&state.dirs, crate::tools::Tool::Adminer);
+        std::fs::set_permissions(&tool_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let writable = std::fs::File::create(tool_dir.join(".probe")).is_ok();
+        std::fs::remove_file(tool_dir.join(".probe")).ok();
+        if writable {
+            std::fs::set_permissions(&tool_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+
+        let resp = uninstall_tool("adminer", &state).await;
+        std::fs::set_permissions(&tool_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(matches!(resp, Response::Error { .. }), "{resp:?}");
+        assert!(crate::web_tools::adminer_installed(&state.dirs));
+        assert!(crate::web_tools::adminer_root(&state.dirs)
+            .join("index.php")
+            .is_file());
+        assert!(state
+            .router
+            .read()
+            .await
+            .web_tool(yerd_core::WebToolKind::Adminer)
+            .is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn adminer_uninstall_drops_the_route_when_its_wrapper_files_stay() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        crate::tools::stage_and_swap(&state.dirs, crate::tools::Tool::Adminer, "v6.3.2", |s| {
+            std::fs::write(s.join("adminer.php"), "<?php")
+                .map_err(|e| crate::tools::ToolError::Io(e.to_string()))
+        })
+        .unwrap();
+        assert!(crate::web_tools::write_files(&state.dirs));
+        crate::web_tools::refresh(&state).await;
+        let root = crate::web_tools::adminer_root(&state.dirs);
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let writable = std::fs::File::create(root.join(".probe")).is_ok();
+        std::fs::remove_file(root.join(".probe")).ok();
+        if writable {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+
+        let resp = uninstall_tool("adminer", &state).await;
+        let wrapper_stayed = root.join("index.php").is_file();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(matches!(resp, Response::Ok), "{resp:?}");
+        assert!(wrapper_stayed);
+        assert!(!crate::web_tools::adminer_installed(&state.dirs));
+        assert!(state
+            .router
+            .read()
+            .await
+            .web_tool(yerd_core::WebToolKind::Adminer)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn adminer_install_fails_when_its_files_cannot_be_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = state_in(tmp.path());
+        crate::tools::stage_and_swap(&state.dirs, crate::tools::Tool::Adminer, "v6.3.2", |s| {
+            std::fs::write(s.join("adminer.php"), "<?php")
+                .map_err(|e| crate::tools::ToolError::Io(e.to_string()))
+        })
+        .unwrap();
+        std::fs::write(state.dirs.data.join("web-tools"), "a file, not a dir").unwrap();
+
+        let resp = finish_tool_install(
+            crate::tools::Tool::Adminer,
+            &state,
+            &crate::test_support::UrlDl::default(),
+            None,
+        )
+        .await;
+        assert_eq!(
+            resp,
+            Response::Error {
+                code: ErrorCode::Internal,
+                message: tr!(yerd_core::Language::En, "daemon-adminer-files-failed"),
+            }
+        );
+        assert!(crate::web_tools::adminer_installed(&state.dirs));
+        assert!(state
+            .router
+            .read()
+            .await
+            .web_tool(yerd_core::WebToolKind::Adminer)
+            .is_none());
     }
 
     // ---------- additional `dispatch` arms ----------
@@ -8484,6 +10720,102 @@ Subject: Captured\r\n\r\nhi\r\n";
         ));
         assert!(matches!(
             dispatch(Request::DeleteDump { id: 42 }, &state).await,
+            Response::Ok
+        ));
+    }
+
+    #[tokio::test]
+    async fn dispatch_insights_requests_reach_their_handlers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(state_in(tmp.path()));
+        assert!(matches!(
+            respond(
+                Request::SetInsightsEnabled {
+                    site: "blog".into(),
+                    enabled: true,
+                },
+                &state,
+            )
+            .await,
+            Response::Ok
+        ));
+        match dispatch(Request::InsightsStatus, &state).await {
+            Response::InsightsStatus { sites, .. } => assert_eq!(sites, vec!["blog".to_owned()]),
+            other => panic!("expected InsightsStatus, got {other:?}"),
+        }
+        let thresholds = yerd_ipc::InsightsThresholds {
+            duplicate_min: 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            dispatch(Request::SetInsightsThresholds { thresholds }, &state).await,
+            Response::Error {
+                code: ErrorCode::InvalidSetting,
+                ..
+            }
+        ));
+        match dispatch(
+            Request::InsightsOverview {
+                site: "blog".into(),
+                range: yerd_ipc::InsightsRange::OneHour,
+            },
+            &state,
+        )
+        .await
+        {
+            Response::InsightsOverview { overview } => assert_eq!(overview.kpis.requests, 0),
+            other => panic!("expected InsightsOverview, got {other:?}"),
+        }
+        match dispatch(
+            Request::ListInsightsRequests {
+                site: "blog".into(),
+                range: yerd_ipc::InsightsRange::OneDay,
+                query: None,
+                sort: yerd_ipc::InsightsSort::Slowest,
+                limit: 10,
+            },
+            &state,
+        )
+        .await
+        {
+            Response::InsightsRequests { requests } => assert!(requests.is_empty()),
+            other => panic!("expected InsightsRequests, got {other:?}"),
+        }
+        assert!(matches!(
+            dispatch(
+                Request::GetInsightsRequest {
+                    site: "blog".into(),
+                    request_id: "0".repeat(32),
+                    ts_ms: 1,
+                },
+                &state,
+            )
+            .await,
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+        assert!(matches!(
+            dispatch(
+                Request::DismissInsightsIssue {
+                    site: "blog".into(),
+                    key: "00000000000000ff".into(),
+                    dismissed: true,
+                },
+                &state,
+            )
+            .await,
+            Response::Ok
+        ));
+        assert!(matches!(
+            dispatch(
+                Request::ClearInsights {
+                    site: "blog".into()
+                },
+                &state
+            )
+            .await,
             Response::Ok
         ));
     }
@@ -9341,35 +11673,105 @@ mod node_tests {
         );
     }
 
+    fn installed_versions(state: &DaemonState) -> Vec<String> {
+        yerd_platform::node::installed(&state.dirs)
+            .into_iter()
+            .map(|n| n.version)
+            .collect()
+    }
+
+    fn legacy_release(state: &DaemonState, version: &str) {
+        let root = state.dirs.data.join("tools/node");
+        let bin = root.join(format!("node-v{version}-test/bin"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(root.join(".version"), version).unwrap();
+        for name in ["node", "npm", "npx"] {
+            std::fs::write(bin.join(name), "fake").unwrap();
+        }
+    }
+
     #[tokio::test]
-    async fn after_node_install_moves_only_an_older_patch_default() {
-        let tmp = tempfile::tempdir().unwrap();
-        let state = crate::test_support::state_in(tmp.path());
-        release(&state, "22.9.0", None);
-        release(&state, "22.12.0", None);
-        for (default, had_default, update, expected) in [
-            (Some("22.9.0"), true, true, Some("22.12.0")),
-            (Some("22"), true, true, Some("22")),
-            (Some("22.9.0"), true, false, Some("22.9.0")),
-            (None, false, false, Some("22.12.0")),
-        ] {
-            set_node_config(&state, default, &[("/srv/a", "22.9.0")]).await;
+    #[allow(clippy::type_complexity)]
+    async fn after_node_install_update_replaces_the_older_patch() {
+        let prefs = [("/srv/a", "22.9.0"), ("/srv/b", "22"), ("/srv/c", "24.1.0")];
+        let cases: [(Option<&str>, bool, bool, &[&str], Option<&str>, &str); 4] = [
+            (
+                Some("22.9.0"),
+                true,
+                true,
+                &["22.12.0", "24.1.0"],
+                Some("22.12.0"),
+                "22.12.0",
+            ),
+            (
+                Some("22"),
+                true,
+                true,
+                &["22.12.0", "24.1.0"],
+                Some("22"),
+                "22.12.0",
+            ),
+            (
+                Some("22.9.0"),
+                true,
+                false,
+                &["22.9.0", "22.12.0", "24.1.0"],
+                Some("22.9.0"),
+                "22.9.0",
+            ),
+            (
+                None,
+                false,
+                false,
+                &["22.9.0", "22.12.0", "24.1.0"],
+                Some("22.12.0"),
+                "22.9.0",
+            ),
+        ];
+        for (default, had_default, update, remaining, expected, site_a) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let state = crate::test_support::state_in(tmp.path());
+            release(&state, "22.9.0", None);
+            release(&state, "22.12.0", None);
+            release(&state, "24.1.0", None);
+            set_node_config(&state, default, &prefs).await;
             assert!(matches!(
                 after_node_install(&state, "22.12.0", had_default, update).await,
                 Response::Ok
             ));
-            let cfg = state.config.lock().await;
             assert_eq!(
-                cfg.node.default.as_deref(),
-                expected,
+                installed_versions(&state),
+                remaining,
                 "{default:?} {update}"
             );
-            assert_eq!(
-                cfg.node.sites.get("/srv/a").map(String::as_str),
-                Some("22.9.0")
-            );
+            let live = state.config.lock().await.clone();
+            let saved = if had_default && !update {
+                live.clone()
+            } else {
+                yerd_config::Config::load(&state.config_path).unwrap()
+            };
+            for cfg in [&live, &saved] {
+                assert_eq!(
+                    cfg.node.default.as_deref(),
+                    expected,
+                    "{default:?} {update}"
+                );
+                assert_eq!(
+                    cfg.node.sites.get("/srv/a").map(String::as_str),
+                    Some(site_a)
+                );
+                assert_eq!(cfg.node.sites.get("/srv/b").map(String::as_str), Some("22"));
+                assert_eq!(
+                    cfg.node.sites.get("/srv/c").map(String::as_str),
+                    Some("24.1.0")
+                );
+            }
         }
-        set_node_config(&state, None, &[]).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::test_support::state_in(tmp.path());
+        release(&state, "22.9.0", None);
+        release(&state, "22.12.0", None);
         let legacy = state.dirs.data.join("tools/node");
         std::fs::create_dir_all(&legacy).unwrap();
         std::fs::write(legacy.join(".default"), "22.9.0").unwrap();
@@ -9379,5 +11781,731 @@ mod node_tests {
         ));
         let cfg = yerd_config::Config::load(&state.config_path).unwrap();
         assert_eq!(cfg.node.default.as_deref(), Some("22.12.0"));
+        assert!(!legacy.join(".default").exists());
+        assert_eq!(installed_versions(&state), ["22.12.0"]);
+    }
+
+    #[tokio::test]
+    async fn prune_superseded_node_runs_once_keeping_the_newest_patch_and_the_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::test_support::state_in(tmp.path());
+        release(&state, "20.3.0", None);
+        release(&state, "22.9.0", None);
+        release(&state, "22.12.0", None);
+        release(&state, "24.1.0", None);
+        legacy_release(&state, "20.1.0");
+        let legacy = state.dirs.data.join("tools/node");
+        std::fs::write(legacy.join(".default"), "24.1.0").unwrap();
+        set_node_config(&state, None, &[("/srv/a", "20.1.0"), ("/srv/b", "22.9.0")]).await;
+
+        prune_superseded_node(&state).await;
+
+        assert_eq!(installed_versions(&state), ["20.3.0", "22.12.0", "24.1.0"]);
+        assert!(node_prune_marker(&state).exists());
+        assert!(!legacy.exists());
+        let cfg = yerd_config::Config::load(&state.config_path).unwrap();
+        assert_eq!(cfg.node.default.as_deref(), Some("24.1.0"));
+        assert_eq!(
+            cfg.node.sites.get("/srv/a").map(String::as_str),
+            Some("20.3.0")
+        );
+        assert_eq!(
+            cfg.node.sites.get("/srv/b").map(String::as_str),
+            Some("22.12.0")
+        );
+
+        state
+            .node_updates
+            .write()
+            .await
+            .insert(22, "22.14.0".to_owned());
+        reconcile_tool_shims_now(&state).await;
+        assert_eq!(build_status_report(&state).await.node_updates, 1);
+        assert_eq!(
+            listed_updates(node_versions_response(&state).await),
+            [
+                ("24.1.0".to_owned(), None),
+                ("22.12.0".to_owned(), Some("22.14.0".to_owned())),
+                ("20.3.0".to_owned(), None),
+            ]
+        );
+
+        release(&state, "22.9.0", None);
+        prune_superseded_node(&state).await;
+        assert_eq!(
+            installed_versions(&state),
+            ["20.3.0", "22.9.0", "22.12.0", "24.1.0"]
+        );
+    }
+
+    #[tokio::test]
+    async fn prune_superseded_node_is_a_no_op_without_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::test_support::state_in(tmp.path());
+        release(&state, "22.12.0", None);
+        legacy_release(&state, "24.1.0");
+        let legacy = state.dirs.data.join("tools/node");
+        std::fs::write(legacy.join(".default"), "24.1.0").unwrap();
+
+        prune_superseded_node(&state).await;
+
+        assert_eq!(installed_versions(&state), ["22.12.0", "24.1.0"]);
+        assert!(legacy.join(".default").exists());
+        assert_eq!(state.config.lock().await.node.default, None);
+        assert!(!state.config_path.exists());
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod laravel_rust_tests {
+    use super::*;
+    use yerd_core::laravel_rust as lr;
+    use yerd_core::site_process::{ProcessMode, Readiness};
+
+    use crate::test_support::state_in;
+
+    struct Fixture {
+        tmp: tempfile::TempDir,
+        state: DaemonState,
+        root: PathBuf,
+        port: u16,
+    }
+
+    async fn fixture() -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let sites = tmp.path().join("sites");
+        let root = sites.join("rusty");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"rusty\"\n\n[dependencies]\nlaravel-rust = \"0.1\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(sites.join("plain")).unwrap();
+        let state = state_in(tmp.path());
+        assert!(matches!(
+            dispatch(Request::Park { path: sites }, &state).await,
+            Response::Ok
+        ));
+        let root = state
+            .router
+            .read()
+            .await
+            .get("rusty")
+            .unwrap()
+            .document_root()
+            .to_path_buf();
+        let port = *state.app_ports.read().await.get("rusty").unwrap();
+        Fixture {
+            tmp,
+            state,
+            root,
+            port,
+        }
+    }
+
+    async fn server_process(f: &Fixture) -> Option<yerd_core::site_process::SiteProcess> {
+        let cfg = f.state.config.lock().await;
+        cfg.site_processes
+            .parked
+            .get(f.root.to_string_lossy().as_ref())
+            .and_then(|e| e.set.get(lr::SERVER_PROCESS).cloned())
+    }
+
+    async fn set(f: &Fixture, site: &str, enabled: bool) -> Response {
+        dispatch(
+            Request::SetLaravelRustServer {
+                site: site.into(),
+                enabled,
+            },
+            &f.state,
+        )
+        .await
+    }
+
+    async fn status_of(f: &Fixture) -> yerd_ipc::LaravelRustStatus {
+        match dispatch(
+            Request::LaravelRustStatus {
+                site: "rusty".into(),
+            },
+            &f.state,
+        )
+        .await
+        {
+            Response::LaravelRustStatus { status } => status,
+            other => panic!("expected LaravelRustStatus, got {other:?}"),
+        }
+    }
+
+    fn code(resp: &Response) -> ErrorCode {
+        match resp {
+            Response::Error { code, .. } => *code,
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn detected_site_gets_a_persisted_port_and_the_framework_label() {
+        let f = fixture().await;
+        assert!(lr::PORT_RANGE.contains(&f.port));
+        let saved = yerd_config::Config::load(&f.state.config_path).unwrap();
+        assert_eq!(
+            saved
+                .laravel_rust
+                .parked
+                .get(f.root.to_string_lossy().as_ref()),
+            Some(&f.port)
+        );
+        assert_eq!(
+            f.state.framework_sites.read().await.get("rusty"),
+            Some(&yerd_core::SiteFramework::LaravelRust)
+        );
+        assert!(!f.state.app_ports.read().await.contains_key("plain"));
+    }
+
+    #[tokio::test]
+    async fn linking_a_detected_site_syncs_app_url() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("api");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"api\"\n\n[dependencies]\nlaravel-rust = \"0.1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".env"),
+            "APP_NAME=Api\nAPP_URL=http://localhost:8000\n",
+        )
+        .unwrap();
+        let state = state_in(tmp.path());
+        assert!(matches!(
+            dispatch(
+                Request::Link {
+                    name: "api".into(),
+                    path: root.clone()
+                },
+                &state
+            )
+            .await,
+            Response::Ok
+        ));
+        let env = std::fs::read_to_string(root.join(".env")).unwrap();
+        assert!(
+            env.starts_with("APP_NAME=Api\nAPP_URL=http://api.test"),
+            "{env}"
+        );
+        assert!(!env.contains("localhost:8000"), "{env}");
+    }
+
+    #[tokio::test]
+    async fn detection_turns_the_server_on_and_a_rescan_keeps_it_off() {
+        let f = fixture().await;
+        assert!(status_of(&f).await.managed);
+        let saved = yerd_config::Config::load(&f.state.config_path).unwrap();
+        let entry = saved
+            .site_processes
+            .parked
+            .get(f.root.to_string_lossy().as_ref())
+            .unwrap();
+        assert!(lr::is_managed_server(
+            entry.set.get(lr::SERVER_PROCESS).unwrap()
+        ));
+
+        assert!(matches!(set(&f, "rusty", false).await, Response::Ok));
+        let other = f.tmp.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(matches!(
+            dispatch(
+                Request::Link {
+                    name: "other".into(),
+                    path: other
+                },
+                &f.state
+            )
+            .await,
+            Response::Ok
+        ));
+        assert!(server_process(&f).await.is_none());
+        assert!(!status_of(&f).await.managed);
+    }
+
+    #[tokio::test]
+    async fn on_writes_the_managed_process_and_off_removes_it() {
+        let f = fixture().await;
+        assert!(matches!(set(&f, "rusty", false).await, Response::Ok));
+        assert!(server_process(&f).await.is_none());
+        assert!(matches!(set(&f, "Rusty", true).await, Response::Ok));
+        let process = server_process(&f).await.unwrap();
+        assert_eq!(process.command(), lr::managed_command(f.port));
+        assert_eq!(process.readiness(), Some(&Readiness::Tcp(f.port)));
+        assert_eq!(process.mode(), ProcessMode::OnRequest);
+        match f.state.site_processes.list().await {
+            Response::SiteProcesses { sites } => {
+                assert!(sites.iter().any(|s| s.site == "rusty"), "{sites:?}");
+            }
+            other => panic!("expected SiteProcesses, got {other:?}"),
+        }
+        assert!(status_of(&f).await.managed);
+
+        assert!(matches!(set(&f, "rusty", true).await, Response::Ok));
+        assert_eq!(
+            f.state
+                .config
+                .lock()
+                .await
+                .site_processes
+                .parked
+                .values()
+                .map(|e| e.set.processes().len())
+                .sum::<usize>(),
+            1
+        );
+
+        assert!(matches!(set(&f, "rusty", false).await, Response::Ok));
+        assert!(server_process(&f).await.is_none());
+        assert!(f.state.config.lock().await.site_processes.parked.is_empty());
+        assert!(!status_of(&f).await.managed);
+        assert!(matches!(set(&f, "rusty", false).await, Response::Ok));
+    }
+
+    #[tokio::test]
+    async fn on_refuses_while_another_process_waits_on_the_port() {
+        let f = fixture().await;
+        assert!(matches!(set(&f, "rusty", false).await, Response::Ok));
+        let resp = dispatch(
+            Request::AddSiteProcess {
+                site: "rusty".into(),
+                process: yerd_ipc::SiteProcessSpec {
+                    name: "server".into(),
+                    command: lr::managed_command(f.port),
+                    cwd: None,
+                    kind: yerd_core::site_process::ProcessKind::Daemon,
+                    mode: ProcessMode::OnRequest,
+                    readiness: Some(Readiness::Tcp(f.port)),
+                    stop_signal: yerd_core::site_process::StopSignal::Term,
+                    stop_grace_secs: None,
+                },
+            },
+            &f.state,
+        )
+        .await;
+        assert!(matches!(resp, Response::Ok), "{resp:?}");
+        let resp = set(&f, "rusty", true).await;
+        assert_eq!(code(&resp), ErrorCode::InvalidPath);
+        assert!(format!("{resp:?}").contains("server"), "{resp:?}");
+        assert!(server_process(&f).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_site_that_is_not_laravel_rust_is_not_found() {
+        let f = fixture().await;
+        for site in ["plain", "missing"] {
+            assert_eq!(code(&set(&f, site, true).await), ErrorCode::NotFound);
+            let resp = dispatch(Request::LaravelRustStatus { site: site.into() }, &f.state).await;
+            assert_eq!(code(&resp), ErrorCode::NotFound);
+        }
+    }
+
+    #[tokio::test]
+    async fn status_reports_the_port_command_and_trust_proxies_hint() {
+        let f = fixture().await;
+        let status = status_of(&f).await;
+        assert_eq!(status.site, "rusty");
+        assert_eq!(status.port, f.port);
+        assert!(status.managed);
+        assert_eq!(status.manual_command, lr::server_command(f.port));
+        assert_eq!(status.trust_proxies_hint, None);
+
+        std::fs::create_dir_all(f.root.join("src")).unwrap();
+        std::fs::write(f.root.join("src/app.rs"), "pub fn app() {}\n").unwrap();
+        assert_eq!(
+            status_of(&f).await.trust_proxies_hint.as_deref(),
+            Some(lr::TRUST_PROXIES_SNIPPET)
+        );
+
+        std::fs::write(
+            f.root.join("src/app.rs"),
+            "pub fn app(m: M) {\n    m.trust_proxies([\"127.0.0.1\"]);\n}\n",
+        )
+        .unwrap();
+        assert_eq!(status_of(&f).await.trust_proxies_hint, None);
+    }
+
+    #[tokio::test]
+    async fn set_secure_rewrites_app_url() {
+        let f = fixture().await;
+        std::fs::write(
+            f.root.join(".env"),
+            "APP_NAME=rusty\nAPP_URL=http://rusty.test\n",
+        )
+        .unwrap();
+        let resp = dispatch(
+            Request::SetSecure {
+                name: "rusty".into(),
+                secure: true,
+            },
+            &f.state,
+        )
+        .await;
+        assert!(matches!(resp, Response::Ok), "{resp:?}");
+        let env = std::fs::read_to_string(f.root.join(".env")).unwrap();
+        assert!(
+            env.starts_with("APP_NAME=rusty\nAPP_URL=https://rusty.test"),
+            "{env}"
+        );
+    }
+
+    #[tokio::test]
+    async fn disabling_is_allowed_after_the_site_stops_being_laravel_rust() {
+        let f = fixture().await;
+        assert!(matches!(set(&f, "rusty", true).await, Response::Ok));
+        f.state.app_ports.write().await.remove("rusty");
+        assert_eq!(code(&set(&f, "rusty", true).await), ErrorCode::NotFound);
+        let resp = set(&f, "rusty", false).await;
+        assert!(matches!(resp, Response::Ok), "{resp:?}");
+        assert!(server_process(&f).await.is_none());
+        assert_eq!(code(&set(&f, "plain", false).await), ErrorCode::NotFound);
+    }
+
+    #[tokio::test]
+    async fn route_rules_are_refused_on_a_laravel_rust_site() {
+        let f = fixture().await;
+        let add = |site: &str| Request::AddRouteRule {
+            site: site.into(),
+            prefix: "/admin".into(),
+            target: "admin".into(),
+        };
+        let resp = dispatch(add("Rusty"), &f.state).await;
+        assert_eq!(code(&resp), ErrorCode::InvalidSetting);
+        assert!(f.state.config.lock().await.route_rules.is_empty());
+    }
+
+    #[test]
+    fn enabling_the_server_triggers_the_url_sync() {
+        let mut router = yerd_core::SiteRouter::new(yerd_core::RouterConfig::with_tld(
+            yerd_core::Tld::new("test").unwrap(),
+        ));
+        router
+            .insert(
+                yerd_core::Site::linked("rusty", "/srv/rusty", yerd_core::PhpVersion::new(8, 3))
+                    .unwrap(),
+            )
+            .unwrap();
+        let req = Request::SetLaravelRustServer {
+            site: "Rusty".into(),
+            enabled: true,
+        };
+        assert_eq!(
+            site_needing_url_sync(&req, &router).map(|s| s.name().to_owned()),
+            Some("rusty".to_owned())
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod laravel_go_tests {
+    use super::*;
+    use yerd_core::laravel_app as app;
+    use yerd_core::laravel_go as lg;
+    use yerd_core::site_process::{ProcessMode, Readiness};
+
+    use crate::test_support::state_in;
+
+    const SKELETON_GO_MOD: &str =
+        "module app\n\ngo 1.27\n\nignore ./node_modules\n\nrequire go.laravel.com v0.1.1\n";
+
+    const SKELETON_APP_GO: &str = "package bootstrap\n\nfunc App() *laravel.App {\n\treturn laravel.New(laravel.Options{\n\t\tMiddleware: func(m *laravel.Middleware, cfg *config.Config) {\n\t\t\tm.Web(middleware.EncryptCookies)\n\t\t},\n\t})\n}\n";
+
+    struct Fixture {
+        state: DaemonState,
+        root: PathBuf,
+        port: u16,
+        _tmp: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    fn fake_go(state: &DaemonState, version: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = crate::tools::bin_dir(&state.dirs);
+        std::fs::create_dir_all(&bin).unwrap();
+        let go = bin.join("go");
+        std::fs::write(
+            &go,
+            format!("#!/bin/sh\necho 'go version go{version} darwin/arm64'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&go, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    async fn fixture() -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let sites = tmp.path().join("sites");
+        let root = sites.join("shop");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("go.mod"), SKELETON_GO_MOD).unwrap();
+        std::fs::create_dir_all(sites.join("plain")).unwrap();
+        std::fs::create_dir_all(sites.join("rusty")).unwrap();
+        std::fs::write(
+            sites.join("rusty").join("Cargo.toml"),
+            "[dependencies]\nlaravel-rust = \"0.1\"\n",
+        )
+        .unwrap();
+        let state = state_in(tmp.path());
+        #[cfg(unix)]
+        fake_go(&state, "1.27.4");
+        assert!(matches!(
+            dispatch(Request::Park { path: sites }, &state).await,
+            Response::Ok
+        ));
+        let root = state
+            .router
+            .read()
+            .await
+            .get("shop")
+            .unwrap()
+            .document_root()
+            .to_path_buf();
+        let port = *state.app_ports.read().await.get("shop").unwrap();
+        Fixture {
+            state,
+            root,
+            port,
+            _tmp: tmp,
+        }
+    }
+
+    async fn go_process(f: &Fixture) -> Option<yerd_core::site_process::SiteProcess> {
+        let cfg = f.state.config.lock().await;
+        cfg.site_processes
+            .parked
+            .get(f.root.to_string_lossy().as_ref())
+            .and_then(|e| e.set.get("laravel-go").cloned())
+    }
+
+    async fn set(f: &Fixture, site: &str, enabled: bool) -> Response {
+        dispatch(
+            Request::SetLaravelGoServer {
+                site: site.into(),
+                enabled,
+            },
+            &f.state,
+        )
+        .await
+    }
+
+    async fn status_of(f: &Fixture) -> yerd_ipc::LaravelGoStatus {
+        match dispatch(
+            Request::LaravelGoStatus {
+                site: "shop".into(),
+            },
+            &f.state,
+        )
+        .await
+        {
+            Response::LaravelGoStatus { status } => status,
+            other => panic!("expected LaravelGoStatus, got {other:?}"),
+        }
+    }
+
+    fn error(resp: &Response) -> (ErrorCode, String) {
+        match resp {
+            Response::Error { code, message } => (*code, message.clone()),
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn detected_site_gets_a_go_port_and_the_managed_go_server() {
+        let f = fixture().await;
+        assert!(app::PORT_RANGE.contains(&f.port));
+        let saved = yerd_config::Config::load(&f.state.config_path).unwrap();
+        assert_eq!(
+            saved
+                .laravel_go
+                .parked
+                .get(f.root.to_string_lossy().as_ref()),
+            Some(&f.port)
+        );
+        assert!(!saved.laravel_rust.parked.values().any(|p| *p == f.port));
+        assert_eq!(
+            f.state.framework_sites.read().await.get("shop"),
+            Some(&yerd_core::SiteFramework::LaravelGo)
+        );
+        let process = go_process(&f).await.unwrap();
+        assert_eq!(
+            app::managed_server_of(&process),
+            Some(app::AppFramework::Go)
+        );
+    }
+
+    #[tokio::test]
+    async fn on_writes_the_go_process_and_off_removes_it() {
+        let f = fixture().await;
+        assert!(matches!(set(&f, "shop", false).await, Response::Ok));
+        assert!(go_process(&f).await.is_none());
+        assert!(!f
+            .state
+            .config
+            .lock()
+            .await
+            .site_processes
+            .parked
+            .contains_key(f.root.to_string_lossy().as_ref()));
+        assert!(matches!(set(&f, "Shop", true).await, Response::Ok));
+        let process = go_process(&f).await.unwrap();
+        assert_eq!(process.command(), app::managed_command(f.port));
+        assert_eq!(process.readiness(), Some(&Readiness::Tcp(f.port)));
+        assert_eq!(process.mode(), ProcessMode::OnRequest);
+        assert!(status_of(&f).await.managed);
+        assert!(matches!(set(&f, "shop", false).await, Response::Ok));
+        assert!(!status_of(&f).await.managed);
+    }
+
+    #[tokio::test]
+    async fn sites_of_another_framework_are_not_found() {
+        let f = fixture().await;
+        for site in ["plain", "missing", "rusty"] {
+            let (code, message) = error(&set(&f, site, true).await);
+            assert_eq!(code, ErrorCode::NotFound, "{site}");
+            assert_eq!(message, format!("{site} is not a Laravel Go site"));
+            let resp = dispatch(Request::LaravelGoStatus { site: site.into() }, &f.state).await;
+            assert_eq!(error(&resp).0, ErrorCode::NotFound, "{site}");
+        }
+        let resp = dispatch(
+            Request::SetLaravelRustServer {
+                site: "shop".into(),
+                enabled: true,
+            },
+            &f.state,
+        )
+        .await;
+        let (code, message) = error(&resp);
+        assert_eq!(code, ErrorCode::NotFound);
+        assert_eq!(message, "shop is not a Laravel Rust site");
+        let resp = dispatch(
+            Request::LaravelRustStatus {
+                site: "shop".into(),
+            },
+            &f.state,
+        )
+        .await;
+        assert_eq!(error(&resp).0, ErrorCode::NotFound);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn status_reports_the_port_command_hint_and_go_problem() {
+        let f = fixture().await;
+        let status = status_of(&f).await;
+        assert_eq!(status.site, "shop");
+        assert_eq!(status.port, f.port);
+        assert!(status.managed);
+        assert_eq!(status.manual_command, app::server_command(f.port));
+        assert_eq!(status.trust_proxies_hint, None);
+        assert_eq!(status.go_problem, None);
+
+        std::fs::create_dir_all(f.root.join("bootstrap")).unwrap();
+        std::fs::write(f.root.join(lg::APP_FILE), SKELETON_APP_GO).unwrap();
+        assert_eq!(
+            status_of(&f).await.trust_proxies_hint.as_deref(),
+            Some(lg::TRUST_PROXIES_SNIPPET)
+        );
+
+        std::fs::write(
+            f.root.join(lg::APP_FILE),
+            SKELETON_APP_GO.replace(
+                "\t\t\tm.Web(",
+                &format!("\t\t\t{}\n\t\t\tm.Web(", lg::TRUST_PROXIES_SNIPPET),
+            ),
+        )
+        .unwrap();
+        assert_eq!(status_of(&f).await.trust_proxies_hint, None);
+
+        fake_go(&f.state, "1.26.1");
+        let problem = status_of(&f).await.go_problem.unwrap();
+        assert!(
+            problem.starts_with("Yerd's Go 1.26.1 is older than 1.27"),
+            "{problem}"
+        );
+        assert!(problem.contains("`yerd install tool go`"), "{problem}");
+    }
+
+    #[tokio::test]
+    async fn set_secure_rewrites_app_url() {
+        let f = fixture().await;
+        std::fs::write(
+            f.root.join(".env"),
+            "APP_NAME=shop\nAPP_URL=http://shop.test\n",
+        )
+        .unwrap();
+        let resp = dispatch(
+            Request::SetSecure {
+                name: "shop".into(),
+                secure: true,
+            },
+            &f.state,
+        )
+        .await;
+        assert!(matches!(resp, Response::Ok), "{resp:?}");
+        let env = std::fs::read_to_string(f.root.join(".env")).unwrap();
+        assert!(
+            env.starts_with("APP_NAME=shop\nAPP_URL=https://shop.test"),
+            "{env}"
+        );
+    }
+
+    #[tokio::test]
+    async fn route_rules_are_refused_on_a_laravel_go_site() {
+        let f = fixture().await;
+        let resp = dispatch(
+            Request::AddRouteRule {
+                site: "Shop".into(),
+                prefix: "/admin".into(),
+                target: "admin".into(),
+            },
+            &f.state,
+        )
+        .await;
+        let (code, message) = error(&resp);
+        assert_eq!(code, ErrorCode::InvalidSetting);
+        assert!(
+            message.starts_with("shop is a Laravel Go site"),
+            "{message}"
+        );
+        assert!(f.state.config.lock().await.route_rules.is_empty());
+    }
+
+    #[test]
+    fn enabling_the_go_server_triggers_the_url_sync() {
+        let mut router = yerd_core::SiteRouter::new(yerd_core::RouterConfig::with_tld(
+            yerd_core::Tld::new("test").unwrap(),
+        ));
+        router
+            .insert(
+                yerd_core::Site::linked("shop", "/srv/shop", yerd_core::PhpVersion::new(8, 3))
+                    .unwrap(),
+            )
+            .unwrap();
+        let req = Request::SetLaravelGoServer {
+            site: "Shop".into(),
+            enabled: true,
+        };
+        assert_eq!(
+            site_needing_url_sync(&req, &router).map(|s| s.name().to_owned()),
+            Some("shop".to_owned())
+        );
     }
 }

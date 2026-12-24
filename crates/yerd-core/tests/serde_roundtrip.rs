@@ -102,6 +102,29 @@ fn json_round_trip_major_line() {
 }
 
 #[test]
+fn language_round_trips_through_json_and_toml() {
+    use yerd_core::Language;
+
+    #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct Shape {
+        language: Language,
+    }
+
+    for language in Language::ALL {
+        let s = serde_json::to_string(&language).unwrap();
+        assert_eq!(serde_json::from_str::<Language>(&s).unwrap(), language);
+        let shape = Shape { language };
+        let toml_text = toml::to_string(&shape).unwrap();
+        assert_eq!(toml::from_str::<Shape>(&toml_text).unwrap(), shape);
+    }
+    assert_eq!(
+        serde_json::from_str::<Language>(r#""de""#).unwrap(),
+        Language::De
+    );
+    assert!(serde_json::from_str::<Language>(r#""it""#).is_err());
+}
+
+#[test]
 fn xdebug_types_round_trip() {
     use yerd_core::{XdebugMode, XdebugSettings, XdebugStart};
     for mode in XdebugMode::ALL {
@@ -118,4 +141,38 @@ fn xdebug_types_round_trip() {
         serde_json::from_str::<XdebugSettings>(&s).unwrap(),
         original
     );
+}
+
+#[test]
+fn site_process_values_round_trip_through_toml() {
+    use yerd_core::site_process::{ProcessKind, ProcessMode, Readiness, StopSignal};
+
+    #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct Shape {
+        kind: ProcessKind,
+        mode: ProcessMode,
+        stop_signal: StopSignal,
+        ready: Readiness,
+    }
+
+    for ready in [
+        Readiness::Tcp(5173),
+        Readiness::File("storage/ready".into()),
+        Readiness::Delay(5),
+    ] {
+        let shape = Shape {
+            kind: ProcessKind::Daemon,
+            mode: ProcessMode::OnRequest,
+            stop_signal: StopSignal::Quit,
+            ready,
+        };
+        let text = toml::to_string(&shape).unwrap();
+        assert_eq!(toml::from_str::<Shape>(&text).unwrap(), shape);
+    }
+    let parsed: Shape = toml::from_str(
+        "kind = \"run\"\nmode = \"always\"\nstop_signal = \"int\"\nready = { tcp = 5173 }\n",
+    )
+    .unwrap();
+    assert_eq!(parsed.ready, Readiness::Tcp(5173));
+    assert_eq!(parsed.kind, ProcessKind::Run);
 }

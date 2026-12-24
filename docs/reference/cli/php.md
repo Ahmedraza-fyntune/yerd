@@ -10,6 +10,7 @@ The `use` command is overloaded by argument count:
 | --- | --- | --- |
 | `yerd use <VERSION>` | Set the **global** default: the terminal `php` shim and the per-site fallback. | `yerd use 8.5` |
 | `yerd use <SITE> <VERSION>` | Set the PHP version for a single named site. | `yerd use blog 8.3` |
+| `yerd use <SITE> --default` | Clear a site's pin, so it follows the global default. | `yerd use blog --default` |
 
 ```sh
 yerd use 8.5          # global default for the `php` shim and new sites
@@ -225,6 +226,8 @@ yerd php pool unset 8.4 max_children
 The default is **16** and the accepted range is **1 to 1024**. Yerd runs each
 pool in FPM's `ondemand` mode, so workers are spawned as requests arrive rather
 than preallocated: raising the ceiling costs nothing while the pool is idle.
+An idle worker is kept for ten minutes before it exits, so pages reloaded during
+a working session reuse a warm worker.
 Raise it when requests start queueing behind long-running work - queue workers,
 parallel test runs, or many open browser tabs against the same site.
 
@@ -232,3 +235,24 @@ Setting or resetting the ceiling restarts only that version's pool, and the
 value survives uninstalling and reinstalling the version. In the desktop app
 the same control lives in the **Per-version configuration** card, under **FPM
 pool size**.
+
+## FPM log {#fpm-log}
+
+`yerd php logs` prints the tail of one version's FPM log. It holds what PHP
+writes itself rather than what your app logs: fatal and parse errors,
+"Allowed memory size exhausted", `max_execution_time` timeouts, warnings,
+crashed workers, and FPM's own pool messages. It is the place to look when a
+page returns a blank 500 and nothing shows up in your app's log or in
+[Insights](../../guide/laravel-dumps).
+
+| Command | Description | Example |
+| --- | --- | --- |
+| `yerd php logs <VERSION> [-n N]` | Print the last `N` lines (default 100). | `yerd php logs 8.4 -n 50` |
+
+The log covers the running daemon process: each fresh daemon start writes a
+new file, so lines from an earlier run don't appear. `yerd restart daemon`
+restarts in place and keeps writing to the same file. Lines come from the last
+64 KiB of the file, so a large `-n` can print fewer lines than asked. A version
+whose pool hasn't started yet prints `no log output`. In the desktop app, open a
+PHP site's **···** menu and choose **PHP log** to follow the log for that site's
+version live (Laravel Rust and Laravel Go sites don't have one).

@@ -25,11 +25,13 @@ use directories::ProjectDirs;
 use crate::error::ops;
 use crate::ide::{DetectedIde, IdeLauncher, LaunchTarget};
 use crate::libvips::LibvipsProbe;
+use crate::locale::LocaleSource;
 use crate::metrics::SystemMetrics;
 use crate::opener::SystemOpener;
 use crate::os::unix::{
-    capture_stdout_with_timeout, executable_in_directories, process_exists, signal_process_group,
-    spawn_and_check, DEFAULT_STARTUP_WINDOW,
+    capture_stdout_with_timeout, executable_in_directories, file_names_in, group_exists,
+    lookup_host, process_exists, read_optional, signal_process_group, spawn_and_check,
+    DEFAULT_STARTUP_WINDOW,
 };
 use crate::paths::{Paths, PlatformDirs};
 use crate::port_binder::{BoundPort, PortBinder, PortPair};
@@ -42,11 +44,12 @@ use crate::pure::ide_spec::{
     IDE_SPECS,
 };
 use crate::pure::libvips;
+use crate::pure::locale::{is_neutral_locale, locale_from_env, parse_apple_languages};
 use crate::pure::system_proxy::{parse_scutil_proxy, MacProxySettings};
 use crate::pure::{
     launchd_ports, pem_match, pf_anchor, port_plan, process_signal, ps_metrics, resolver_file,
 };
-use crate::resolver::ResolverInstaller;
+use crate::resolver::{InstalledResolver, ResolverInstaller};
 use crate::system_proxy::SystemProxySource;
 use crate::terminal::TerminalLauncher;
 use crate::trust_store::{BrowserCaTrust, CaFingerprint, NssOutcome, TrustStore};
@@ -161,20 +164,29 @@ fn application_bundles_in(
             .and_then(|value| value.to_str())
             .unwrap_or_default();
         if let Some(stem) = name.strip_suffix(".app") {
-            for spec in IDE_SPECS {
-                if !wanted.contains(&spec.id) || found.iter().any(|(id, _)| *id == spec.id) {
-                    continue;
-                }
-                if mac_app_name_matches(spec.id, stem) {
-                    found.push((spec.id, path.clone()));
-                    break;
-                }
-            }
+            match_application_bundle(&path, stem, wanted, found);
         } else if depth > 0 {
             application_bundles_in(&path, depth - 1, wanted, found);
         }
         if found.len() == wanted.len() {
             return;
+        }
+    }
+}
+
+fn match_application_bundle(
+    path: &Path,
+    stem: &str,
+    wanted: &[&'static str],
+    found: &mut Vec<(&'static str, PathBuf)>,
+) {
+    for spec in IDE_SPECS {
+        if !wanted.contains(&spec.id) || found.iter().any(|(id, _)| *id == spec.id) {
+            continue;
+        }
+        if mac_app_name_matches(spec.id, stem) {
+            found.push((spec.id, path.to_path_buf()));
+            break;
         }
     }
 }
@@ -602,10 +614,44 @@ impl ResolverInstaller for MacosResolverInstaller {
         // must read as NOT installed and get rewritten with the right port.
         Ok(resolver_file::matches(&text, addr))
     }
+
+    fn resolver_target(&self, tld: &str) -> Result<Option<SocketAddr>, PlatformError> {
+        if tld.is_empty() {
+            return Err(PlatformError::Resolver {
+                reason: ResolverErrorReason::TldEmpty,
+            });
+        }
+        Ok(fs::read_to_string(resolver_file_path(tld))
+            .ok()
+            .and_then(|text| resolver_file::target(&text)))
+    }
+
+    /// Yerd's files are the ones carrying its marker comment, whatever they
+    /// point at, plus unmarked ones (written before the marker) that point at
+    /// `addr`. Fails when `/etc/resolver` exists but can't be listed, or a
+    /// file in it can't be read, rather than reporting it as absent.
+    fn yerd_resolvers(&self, addr: SocketAddr) -> Result<Vec<InstalledResolver>, PlatformError> {
+        let mut names = file_names_in(Path::new(RESOLVER_DIR))?;
+        names.sort();
+        let mut found = Vec::new();
+        for tld in names {
+            let path = resolver_file_path(&tld);
+            if read_optional(&path)?.is_some_and(|text| resolver_file::is_yerd_owned(&text, addr)) {
+                found.push(InstalledResolver { tld, path });
+            }
+        }
+        Ok(found)
+    }
+
+    fn lookup(&self, host: &str) -> Option<Vec<std::net::IpAddr>> {
+        lookup_host(host)
+    }
 }
 
+const RESOLVER_DIR: &str = "/etc/resolver";
+
 fn resolver_file_path(tld: &str) -> PathBuf {
-    PathBuf::from(format!("/etc/resolver/{tld}"))
+    PathBuf::from(format!("{RESOLVER_DIR}/{tld}"))
 }
 
 /// macOS `PortBinder` implementation.
@@ -788,6 +834,10 @@ impl ProcessTable for MacosProcessTable {
     fn is_alive(&self, pid: u32) -> bool {
         process_exists(pid)
     }
+
+    fn group_alive(&self, pgid: u32) -> bool {
+        group_exists(pgid)
+    }
 }
 
 /// macOS `SystemMetrics` implementation.
@@ -848,9 +898,10 @@ impl MacosPortRedirector {
 /// also hold the port. The HTTPS half only needs reachability, since confirming
 /// it would need a TLS handshake.
 ///
-/// The target readers prefer the forwarder plists and fall back to a legacy pf
-/// anchor file, so stale-redirect findings keep working on machines elevated by
-/// an older Yerd that haven't re-run `elevate` yet.
+/// The target readers prefer the current forwarder plists, then the pre-#387
+/// old-label forwarder plists, then a legacy pf anchor file, so stale-redirect
+/// findings keep working on machines elevated by an older Yerd that haven't
+/// re-run `elevate` yet.
 impl PortRedirector for MacosPortRedirector {
     fn is_active(&self) -> Option<bool> {
         Some(loopback_redirect_reaches_proxy(80) && loopback_port_reachable(443))
@@ -858,16 +909,28 @@ impl PortRedirector for MacosPortRedirector {
 
     fn redirect_targets(&self) -> Option<(u16, u16)> {
         targets_with_legacy_fallback(
-            Path::new(launchd_ports::PORTS_HTTP_PLIST),
-            Path::new(launchd_ports::PORTS_HTTPS_PLIST),
+            (
+                Path::new(launchd_ports::FORWARD_HTTP_PLIST),
+                Path::new(launchd_ports::FORWARD_HTTPS_PLIST),
+            ),
+            (
+                Path::new(launchd_ports::LEGACY_PORTS_HTTP_PLIST),
+                Path::new(launchd_ports::LEGACY_PORTS_HTTPS_PLIST),
+            ),
             Path::new(pf_anchor::ANCHOR_PATH),
         )
     }
 
     fn lan_redirect_targets(&self) -> Option<(u16, u16)> {
         targets_with_legacy_fallback(
-            Path::new(launchd_ports::LAN_PORTS_HTTP_PLIST),
-            Path::new(launchd_ports::LAN_PORTS_HTTPS_PLIST),
+            (
+                Path::new(launchd_ports::LAN_FORWARD_HTTP_PLIST),
+                Path::new(launchd_ports::LAN_FORWARD_HTTPS_PLIST),
+            ),
+            (
+                Path::new(launchd_ports::LEGACY_LAN_PORTS_HTTP_PLIST),
+                Path::new(launchd_ports::LEGACY_LAN_PORTS_HTTPS_PLIST),
+            ),
             Path::new(pf_anchor::LAN_ANCHOR_PATH),
         )
     }
@@ -886,13 +949,20 @@ fn any_path_exists(paths: &[&Path]) -> bool {
     paths.iter().any(|path| path.exists())
 }
 
-/// Forwarder targets when either forwarder plist exists, otherwise the legacy
-/// pf anchor's targets.
-fn targets_with_legacy_fallback(http: &Path, https: &Path, legacy: &Path) -> Option<(u16, u16)> {
-    if http.exists() || https.exists() {
-        forwarder_targets_at(http, https)
+/// Targets from the first set that has any file on disk: the current
+/// forwarder plists, then the pre-#387 old-label plists, then the legacy pf
+/// anchor. A chosen plist pair must parse in full, with no fall-through.
+fn targets_with_legacy_fallback(
+    current: (&Path, &Path),
+    old: (&Path, &Path),
+    legacy_anchor: &Path,
+) -> Option<(u16, u16)> {
+    if current.0.exists() || current.1.exists() {
+        forwarder_targets_at(current.0, current.1)
+    } else if old.0.exists() || old.1.exists() {
+        forwarder_targets_at(old.0, old.1)
     } else {
-        anchor_targets_at(legacy)
+        anchor_targets_at(legacy_anchor)
     }
 }
 
@@ -966,6 +1036,50 @@ impl SystemProxySource for MacosSystemProxySource {
         cmd.arg("--proxy");
         let output = capture_stdout_with_timeout(&mut cmd, SCUTIL_TIMEOUT)?;
         parse_scutil_proxy(&output).map(MacProxySettings::into_system_proxy)
+    }
+}
+
+/// How long the `defaults read -g AppleLanguages` read may take before it is
+/// abandoned, so startup can never hang on it.
+const DEFAULTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The POSIX locale environment of this process (`LC_ALL`, `LC_MESSAGES`,
+/// `LANG`) resolved by [`locale_from_env`].
+fn env_locale() -> Option<String> {
+    let read = |key: &str| std::env::var(key).ok();
+    locale_from_env(
+        read("LC_ALL").as_deref(),
+        read("LC_MESSAGES").as_deref(),
+        read("LANG").as_deref(),
+    )
+}
+
+/// macOS locale source: the POSIX locale environment first (Terminal sets
+/// `LANG`), then the user's first `AppleLanguages` preference, which is what a
+/// launchd daemon or a Finder-launched app sees. A neutral `C`/`POSIX` value in
+/// the environment says nothing about the user's language, so it falls through
+/// to `AppleLanguages` too.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MacosLocaleSource;
+
+impl MacosLocaleSource {
+    /// Construct.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl LocaleSource for MacosLocaleSource {
+    fn preferred_locale(&self) -> Option<String> {
+        env_locale()
+            .filter(|tag| !is_neutral_locale(tag))
+            .or_else(|| {
+                let mut cmd = Command::new("/usr/bin/defaults");
+                cmd.args(["read", "-g", "AppleLanguages"]);
+                let output = capture_stdout_with_timeout(&mut cmd, DEFAULTS_TIMEOUT)?;
+                parse_apple_languages(&output)
+            })
     }
 }
 
@@ -1355,35 +1469,71 @@ rdr pass on lo0 inet proto tcp from any to any port 443 -> 127.0.0.1 port 8443\n
         assert_eq!(anchor_targets_at(&path), Some((8080, 8443)));
     }
 
+    #[derive(Clone, Copy)]
+    enum File {
+        Absent,
+        Plist(u16, u16),
+        Garbage,
+    }
+
     #[test]
     fn forwarder_targets_need_both_plists() {
-        let dir = tempfile::tempdir().unwrap();
-        let http = dir.path().join("http.plist");
-        let https = dir.path().join("https.plist");
-        let legacy = dir.path().join("dev.yerd");
-        std::fs::write(&legacy, LEGACY_ANCHOR).unwrap();
-
-        assert_eq!(
-            targets_with_legacy_fallback(&http, &https, &legacy),
-            Some((8080, 8443)),
-            "no forwarder plists: legacy anchor is read"
-        );
-
-        std::fs::write(&http, forwarder_plist(80, 9080)).unwrap();
-        assert_eq!(
-            targets_with_legacy_fallback(&http, &https, &legacy),
-            None,
-            "one forwarder plist: no legacy fallback, and no targets"
-        );
-
-        std::fs::write(&https, forwarder_plist(443, 9443)).unwrap();
-        assert_eq!(
-            targets_with_legacy_fallback(&http, &https, &legacy),
-            Some((9080, 9443))
-        );
-
-        std::fs::write(&https, "garbage").unwrap();
-        assert_eq!(forwarder_targets_at(&http, &https), None);
+        use File::{Absent, Garbage, Plist};
+        let cases = [
+            (
+                "no plists: legacy anchor is read",
+                [Absent, Absent, Absent, Absent],
+                Some((8080, 8443)),
+            ),
+            (
+                "old pair only",
+                [Absent, Absent, Plist(80, 7080), Plist(443, 7443)],
+                Some((7080, 7443)),
+            ),
+            (
+                "new pair wins over old pair",
+                [
+                    Plist(80, 9080),
+                    Plist(443, 9443),
+                    Plist(80, 7080),
+                    Plist(443, 7443),
+                ],
+                Some((9080, 9443)),
+            ),
+            (
+                "one new plist: no fallback, and no targets",
+                [Plist(80, 9080), Absent, Plist(80, 7080), Plist(443, 7443)],
+                None,
+            ),
+            (
+                "new pair with a garbage file",
+                [Plist(80, 9080), Garbage, Absent, Absent],
+                None,
+            ),
+        ];
+        for (name, files, want) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = ["new-http", "new-https", "old-http", "old-https"]
+                .map(|n| dir.path().join(format!("{n}.plist")));
+            let anchor = dir.path().join("dev.yerd");
+            std::fs::write(&anchor, LEGACY_ANCHOR).unwrap();
+            for (path, file) in paths.iter().zip(files) {
+                match file {
+                    Absent => {}
+                    Plist(from, to) => std::fs::write(path, forwarder_plist(from, to)).unwrap(),
+                    Garbage => std::fs::write(path, "garbage").unwrap(),
+                }
+            }
+            assert_eq!(
+                targets_with_legacy_fallback(
+                    (&paths[0], &paths[1]),
+                    (&paths[2], &paths[3]),
+                    &anchor,
+                ),
+                want,
+                "{name}"
+            );
+        }
     }
 
     #[test]

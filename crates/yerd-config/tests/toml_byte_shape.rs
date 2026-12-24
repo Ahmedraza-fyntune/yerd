@@ -54,8 +54,26 @@ fn populated() -> Config {
 fn default_config_starts_with_version_line() {
     let s = Config::default().to_toml().unwrap();
     assert!(
-        s.starts_with("version = 34\n"),
-        "expected first line `version = 34`; got: {s}"
+        s.starts_with("version = 43\n"),
+        "expected first line `version = 43`; got: {s}"
+    );
+}
+
+#[test]
+fn default_config_omits_lan_ports() {
+    let s = Config::default().to_toml().unwrap();
+    assert!(!s.contains("lan_ports"), "got: {s}");
+}
+
+#[test]
+fn lan_ports_table_is_emitted_last() {
+    let mut c = Config::default();
+    c.lan_ports.parked.insert("/srv/shop".to_owned(), 7401);
+    let s = c.to_toml().unwrap();
+    let default = Config::default().to_toml().unwrap();
+    assert_eq!(
+        s,
+        format!("{default}\n[lan_ports.parked]\n\"/srv/shop\" = 7401\n"),
     );
 }
 
@@ -129,6 +147,63 @@ fn mcp_enabled_true_round_trips() {
 }
 
 #[test]
+fn default_config_omits_language() {
+    let s = Config::default().to_toml().unwrap();
+    assert!(!s.contains("language"), "got: {s}");
+}
+
+#[test]
+fn seeded_language_is_a_scalar_before_tables() {
+    let mut c = Config::default();
+    c.language = Some(yerd_core::Language::Fr);
+    let s = c.to_toml().unwrap();
+    assert!(s.contains("language = \"fr\"\n"), "got: {s}");
+    let at = s.find("language = ").expect("scalar present");
+    let first_table = s.find("\n[").expect("at least one table");
+    assert!(at < first_table, "language must precede tables in: {s}");
+}
+
+#[test]
+fn default_config_omits_web_tools() {
+    let s = Config::default().to_toml().unwrap();
+    assert!(!s.contains("web_tools"), "got: {s}");
+}
+
+#[test]
+fn web_tools_table_is_appended_last() {
+    let mut c = Config::default();
+    c.web_tools.adminer.domain = Some(yerd_core::Domain::parse_subpart("db").unwrap());
+    let s = c.to_toml().unwrap();
+    let default = Config::default().to_toml().unwrap();
+    assert_eq!(
+        s,
+        format!("{default}\n[web_tools.adminer]\ndomain = \"db\"\n")
+    );
+}
+
+#[test]
+fn default_config_omits_db_snapshot_keep() {
+    let s = Config::default().to_toml().unwrap();
+    assert!(!s.contains("db_snapshot_keep"), "got: {s}");
+}
+
+#[test]
+fn db_snapshot_keep_is_a_scalar_before_tables() {
+    let mut c = Config::default();
+    c.db_snapshot_keep = Some(5);
+    let s = c.to_toml().unwrap();
+    assert!(s.contains("\ndb_snapshot_keep = 5\n"), "got: {s}");
+    let at = s.find("db_snapshot_keep = ").expect("scalar present");
+    let first_table = s.find("\n[").expect("at least one table");
+    assert!(
+        at < first_table,
+        "db_snapshot_keep must precede tables in: {s}"
+    );
+    let default = Config::default().to_toml().unwrap();
+    assert_eq!(s.replace("db_snapshot_keep = 5\n", ""), default);
+}
+
+#[test]
 fn default_config_emits_lan_enabled_scalar_before_tables() {
     let s = Config::default().to_toml().unwrap();
     assert!(
@@ -187,6 +262,28 @@ fn populated_config_uses_double_bracket_linked_form() {
         s.contains("\n[[linked]]\n"),
         "missing `[[linked]]` header in: {s}"
     );
+}
+
+#[test]
+fn linked_block_writes_php_only_when_pinned() {
+    let cases: &[(bool, &str)] = &[
+        (
+            true,
+            "[[linked]]\nname = \"api\"\ndocument_root = \"docroot\"\nphp = \"8.3\"\nsecure = false\nkind = \"linked\"\n",
+        ),
+        (
+            false,
+            "[[linked]]\nname = \"api\"\ndocument_root = \"docroot\"\nsecure = false\nkind = \"linked\"\n",
+        ),
+    ];
+    for (pinned, want) in cases {
+        let mut c = Config::default();
+        let mut site = Site::linked("api", "docroot", PhpVersion::new(8, 3)).unwrap();
+        site.set_php_pinned(*pinned);
+        c.linked.push(site);
+        let s = c.to_toml().unwrap();
+        assert!(s.contains(want), "pinned={pinned}: {s}");
+    }
 }
 
 #[test]
@@ -969,6 +1066,261 @@ fn populated_parked_claims_emit_under_parked_and_round_trip() {
         s.contains(
             "[parked]\npaths = [\"/srv\"]\n\n[parked.claims.\"/srv/laravel.com\"]\nname = \"laravel\"\nurl_synced = false\n"
         ),
+        "got: {s}"
+    );
+    assert_eq!(Config::from_toml(&s).unwrap(), c);
+}
+
+fn site_process(
+    name: &str,
+    command: &str,
+    kind: yerd_core::site_process::ProcessKind,
+    readiness: Option<yerd_core::site_process::Readiness>,
+) -> yerd_core::site_process::SiteProcess {
+    yerd_core::site_process::SiteProcess::new(
+        name,
+        command,
+        None,
+        kind,
+        yerd_core::site_process::ProcessMode::OnRequest,
+        readiness,
+        yerd_core::site_process::StopSignal::Term,
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn default_config_emits_no_site_process_tables() {
+    let s = Config::default().to_toml().unwrap();
+    assert!(!s.contains("site_process"), "got: {s}");
+}
+
+#[test]
+fn populated_site_processes_emit_last_with_defaults_omitted() {
+    use yerd_config::SiteProcessesConfigEntry;
+    use yerd_core::site_process::{
+        ProcessKind, ProcessMode, Readiness, SiteProcess, SiteProcessSet, StopSignal,
+    };
+    let mut c = Config::default();
+    c.linked
+        .push(Site::linked("app", "/srv/app", PhpVersion::new(8, 3)).unwrap());
+    c.favourites.sites.insert("app".to_string());
+    let vite = SiteProcess::new(
+        "vite",
+        "npm run dev",
+        Some("frontend"),
+        ProcessKind::Daemon,
+        ProcessMode::Always,
+        Some(Readiness::Tcp(5173)),
+        StopSignal::Int,
+        Some(5),
+    )
+    .unwrap();
+    c.site_processes.linked.insert(
+        "app".to_string(),
+        SiteProcessesConfigEntry {
+            set: SiteProcessSet::new(
+                Some(5),
+                Some(false),
+                vec![
+                    site_process("migrate", "php artisan migrate", ProcessKind::Run, None),
+                    vite,
+                ],
+            )
+            .unwrap(),
+            project_trust: Some("sha256:abc".to_string()),
+        },
+    );
+    c.site_processes.parked.insert(
+        "/srv/blog".to_string(),
+        SiteProcessesConfigEntry {
+            set: SiteProcessSet::new(
+                None,
+                None,
+                vec![site_process(
+                    "horizon",
+                    "php artisan horizon",
+                    ProcessKind::Daemon,
+                    None,
+                )],
+            )
+            .unwrap(),
+            project_trust: None,
+        },
+    );
+    c.site_processes.parked.insert(
+        "/srv/empty".to_string(),
+        SiteProcessesConfigEntry::default(),
+    );
+    let s = c.to_toml().unwrap();
+    let favourites_at = s.find("\n[favourites]\n").expect("[favourites] present");
+    let processes_at = s
+        .find("\n[site_processes.linked.app]\n")
+        .expect("[site_processes] present");
+    assert!(favourites_at < processes_at, "got: {s}");
+    assert!(!s.contains("/srv/empty"), "empty entry pruned: {s}");
+    assert!(
+        s.ends_with(concat!(
+            "\n[site_processes.linked.app]\n",
+            "idle_timeout = 5\n",
+            "wake_on_shared = false\n",
+            "project_trust = \"sha256:abc\"\n",
+            "\n[[site_processes.linked.app.processes]]\n",
+            "name = \"migrate\"\n",
+            "command = \"php artisan migrate\"\n",
+            "kind = \"run\"\n",
+            "\n[[site_processes.linked.app.processes]]\n",
+            "name = \"vite\"\n",
+            "command = \"npm run dev\"\n",
+            "cwd = \"frontend\"\n",
+            "mode = \"always\"\n",
+            "stop_signal = \"int\"\n",
+            "stop_grace = 5\n",
+            "\n[site_processes.linked.app.processes.ready]\n",
+            "tcp = 5173\n",
+            "\n[[site_processes.parked.\"/srv/blog\".processes]]\n",
+            "name = \"horizon\"\n",
+            "command = \"php artisan horizon\"\n",
+        )),
+        "got: {s}"
+    );
+    c.site_processes.parked.remove("/srv/empty");
+    assert_eq!(Config::from_toml(&s).unwrap(), c);
+}
+
+#[test]
+fn populated_laravel_rust_emits_last() {
+    let mut c = Config::default();
+    c.linked
+        .push(Site::linked("app", "/srv/app", PhpVersion::new(8, 3)).unwrap());
+    c.favourites.sites.insert("app".to_string());
+    c.laravel_rust.linked.insert("app".to_string(), 8100);
+    c.laravel_rust.parked.insert("/srv/blog".to_string(), 8101);
+    let s = c.to_toml().unwrap();
+    assert!(
+        s.ends_with(concat!(
+            "\n[laravel_rust.linked]\n",
+            "app = 8100\n",
+            "\n[laravel_rust.parked]\n",
+            "\"/srv/blog\" = 8101\n",
+        )),
+        "got: {s}"
+    );
+    assert_eq!(Config::from_toml(&s).unwrap(), c);
+}
+
+#[test]
+fn default_config_emits_no_laravel_rust_table() {
+    let s = Config::default().to_toml().unwrap();
+    assert!(!s.contains("laravel_rust"), "got: {s}");
+    assert!(!s.contains("laravel_go"), "got: {s}");
+}
+
+#[test]
+fn populated_laravel_go_emits_after_laravel_rust() {
+    let mut c = Config::default();
+    c.linked
+        .push(Site::linked("app", "/srv/app", PhpVersion::new(8, 3)).unwrap());
+    c.laravel_rust.parked.insert("/srv/blog".to_string(), 8100);
+    c.laravel_go.linked.insert("app".to_string(), 8101);
+    c.laravel_go.parked.insert("/srv/shop".to_string(), 8102);
+    let s = c.to_toml().unwrap();
+    assert!(
+        s.ends_with(concat!(
+            "\n[laravel_rust.parked]\n",
+            "\"/srv/blog\" = 8100\n",
+            "\n[laravel_go.linked]\n",
+            "app = 8101\n",
+            "\n[laravel_go.parked]\n",
+            "\"/srv/shop\" = 8102\n",
+        )),
+        "got: {s}"
+    );
+    assert_eq!(Config::from_toml(&s).unwrap(), c);
+}
+
+#[test]
+fn laravel_rust_only_config_emits_no_laravel_go_table() {
+    let mut c = Config::default();
+    c.laravel_rust.parked.insert("/srv/blog".to_string(), 8100);
+    let s = c.to_toml().unwrap();
+    assert!(!s.contains("laravel_go"), "got: {s}");
+    assert_eq!(Config::from_toml(&s).unwrap().to_toml().unwrap(), s);
+}
+
+#[test]
+fn default_config_emits_no_dumps_or_insights_table() {
+    let s = Config::default().to_toml().unwrap();
+    assert!(!s.contains("[dumps"), "got: {s}");
+    assert!(!s.contains("[insights"), "got: {s}");
+}
+
+#[test]
+fn dumps_capture_off_emits_explicit_false() {
+    let mut c = Config::default();
+    c.dumps.enabled = false;
+    let s = c.to_toml().unwrap();
+    assert!(
+        s.ends_with("\n[dumps]\nenabled = false\nport = 2304\npersist = false\n"),
+        "got: {s}"
+    );
+    assert_eq!(Config::from_toml(&s).unwrap(), c);
+}
+
+#[test]
+fn site_process_defaults_emit_only_changed_keys() {
+    use yerd_core::site_process::SiteProcessDefaults;
+    let mut c = Config::default();
+    c.site_process_defaults = SiteProcessDefaults::default();
+    assert!(!c.to_toml().unwrap().contains("site_process_defaults"));
+    c.site_process_defaults.hold_secs = 45;
+    c.site_process_defaults.wake_on_shared = false;
+    c.site_process_defaults.log_max_mb = 50;
+    let s = c.to_toml().unwrap();
+    assert!(
+        s.ends_with(
+            "\n[site_process_defaults]\nhold_secs = 45\nwake_on_shared = false\nlog_max_mb = 50\n"
+        ),
+        "got: {s}"
+    );
+    assert_eq!(Config::from_toml(&s).unwrap(), c);
+    c.site_process_defaults.hold_secs = 30;
+    c.site_process_defaults.wake_on_shared = true;
+    c.site_process_defaults.log_max_mb = 10;
+    assert_eq!(
+        c.to_toml().unwrap(),
+        Config::default().to_toml().unwrap(),
+        "resetting every default returns to a byte-identical config"
+    );
+}
+
+#[test]
+fn populated_insights_section_emits_last_and_round_trips() {
+    let mut c = Config::default();
+    c.added.linked.insert("blog".to_string(), 1);
+    c.insights.sites.insert("blog".to_string());
+    c.insights.thresholds.slow_query_ms = 250;
+    let s = c.to_toml().unwrap();
+    let added_at = s.find("\n[added.linked]\n").expect("[added] present");
+    let insights_at = s.find("\n[insights]\n").expect("[insights] present");
+    assert!(added_at < insights_at, "got: {s}");
+    assert!(
+        s.ends_with(
+            "\n[insights]\nsites = [\"blog\"]\n\n[insights.thresholds]\nn_plus_one_min = 5\nduplicate_min = 2\nslow_query_ms = 250\nlarge_read_rows = 1000\nmax_queries = 50\n"
+        ),
+        "got: {s}"
+    );
+    assert_eq!(Config::from_toml(&s).unwrap(), c);
+}
+
+#[test]
+fn insights_sites_with_default_thresholds_emit_no_thresholds_table() {
+    let mut c = Config::default();
+    c.insights.sites.insert("blog".to_string());
+    let s = c.to_toml().unwrap();
+    assert!(
+        s.ends_with("\n[insights]\nsites = [\"blog\"]\n"),
         "got: {s}"
     );
     assert_eq!(Config::from_toml(&s).unwrap(), c);

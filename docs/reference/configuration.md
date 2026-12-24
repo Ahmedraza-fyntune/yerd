@@ -33,7 +33,7 @@ Every field below maps one-to-one to a field in `schema.rs`. The on-disk shape a
 
 | Key         | TOML type            | Meaning                                                            | Default        |
 | ----------- | -------------------- | ----------------------------------------------------------------- | -------------- |
-| `version`   | integer              | On-disk schema version. **Mandatory**; written as `34` by this release. | `n/a (required)` |
+| `version`   | integer              | On-disk schema version. **Mandatory**; written as `43` by this release. | `n/a (required)` |
 | `tld`       | string               | TLD served by Yerd's resolver.                                    | `"test"`       |
 | `dns_port`  | integer (u16)        | Loopback port for the embedded `.test` DNS responder.             | `1053`         |
 | `update_channel` | string          | Self-update channel: `"stable"` or `"edge"`.                      | `"stable"`     |
@@ -41,14 +41,16 @@ Every field below maps one-to-one to a field in `schema.rs`. The on-disk shape a
 | `mcp_enabled` | boolean            | Serve Yerd's tools to local AI agents over MCP (`yerd mcp`).       | `false`        |
 | `lan_enabled` | boolean            | Expose `.test` sites to other devices on the LAN ([`yerd lan`](cli/lan)). | `false`   |
 | `lan_setup_port` | integer (u16)   | Port for the LAN remote-device bootstrap endpoint.                 | `7073`         |
+| `language`  | string               | Interface language of the CLI and the desktop app: `"en"`, `"fr"`, `"es"`, `"nl"`, `"de"` or `"zh"` ([`yerd language`](cli/language)). | seeded from the OS locale (`"en"` when upgrading) |
+| `db_snapshot_keep` | integer (u32) | How many unnamed database snapshots to keep per database ([`yerd db snapshot keep`](cli/db)). Must be 1 or higher. | `10` |
 | `ports`     | table                | HTTP / HTTPS listen ports.                                        | `80` / `443`   |
 | `php`       | table                | PHP defaults, global ini settings, per-version overrides and pool settings. | see below |
 | `parked`    | table                | Parked directory paths.                                           | empty          |
 | `linked`    | array of tables      | Explicitly linked sites.                                          | empty          |
 | `overrides` | array of tables      | Per-site overrides for **parked** sites.                          | empty          |
-| `services`  | table                | Per-service `[services.<id>]` tables; every installed engine auto-starts on boot. | empty          |
+| `services`  | table                | Per-service `[services.<id>]` tables; only services whose `enabled` is on start on boot. | empty          |
 | `mail`      | table                | Built-in mail-capture SMTP server.                                | on / `2525`    |
-| `dumps`     | table                | Laravel ▸ Dumps telemetry settings.                               | off / `2304`   |
+| `dumps`     | table                | Extension telemetry settings: the global capture switch, port and captured signals. | on / `2304`    |
 | `tunnel`    | table                | Site sharing: Cloudflare named tunnels, share passwords, tunnel providers. | empty          |
 | `groups`    | table                | User-defined site groups and per-site membership.                 | empty          |
 | `domains`   | table                | Per-site and per-proxy domain sets (primary, aliases, subdomains, wildcards). | empty |
@@ -59,20 +61,27 @@ Every field below maps one-to-one to a field in `schema.rs`. The on-disk shape a
 | `network`   | table                | Outbound HTTP proxy for Yerd's downloads and the tools it runs.   | system detection |
 | `favourites` | table              | Sites starred in the desktop app.                                 | empty          |
 | `added`     | table                | When each site was added, for the desktop app's Recently added list. | empty       |
+| `insights`  | table                | Sites with Insights recording on, and the issue-detection thresholds. | empty / see below |
+| `laravel_rust` | table             | Loopback ports of Laravel Rust sites.                             | empty          |
+| `laravel_go` | table               | Loopback ports of Laravel Go sites.                               | empty          |
+| `web_tools` | table                | Domains of the web tools Yerd serves itself (Adminer).            | empty          |
+| `lan_ports` | table                | The own LAN port of each site opened with [`yerd lan open`](cli/lan). | empty     |
 
 ::: warning Unknown keys are rejected
-The parser uses `deny_unknown_fields` at every level. A typo'd or stray key (top-level, or inside `[ports]`, `[php]`, `[parked]`, a `[parked.claims."<docroot>"]` entry, `[mail]`, `[dumps]`, `[dumps.features]`, `[domains]`, a `[domains.linked.<name>]` / `[domains.parked."<docroot>"]` / `[domains.proxy.<name>]` entry, `[proxy_rules]`, `[route_rules]`, `[response_headers]`, `[network]`, `[favourites]`, `[added]`, a `[[proxies]]` entry, a `[services.<id>]` table, a `[[linked]]` entry, an `[[overrides]]` entry, or a `[[php.extensions.<version>]]` entry) is a hard parse error - the daemon will refuse to load the file rather than silently ignore it.
+The parser uses `deny_unknown_fields` at every level. A typo'd or stray key (top-level, or inside `[ports]`, `[php]`, `[parked]`, a `[parked.claims."<docroot>"]` entry, `[mail]`, `[dumps]`, `[dumps.features]`, `[domains]`, a `[domains.linked.<name>]` / `[domains.parked."<docroot>"]` / `[domains.proxy.<name>]` entry, `[proxy_rules]`, `[route_rules]`, `[response_headers]`, `[network]`, `[favourites]`, `[added]`, `[insights]`, `[insights.thresholds]`, `[laravel_rust]`, `[laravel_go]`, `[web_tools]`, `[web_tools.adminer]`, `[lan_ports]`, a `[[proxies]]` entry, a `[services.<id>]` table, a `[[linked]]` entry, an `[[overrides]]` entry, or a `[[php.extensions.<version>]]` entry) is a hard parse error - the daemon will refuse to load the file rather than silently ignore it.
 
 The free-form maps are the exception, because their keys *are* the data. `[services.<id>.overrides]` (like `[php.directives."<version>"]`) takes arbitrary directive names, so `deny_unknown_fields` does not apply *inside* it - the keys are shape-checked instead, and a bad one is dropped rather than failing the load. It still applies to the enclosing `[services.<id>]` table.
 :::
 
 ### `version`
 
-The schema version. This key is **required** - a missing `version` is a hard error (`MissingVersion`), and a non-integer or negative value is rejected (`NonIntegerVersion`). The current schema version is `34`, and Yerd always writes `version = 34`. Older `version = 1` through `version = 33` files are migrated forward automatically on load. See [Schema versioning](#schema-versioning-and-migration) below.
+The schema version. This key is **required** - a missing `version` is a hard error (`MissingVersion`), and a non-integer or negative value is rejected (`NonIntegerVersion`). The current schema version is `43`, and Yerd always writes `version = 43`. Older `version = 1` through `version = 42` files are migrated forward automatically on load. See [Schema versioning](#schema-versioning-and-migration) below.
 
 ### `tld`
 
 The top-level domain Yerd's resolver answers for, without a leading dot. The default is `test`, giving you `myapp.test`. The value is validated by `yerd-core`: whitespace is rejected, and a trailing dot is silently stripped (`"test."` becomes `"test"`). See [DNS & .test Domains](../guide/dns).
+
+To change it, use `sudo yerd tld set <name>` (or the desktop app's Settings) rather than editing the file: the command also moves the OS resolver over and rewrites the names Yerd stores. A new TLD must be a single label that is not a public TLD, `local`, `localhost`, `onion`, `invalid`, a number (`123`, `0x1f`) or an `xn--` label. See [Changing the TLD](../guide/dns#changing-the-tld).
 
 ### `dns_port`
 
@@ -94,13 +103,29 @@ While off, a symlink is followed wherever it resolves, not only within the parke
 
 ### `mcp_enabled`
 
-Whether `yerd mcp` serves Yerd's tools to local AI agents over the Model Context Protocol. Defaults to `false`: exposing Yerd to agents is an explicit opt-in, toggled from the desktop app under **Settings › General › AI Agents**.
+Whether `yerd mcp` serves Yerd's tools to local AI agents over the Model Context Protocol. Defaults to `false`: exposing Yerd to agents is an explicit opt-in, toggled from the desktop app under **Settings › Integrations and security › AI agents (MCP)**.
 
 The daemon runs no MCP server of its own - it stores this flag and reports it in its status. Each agent session runs a short-lived `yerd mcp` process that reads it, so turning it **on** reaches agent sessions already running (on their next tool call), while turning it **off** applies to sessions started afterwards. See the [AI Agents guide](../guide/ai-agents).
 
 ::: warning Not a security boundary
 The flag gates tool *discovery*, not access. Any process running as your user can already talk to Yerd's daemon through its socket - that is how the `yerd` CLI works - so turning this off does not isolate Yerd from local software.
 :::
+
+### `language`
+
+The interface language the `yerd` CLI, the desktop app (windows, tray and menus) and the daemon's own messages use: `"en"` (English), `"fr"` (French), `"es"` (Spanish), `"nl"` (Dutch), `"de"` (German) or `"zh"` (Simplified Chinese). Change it with [`yerd language`](cli/language) or from the desktop app under **Settings › Appearance › Language**; both take effect immediately and the other client follows.
+
+A saved `language` takes priority. On first start, the daemon saves the OS language if Yerd supports it.
+
+For Chinese, the script takes priority over the region. `Hans` selects Simplified Chinese (`zh-Hans-TW`), while `Hant` identifies Traditional Chinese (`zh-Hant-CN`). Without a script, only `zh`, `zh-CN`, `zh-SG` and `zh-MY` select Simplified Chinese. For Traditional Chinese (including `zh-TW`, `zh-HK` and `zh-MO`) and other unsupported locales, Yerd uses English and leaves `language` unset.
+
+Existing users upgrading from a release without languages stay in English: an upgraded install reads as `"en"`, which is saved to `yerd.toml` with the next config change (or at startup if the old install never wrote one) and which you can change with `yerd language` or in Settings. Until it is seeded, the CLI and the desktop app fall back to the OS locale themselves.
+
+Translated text is display-only. Machine-readable output (`--json`, error `code`s, MCP tool names) and log lines stay English, and so do messages that come from other tools Yerd runs.
+
+### `db_snapshot_keep`
+
+How many unnamed [database snapshots](cli/db) to keep per database. After each successful `yerd db snapshot create`, the oldest unnamed snapshots of that database beyond this count are deleted; snapshots taken with a name are never pruned. One value applies to every database. Set it with `yerd db snapshot keep <count>` or from the desktop app's Databases card. The key is absent until set, which means `10`; `0` is rejected.
 
 ### `[ports]`
 
@@ -297,11 +322,11 @@ Explicitly registered sites, each as its own array-of-tables entry. Order is pre
 | `name`          | string    | Site name (the subdomain under your TLD).          |
 | `document_root` | string    | Path to the site's project directory.              |
 | `web_subpath`   | string    | Served web root, relative to `document_root`. Optional. |
-| `php`           | string    | PHP version for this site (e.g. `"8.3"`).          |
+| `php`           | string    | Pinned PHP version for this site (e.g. `"8.3"`). Optional: absent means the site follows `[php] default`. |
 | `secure`        | boolean   | Whether HTTPS is enabled for this site.            |
 | `kind`          | string    | `"linked"` or `"parked"`.                          |
 
-`name`, `document_root`, `php`, `secure`, and `kind` are required per entry. `name`, `php`, and `kind` are validated by `yerd-core`; for example an invalid site name like `"FOO.BAR"` is rejected. Linked site names must be unique - a duplicate produces `DuplicateLinkedSite`.
+`name`, `document_root`, `secure`, and `kind` are required per entry. `php` is written only for a pinned site (`yerd use <site> <version>`); `yerd link` leaves it out, and `yerd use <site> --default` removes it. `name`, `php`, and `kind` are validated by `yerd-core`; for example an invalid site name like `"FOO.BAR"` is rejected. Linked site names must be unique - a duplicate produces `DuplicateLinkedSite`.
 
 `web_subpath` is the directory actually served, relative to `document_root` (e.g. `"public"` for Laravel; empty/absent means "serve the document root itself"). It is **optional and omitted from the file when empty**, so a site served from its project root has no `web_subpath` line. It must be a plain relative path - an absolute path or one containing `..` is rejected (`WebRootEscapes`) so a hand-edited value can never escape the project. Yerd normally sets this for you via framework detection; see [Web root](../guide/sites#web-root-the-served-directory).
 
@@ -356,20 +381,20 @@ The `path` key is the parked site's document-root string, stored **byte-exact an
 ### `[services.<id>]`
 
 Installed services, one table per engine, keyed by its `id`
-(`mysql`, `mariadb`, `postgres`, `redis`, `meilisearch`, or `versitygw`). An unknown service id fails
+(`mysql`, `mariadb`, `postgres`, `mongodb`, `redis`, `meilisearch`, or `versitygw`). An unknown service id fails
 validation (`UnknownService`). See [Services & Databases](../guide/services).
 
 | Key         | TOML type      | Meaning                                            | Default |
 | ----------- | -------------- | -------------------------------------------------- | ------- |
 | `version`   | string         | Installed version this engine is pinned to.        | unset   |
 | `port`      | integer (u16)  | Loopback port the engine listens on.               | unset   |
-| `enabled`   | boolean        | Record of the last start/stop intent (status only). | `true`  |
+| `enabled`   | boolean        | Whether the daemon starts the service on boot (`yerd service set-autostart`). | `true` (`false` for per-site `[services."reverb:<site>"]`) |
 | `overrides` | table          | Free-form engine config directives (see below).    | empty   |
 
 `version` and `port` are omitted from the wire when unset; `enabled` always carries a value.
 
 ::: tip
-`enabled` no longer gates boot auto-start - the daemon auto-starts **every installed** engine regardless of this flag. A `stop` lasts only the current session; `uninstall` to keep an engine off. See [Services & Databases](../guide/services#auto-start-on-boot).
+`enabled` decides whether the daemon auto-starts the service on boot. `stop` leaves it unchanged; `yerd service set-autostart <id> off` keeps an engine off at boot but does not stop it if it is running. See [Services & Databases](../guide/services#auto-start-on-boot).
 :::
 
 ```toml
@@ -395,8 +420,8 @@ empty. Setting one never restarts anything: it reaches the engine on the next
 start/restart, exactly like `port`.
 
 Only the config-backed engines accept overrides - `mysql`, `mariadb`,
-`postgres`, and `redis`. Meilisearch and Reverb are argv/env driven, so they have
-no config file to override and keep none.
+`postgres`, and `redis`. Meilisearch, MongoDB and Reverb are argv/env driven, so
+they have no config file to override and keep none.
 
 Names must start with a letter or `_` and use only letters, digits, `.`, `_`,
 `-`. Values are ≤ 512 bytes with no control characters, `;`, or `#` (and, outside
@@ -424,7 +449,7 @@ maxmemory-policy = "allkeys-lru"
 Like `[php.directives]`, a hand-edited invalid or reserved entry here never fails
 the load - it is silently dropped while its valid siblings survive, so a bad edit
 can't stop the daemon. An overrides table under a service that accepts none
-(`meilisearch`, `versitygw`, `reverb:<site>`) is inert rather than fatal. Setting a value
+(`meilisearch`, `mongodb`, `versitygw`, `reverb:<site>`) is inert rather than fatal. Setting a value
 through the CLI or desktop app still validates strictly, and refuses a reserved
 directive with a hint naming the command that manages it.
 :::
@@ -455,22 +480,24 @@ port = 2525
 
 ### `[dumps]`
 
-Telemetry settings for the Laravel ▸ Dumps feature. The dump server buffers per-request telemetry frames from the `yerd-php-ext` extension; this section is the durable source of truth (the daemon writes a runtime mirror the extension reads each request). **Disabled by default.**
+Extension telemetry settings shared by [Insights](../guide/laravel-dumps) and its Live feed. The dump server receives per-request telemetry frames from the `yerd-php-ext` extension; this section is the durable source of truth. **Enabled by default**: `enabled` is the global capture switch, and which sites are actually recorded is chosen per site in [`[insights]`](#insights).
 
 | Key       | TOML type     | Meaning                                                              | Default |
 | --------- | ------------- | ------------------------------------------------------------------- | ------- |
-| `enabled` | boolean       | Whether dump interception is on (the "antenna").                    | `false` |
+| `enabled` | boolean       | Global extension-capture switch. When `false`, no site sends the extension trace parameters, so only request timing is recorded. | `true`  |
 | `port`    | integer (u16) | Loopback port the dump server listens on / the extension connects to. | `2304`  |
 | `persist` | boolean       | When `false`, the buffer is cleared on each new request (latest-request view); `true` accumulates across requests. | `false` |
 | `features`| table         | Per-feature capture toggles (see below).                            | empty   |
 
 Validation rejects `port = 0` (`DumpsPortZero`).
 
-`[dumps.features]` is a map of feature name → bool. The keys are `dumps`, `queries`, `jobs`, `views`, `requests`, `logs`, and `cache`. **An absent key means "on"**, so the table only needs entries for features you have turned *off*. An empty map (every feature on) is omitted from the file, and so is the whole `[dumps]` table when it matches the default (disabled, port `2304`, no overrides).
+`[dumps.features]` is a map of feature name → bool. The keys are `dumps`, `queries`, `jobs`, `views`, `requests`, `logs`, `cache`, and `http`. **An absent key means "on"** (except `http`, which defaults off), so the table only needs entries for features you have changed. An empty map is omitted from the file, and so is the whole `[dumps]` table when it matches the default (enabled, port `2304`, no overrides).
+
+The daemon still writes a runtime `{state}/dumps/state.json` mirror for older extensions, but its `enabled` is always `false`: a current extension takes its instructions per request from the proxy, and an older one stays inert rather than capturing every site.
 
 ```toml
 [dumps]
-enabled = true
+enabled = false   # only written when capture is switched off
 port = 2304
 persist = false
 
@@ -568,6 +595,38 @@ blog = 1764100000
 
 [added.parked]
 "/Users/you/Sites/api" = 0
+```
+
+### `[insights]`
+
+[Insights](../guide/laravel-dumps) settings. **Empty by default**: the whole table is omitted until a site starts recording or a threshold changes, and `[insights.thresholds]` is omitted while every threshold is at its default.
+
+| Key     | TOML type        | Meaning                                                    |
+| ------- | ---------------- | ---------------------------------------------------------- |
+| `sites` | array of strings | Lowercased names of the sites with Insights recording on. Like `[favourites]`, entries are keyed by site name and not checked against live sites. Omitted when empty. |
+
+`[insights.thresholds]` tunes issue detection. Each key defaults independently, and a change applies to requests recorded afterwards.
+
+| Key               | TOML type     | Meaning                                                              | Default |
+| ----------------- | ------------- | ------------------------------------------------------------------- | ------- |
+| `n_plus_one_min`  | integer (u32) | Repeats of one query shape from one call site that count as an N+1. | `5`     |
+| `duplicate_min`   | integer (u32) | Identical queries (same SQL and bindings) that count as a duplicate. | `2`     |
+| `slow_query_ms`   | integer (u32) | A query slower than this many milliseconds is slow.                  | `100`   |
+| `large_read_rows` | integer (u32) | A read without `LIMIT` returning at least this many rows is a large read. | `1000` |
+| `max_queries`     | integer (u32) | A request running more than this many queries is flagged.           | `50`    |
+
+Validation rejects a threshold of `0`, and a `duplicate_min` below `2` (`InsightsThresholdInvalid`).
+
+```toml
+[insights]
+sites = ["blog"]
+
+[insights.thresholds]
+n_plus_one_min = 5
+duplicate_min = 2
+slow_query_ms = 250
+large_read_rows = 1000
+max_queries = 50
 ```
 
 ### `[domains]`
@@ -738,6 +797,156 @@ ignored, and removing a proxy drops its key.
 Manage these with [`yerd header`](cli/headers), or the **Response headers** card
 in the desktop app's site and proxy inspectors.
 
+### `[site_processes]`
+
+Per-site [process](../guide/site-processes) definitions and overrides (schema
+v36). **Omitted** until a site has a process or an override. Split by site class
+like `[route_rules]`: linked sites key by name, parked sites by byte-exact
+document root.
+
+| Key | TOML type | Meaning |
+| --- | --- | --- |
+| `idle_timeout` | integer | The site's idle timeout in minutes, overriding `[site_process_defaults].idle_minutes`. Absent follows the default. |
+| `wake_on_shared` | boolean | Whether share and LAN requests may start the site's processes, overriding the default. Absent follows the default. |
+| `project_trust` | string | `sha256:<hex>` of the `.yerd.toml` `[[processes]]` block you last approved. Written by Yerd. |
+| `[[...processes]]` | array of tables | The definitions, in order. Same keys as the [project file's `[[processes]]`](./project-file#processes): `name`, `command`, `cwd`, `kind`, `mode`, `ready`, `stop_signal`, `stop_grace`. Defaults are omitted. |
+
+```toml
+[site_processes.linked.acme-shop]
+idle_timeout = 60
+
+[[site_processes.linked.acme-shop.processes]]
+name = "vite"
+command = "npm run dev"
+ready = { file = "public/hot" }
+
+[[site_processes.linked.acme-shop.processes]]
+name = "horizon"
+command = "php artisan horizon"
+stop_grace = 70
+```
+
+Definitions are validated at load (name, command, working directory and
+readiness); one that fails is a hard parse error. Removing a site's
+last process and override drops its key. Manage these with
+[`yerd processes`](cli/processes) or the **Processes** card in the desktop app's
+site inspector.
+
+### `[site_process_defaults]`
+
+The global defaults every site's processes use unless the site overrides them
+(schema v36). **Omitted** while every value is built-in, and each key is written
+only when it differs from its built-in value. Every number must be at least 1.
+
+| Key | TOML type | Meaning | Built-in |
+| --- | --- | --- | --- |
+| `idle_minutes` | integer | Minutes without a request before `on_request` processes stop. | `15` |
+| `hold_secs` | integer | Seconds a non-page request is held while processes start, before a `503`. | `30` |
+| `failure_cooldown_secs` | integer | Seconds a failed start shows its error before the next request retries. | `10` |
+| `run_timeout_secs` | integer | Seconds one `run` process may take. | `600` |
+| `alive_secs` | integer | Seconds a daemon with no readiness check must stay up to count as ready. | `3` |
+| `stop_grace_secs` | integer | Seconds between the stop signal and a forced kill. | `10` |
+| `wake_on_shared` | boolean | Whether share and LAN requests may start processes. | `true` |
+| `log_max_mb` | integer | MiB a process log may reach before it is rotated to `<name>.log.1`. | `10` |
+
+```toml
+[site_process_defaults]
+idle_minutes = 30
+stop_grace_secs = 20
+```
+
+Manage these with [`yerd processes defaults`](cli/processes#defaults) or the
+**Site processes** card in the desktop app's Settings.
+
+### `[laravel_rust]`
+
+The loopback port of each [Laravel Rust](../guide/laravel-rust) site (schema
+v37). **Omitted** until Yerd detects a Laravel Rust site. Split by site class like
+`[site_processes]`: linked sites key by name, parked sites by byte-exact document
+root. Yerd assigns a port from `8100`-`8999` the first time it sees the site and
+never changes it; requests to the site's domains are forwarded to
+`127.0.0.1:<port>`. At the same time Yerd adds the site's managed `laravel-rust`
+process to `[site_processes]`, so the app starts on the first request. A port
+that is already here marks a site Yerd has seen, so removing that process
+(`yerd laravel-rust off`) is not undone on the next scan.
+
+```toml
+# Laravel Rust app ports, assigned by Yerd.
+[laravel_rust.linked]
+my-app = 8100
+
+[laravel_rust.parked]
+"/Users/you/Sites/shop" = 8101
+```
+
+Ports must be non-zero and unique across both maps, and a linked key must name a
+`[[linked]]` site; anything else fails validation. Entries are kept when a folder
+is deleted, and linking, unlinking and unparking carry them along like
+`[site_processes]`. Whether Yerd runs the app is not stored here: it is the
+site's `laravel-rust` process in `[site_processes]`, managed with
+[`yerd laravel-rust`](cli/laravel-rust).
+
+### `[laravel_go]`
+
+The loopback port of each [Laravel Go](../guide/laravel-go) site (schema v38),
+shaped exactly like `[laravel_rust]`. **Omitted** until Yerd detects a Laravel Go
+site. Ports come from the same `8100`-`8999` pool and must be unique across both
+tables. The matching managed process in `[site_processes]` is `laravel-go`,
+managed with [`yerd laravel-go`](cli/laravel-go).
+
+```toml
+# Laravel Go app ports, assigned by Yerd.
+[laravel_go.linked]
+api = 8102
+
+[laravel_go.parked]
+"/Users/you/Sites/shop" = 8103
+```
+
+### `[web_tools]`
+
+The web tools Yerd serves itself (schema v41). Today that is only
+[Adminer](../guide/tooling#adminer), served on `adminer.<tld>` once installed.
+**Omitted** while no domain is set (an explicit `domain = "adminer"` is kept).
+
+| Key                  | TOML type | Meaning                                                                 | Default     |
+| -------------------- | --------- | ----------------------------------------------------------------------- | ----------- |
+| `adminer.domain`     | string    | The domain Adminer answers on, without the TLD (`"db"` serves `db.test`). Never a wildcard. | `"adminer"` |
+
+```toml
+[web_tools.adminer]
+domain = "db"
+```
+
+A wildcard domain is a hard load error (`WebToolWildcardDomain`). A site or
+proxy that claims the same domain always wins; Adminer is reachable again as
+soon as the claim goes away. Manage this with
+[`yerd adminer domain`](cli/tooling#adminer) or **Change** on Adminer's row in
+the desktop app's Tooling.
+
+### `[lan_ports]`
+
+The port each site [open on the LAN](cli/lan#opening-a-site-on-its-own-port)
+is served on (schema v42), shaped like `[laravel_rust]`: linked sites by name,
+parked sites by document root. **Omitted** while no site is open. Yerd picks the
+first free port in `7400`-`7599` when you open a site and keeps it until you
+close the site, so a bookmarked URL or scanned QR code stays valid.
+
+```toml
+# Sites served on their own LAN port, assigned by Yerd.
+[lan_ports.linked]
+shop = 7400
+
+[lan_ports.parked]
+"/Users/you/Sites/blog" = 7401
+```
+
+Ports must be 1024 or higher, unique, and not claimed by another setting (the
+web and fallback ports, `dns_port`, `lan_setup_port`, `mail.port`,
+`dumps.port`, a service's explicit `port`, `[laravel_rust]` and `[laravel_go]`). A linked key must name a `[[linked]]` site. Linking, unlinking
+and unparking carry entries along. A port is only served while LAN mode
+(`lan_enabled`) is on.
+
 ### `[network]`
 
 The outbound HTTP proxy (schema v28) Yerd uses for its own downloads, update
@@ -764,18 +973,18 @@ error that never echoes the URL. `mode = "manual"` with neither URL set fails
 validation (`ManualProxyMissingUrl`). URLs are kept with their credentials, which
 is one reason the file is written owner-only (see [Atomic saves](#atomic-saves)).
 Manage this with [`yerd network proxy`](cli/network) or the **Network** card in
-the desktop app's General settings.
+the desktop app's Settings.
 
 ## Schema versioning and migration
 
-Every config file **must** carry a top-level `version = N` key - it is the single trigger for forward migration. The current schema version is `34`.
+Every config file **must** carry a top-level `version = N` key - it is the single trigger for forward migration. The current schema version is `43`.
 
 When the daemon loads a file, it routes on the version it finds:
 
 ```text
-found  > CURRENT (34)   →  error (UnsupportedVersion) - a newer Yerd wrote this file
-found == CURRENT (34)   →  parse directly
-found  < CURRENT (34)   →  walk forward migration steps, then parse
+found  > CURRENT (43)   →  error (UnsupportedVersion) - a newer Yerd wrote this file
+found == CURRENT (43)   →  parse directly
+found  < CURRENT (43)   →  walk forward migration steps, then parse
 ```
 
 A file written by a *newer* Yerd than you are running is refused rather than misread. Older files are migrated forward in place, one version at a time, before the normal wire-deserialisation and validation run:
@@ -813,6 +1022,15 @@ A file written by a *newer* Yerd than you are running is refused rather than mis
 - **`v31 → v32`** is a bare version bump: v32 only **added** `[tunnel] default_provider` and the optional `[tunnel.ngrok]` table, both of which default when absent.
 - **`v32 → v33`** is a bare version bump: v33 only **added** the optional `[response_headers.proxy]` table (whole-host proxy response headers), which defaults to empty when absent.
 - **`v33 → v34`** is a small *structural* migration: v34 **added** the optional `[added]` table (per-site added times), and the migration copies the parked roots into `[added] baseline_pending` so the daemon records the parked sites that already exist as undated instead of recently added.
+- **`v34 → v35`** is a small *structural* migration: v35 **added** the optional `[insights]` table (recording sites and thresholds) and made `[dumps] enabled` the global extension-capture switch, on by default. The migration sets `[dumps] enabled = true` once (creating `[dumps]` when absent), because an older explicit `false` meant "no dumps anywhere", which v35 expresses by leaving every Insights site off.
+- **`v35 → v36`** is a bare version bump: v36 **added** the optional `[site_processes]` table (per-site on-demand process definitions) and the optional `[site_process_defaults]` table (global defaults for them). Both default when absent.
+- **`v36 → v37`** is a bare version bump: v37 **added** the optional `[laravel_rust]` table (Laravel Rust site ports), which defaults to empty when absent.
+- **`v37 → v38`** is a bare version bump: v38 **added** the optional `[laravel_go]` table (Laravel Go site ports), which defaults to empty when absent.
+- **`v38 → v39`** adds `language = "en"` when absent: v39 **added** the optional top-level `language` scalar, which a fresh install seeds from the OS locale on the daemon's first start, while an upgraded install stays in English.
+- **`v39 → v40`** is a bare version bump: v40 **added** the optional top-level `db_snapshot_keep` scalar (the keep-count for unnamed database snapshots), which means 10 when absent.
+- **`v40 → v41`** is a bare version bump: v41 **added** the optional `[web_tools]` table (the domain Adminer is served on), which defaults to empty when absent.
+- **`v41 → v42`** is a bare version bump: v42 **added** the optional `[lan_ports]` table (the own LAN port of each site open on the LAN), which defaults to empty when absent.
+- **`v42 → v43`** is a bare version bump: v43 made `php` **optional** on a `[[linked]]` entry, so a site without it follows `[php] default`. Existing entries keep their `php` and stay pinned.
 
 The on-disk schema version is deliberately decoupled from the IPC protocol version; the two evolve independently.
 
@@ -849,8 +1067,11 @@ clears any preference that resolves only to that release, and, while others
 remain, refuses to remove a release when `default` would then resolve to nothing.
 `yerd node unset --site <name>` removes one site's preference. `yerd uninstall tool
 node` removes every release and clears both `default` and all of `[node.sites]`.
-An Update moves `default` to the new patch only when it named an older patch of
-that major; preferences are never changed. A plain `yerd install tool node` sets
+An Update replaces the older patches of that major: `default` and preferences
+that would resolve only to a removed patch move to the new patch, other
+selectors are kept. The first start after upgrading keeps only the newest
+installed patch of each major, removing every older side-by-side patch, and
+repoints `default` and preferences that named a removed patch to the kept one. A plain `yerd install tool node` sets
 `default` only when none exists. See [Node resolution](./cli/exec#node-resolution).
 
 ## Atomic saves
@@ -919,7 +1140,7 @@ secure = true
 web_root = "public"
 
 # Installed services, one table per engine.
-# Known ids: mysql, mariadb, postgres, redis, meilisearch, versitygw. Usually managed via `yerd service`.
+# Known ids: mysql, mariadb, postgres, mongodb, redis, meilisearch, versitygw. Usually managed via `yerd service`.
 [services.redis]
 version = "8"
 port = 6379
@@ -932,9 +1153,9 @@ enabled = true
 enabled = true
 port = 2525
 
-# Laravel ▸ Dumps telemetry. OFF by default - omitted from a default file. When
-# present, absent [dumps.features] keys default to ON, so only disabled features
-# need listing.
+# Extension telemetry. Capture is ON by default - omitted from a default file.
+# When present, absent [dumps.features] keys take their defaults, so only
+# changed features need listing.
 [dumps]
 enabled = true
 port = 2304
@@ -942,6 +1163,17 @@ persist = false
 
 [dumps.features]
 queries = false
+
+# Insights. Omitted until a site records or a threshold changes.
+[insights]
+sites = ["blog"]
+
+[insights.thresholds]
+n_plus_one_min = 5
+duplicate_min = 2
+slow_query_ms = 250
+large_read_rows = 1000
+max_queries = 50
 ```
 
 ## Related pages

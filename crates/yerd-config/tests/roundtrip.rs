@@ -58,9 +58,11 @@ name = "X-Frame-Options"
 value = "DENY"
 "#;
 
+/// `POPULATED` is a pre-v39 file, so it migrates with `language = "en"`.
 fn populated_expected() -> Config {
     let mut c = Config::default();
     c.tld = Tld::new("test").unwrap();
+    c.language = Some(yerd_core::Language::En);
     c.ports = Ports {
         http: 8080,
         https: 8443,
@@ -183,4 +185,545 @@ fn node_preferences_round_trip_and_old_configs_default_to_none() {
         cfg.node.default = Some(invalid.to_owned());
         assert!(cfg.validate().is_err());
     }
+}
+
+const SITE_PROCESSES: &str = r#"
+version = 36
+
+[[linked]]
+name = "app"
+document_root = "/srv/app"
+php = "8.3"
+secure = false
+kind = "linked"
+
+[site_processes.linked.app]
+idle_timeout = 20
+
+[[site_processes.linked.app.processes]]
+name = "vite"
+command = "npm run dev"
+ready = { tcp = 5173 }
+stop_signal = "SIGINT"
+
+[[site_processes.linked.app.processes]]
+name = "migrate"
+command = "php artisan migrate --force"
+kind = "run"
+
+[[site_processes.parked."/srv/blog".processes]]
+name = "horizon"
+command = "php artisan horizon"
+cwd = "."
+mode = "manual"
+ready = { delay = 4 }
+
+[site_process_defaults]
+idle_minutes = 30
+alive_secs = 5
+log_max_mb = 25
+"#;
+
+#[test]
+fn site_processes_round_trip_linked_and_parked() {
+    use yerd_core::site_process::{ProcessKind, ProcessMode, Readiness, StopSignal};
+    let parsed = Config::from_toml(SITE_PROCESSES).unwrap();
+    let app = &parsed.site_processes.linked["app"].set;
+    assert_eq!(app.idle_timeout_minutes(), Some(20));
+    assert_eq!(app.wake_on_shared(), None);
+    let names: Vec<&str> = app
+        .processes()
+        .iter()
+        .map(yerd_core::site_process::SiteProcess::name)
+        .collect();
+    assert_eq!(names, ["vite", "migrate"]);
+    assert_eq!(app.processes()[0].readiness(), Some(&Readiness::Tcp(5173)));
+    assert_eq!(app.processes()[0].stop_signal(), StopSignal::Int);
+    assert_eq!(app.processes()[1].kind(), ProcessKind::Run);
+    let blog = &parsed.site_processes.parked["/srv/blog"].set;
+    assert_eq!(blog.processes()[0].mode(), ProcessMode::Manual);
+    assert_eq!(blog.processes()[0].readiness(), Some(&Readiness::Delay(4)));
+    assert_eq!(parsed.site_process_defaults.idle_minutes, 30);
+    assert_eq!(parsed.site_process_defaults.alive_secs, 5);
+    assert_eq!(parsed.site_process_defaults.hold_secs, 30);
+    assert_eq!(parsed.site_process_defaults.log_max_mb, 25);
+    let s = parsed.to_toml().unwrap();
+    assert_eq!(Config::from_toml(&s).unwrap(), parsed);
+}
+
+fn site_processes_error(toml: &str) -> yerd_config::ConfigError {
+    Config::from_toml(toml).unwrap_err()
+}
+
+#[test]
+fn site_processes_parse_errors() {
+    use yerd_config::{ConfigError, ValidateErrorReason};
+    use yerd_core::{CoreError, SiteProcessErrorReason};
+    let linked = "version = 36\n[[linked]]\nname = \"app\"\ndocument_root = \"/srv/app\"\nphp = \"8.3\"\nsecure = false\nkind = \"linked\"\n";
+    let cases: [(&str, String, Option<SiteProcessErrorReason>); 6] = [
+        (
+            "duplicate name",
+            format!("{linked}[[site_processes.linked.app.processes]]\nname = \"web\"\ncommand = \"a\"\n[[site_processes.linked.app.processes]]\nname = \"web\"\ncommand = \"b\"\n"),
+            Some(SiteProcessErrorReason::DuplicateName),
+        ),
+        (
+            "readiness on run",
+            format!("{linked}[[site_processes.linked.app.processes]]\nname = \"web\"\ncommand = \"a\"\nkind = \"run\"\nready = {{ delay = 3 }}\n"),
+            Some(SiteProcessErrorReason::ReadinessOnRun),
+        ),
+        (
+            "bad stop signal",
+            format!("{linked}[[site_processes.linked.app.processes]]\nname = \"web\"\ncommand = \"a\"\nstop_signal = \"HUP\"\n"),
+            Some(SiteProcessErrorReason::UnknownStopSignal),
+        ),
+        (
+            "zero default",
+            format!("{linked}[site_process_defaults]\nhold_secs = 0\n"),
+            Some(SiteProcessErrorReason::ZeroDefault),
+        ),
+        (
+            "zero log limit",
+            format!("{linked}[site_process_defaults]\nlog_max_mb = 0\n"),
+            Some(SiteProcessErrorReason::ZeroDefault),
+        ),
+        (
+            "unknown linked site",
+            format!("{linked}[[site_processes.linked.nope.processes]]\nname = \"web\"\ncommand = \"a\"\n"),
+            None,
+        ),
+    ];
+    for (label, toml, want) in cases {
+        match (site_processes_error(&toml), want) {
+            (ConfigError::Core(CoreError::InvalidSiteProcess { reason, .. }), Some(want)) => {
+                assert_eq!(reason, want, "{label}");
+            }
+            (
+                ConfigError::Validate {
+                    reason: ValidateErrorReason::SiteProcessUnknownSite,
+                },
+                None,
+            ) => {}
+            (other, _) => panic!("{label}: unexpected {other:?}"),
+        }
+    }
+    assert!(Config::from_toml(&format!("{linked}[site_process_defaults]\nidle = 3\n")).is_err());
+}
+
+#[test]
+fn v35_config_migrates_to_v36_unchanged_otherwise() {
+    let v35 = "version = 35\ntld = \"test\"\n\n[ports]\nhttp = 8080\nhttps = 8443\n";
+    let v36 = v35.replace("version = 35", "version = 36");
+    let migrated = Config::from_toml(v35).unwrap();
+    assert_eq!(migrated, Config::from_toml(&v36).unwrap());
+    assert!(migrated.site_processes.is_empty());
+    assert_eq!(
+        migrated.site_process_defaults,
+        yerd_core::site_process::SiteProcessDefaults::default()
+    );
+    assert!(migrated.to_toml().unwrap().starts_with("version = 43\n"));
+}
+
+#[test]
+fn v36_config_migrates_to_v37_unchanged_otherwise() {
+    let v36 = "version = 36\ntld = \"test\"\n\n[ports]\nhttp = 8080\nhttps = 8443\n";
+    let v37 = v36.replace("version = 36", "version = 37");
+    let migrated = Config::from_toml(v36).unwrap();
+    assert_eq!(migrated, Config::from_toml(&v37).unwrap());
+    assert!(migrated.laravel_rust.is_empty());
+    assert!(migrated.to_toml().unwrap().starts_with("version = 43\n"));
+}
+
+#[test]
+fn v37_config_migrates_to_v38_unchanged_otherwise() {
+    let v37 = "version = 37\ntld = \"test\"\n\n[laravel_rust.parked]\n\"/srv/blog\" = 8100\n";
+    let v38 = v37.replace("version = 37", "version = 38");
+    let migrated = Config::from_toml(v37).unwrap();
+    assert_eq!(migrated, Config::from_toml(&v38).unwrap());
+    assert!(migrated.laravel_go.is_empty());
+    assert_eq!(migrated.laravel_rust.parked["/srv/blog"], 8100);
+    assert!(migrated.to_toml().unwrap().starts_with("version = 43\n"));
+}
+
+#[test]
+fn v38_config_migrates_to_v39_pinned_to_english() {
+    let v38 = "version = 38\ntld = \"test\"\n\n[ports]\nhttp = 8080\nhttps = 8443\n";
+    let v39 = v38.replace("version = 38\n", "version = 39\nlanguage = \"en\"\n");
+    let migrated = Config::from_toml(v38).unwrap();
+    assert_eq!(migrated, Config::from_toml(&v39).unwrap());
+    assert_eq!(migrated.language, Some(yerd_core::Language::En));
+    let s = migrated.to_toml().unwrap();
+    assert!(s.starts_with("version = 43\n"));
+    assert!(s.contains("language = \"en\"\n"), "got: {s}");
+}
+
+#[test]
+fn v39_config_migrates_to_v40_with_no_keep() {
+    let v39 = "version = 39\ntld = \"test\"\nlanguage = \"fr\"\n";
+    let v40 = v39.replace("version = 39", "version = 40");
+    let migrated = Config::from_toml(v39).unwrap();
+    assert_eq!(migrated, Config::from_toml(&v40).unwrap());
+    assert_eq!(migrated.db_snapshot_keep, None);
+    let s = migrated.to_toml().unwrap();
+    assert!(s.starts_with("version = 43\n"));
+    assert!(!s.contains("db_snapshot_keep"), "got: {s}");
+}
+
+#[test]
+fn v40_config_migrates_to_v41_with_no_web_tools() {
+    let v40 = "version = 40\ntld = \"test\"\nlanguage = \"fr\"\n";
+    let v41 = v40.replace("version = 40", "version = 41");
+    let migrated = Config::from_toml(v40).unwrap();
+    assert_eq!(migrated, Config::from_toml(&v41).unwrap());
+    assert!(migrated.web_tools.is_empty());
+    let s = migrated.to_toml().unwrap();
+    assert!(s.starts_with("version = 43\n"));
+    assert!(!s.contains("web_tools"), "got: {s}");
+}
+
+#[test]
+fn web_tools_absent_is_none() {
+    let c = Config::from_toml("version = 41\n").unwrap();
+    assert_eq!(c.web_tools.adminer.domain, None);
+}
+
+#[test]
+fn web_tool_domain_round_trips() {
+    for sub in ["db", "db.adminer", "adminer"] {
+        let mut c = Config::default();
+        c.web_tools.adminer.domain = Some(yerd_core::Domain::parse_subpart(sub).unwrap());
+        let s = c.to_toml().unwrap();
+        assert!(
+            s.contains(&format!("[web_tools.adminer]\ndomain = \"{sub}\"\n")),
+            "got: {s}"
+        );
+        assert_eq!(Config::from_toml(&s).unwrap(), c);
+    }
+}
+
+#[test]
+fn web_tool_config_errors() {
+    let wildcard = "version = 41\n\n[web_tools.adminer]\ndomain = \"*.db\"\n";
+    match Config::from_toml(wildcard) {
+        Err(yerd_config::ConfigError::Validate {
+            reason: yerd_config::ValidateErrorReason::WebToolWildcardDomain,
+        }) => {}
+        other => panic!("expected WebToolWildcardDomain, got {other:?}"),
+    }
+    let unknown_key = "version = 41\n\n[web_tools.adminer]\ndomain = \"db\"\nport = 1\n";
+    assert!(matches!(
+        Config::from_toml(unknown_key),
+        Err(yerd_config::ConfigError::Parse(_))
+    ));
+    let unknown_tool = "version = 41\n\n[web_tools.phpmyadmin]\ndomain = \"db\"\n";
+    assert!(matches!(
+        Config::from_toml(unknown_tool),
+        Err(yerd_config::ConfigError::Parse(_))
+    ));
+    let bad_domain = "version = 41\n\n[web_tools.adminer]\ndomain = \"bad domain\"\n";
+    assert!(matches!(
+        Config::from_toml(bad_domain),
+        Err(yerd_config::ConfigError::Core(_))
+    ));
+}
+
+#[test]
+fn v41_config_migrates_to_v42_with_no_lan_ports() {
+    let v41 = "version = 41\ntld = \"test\"\ndb_snapshot_keep = 5\n";
+    let v42 = v41.replace("version = 41", "version = 42");
+    let migrated = Config::from_toml(v41).unwrap();
+    assert_eq!(migrated, Config::from_toml(&v42).unwrap());
+    assert!(migrated.lan_ports.is_empty());
+    let s = migrated.to_toml().unwrap();
+    assert!(s.starts_with("version = 43\n"));
+    assert!(!s.contains("lan_ports"), "got: {s}");
+}
+
+#[test]
+fn linked_php_is_written_only_when_pinned() {
+    let entry = "\n[[linked]]\nname = \"demo\"\ndocument_root = \"/srv/demo\"\nsecure = false\nkind = \"linked\"\n";
+    let follows = Config::from_toml(&format!(
+        "version = 43\n\n[php]\ndefault = \"8.5\"\n{entry}"
+    ))
+    .unwrap();
+    assert!(!follows.linked[0].php_pinned());
+    assert_eq!(follows.linked[0].php(), yerd_core::PhpVersion::new(8, 5));
+    assert!(!follows.to_toml().unwrap().contains("php = \"8.5\"\nsecure"));
+
+    let v42 = format!(
+        "version = 42\n{}",
+        entry.replace("secure", "php = \"8.3\"\nsecure")
+    );
+    let pinned = Config::from_toml(&v42).unwrap();
+    assert!(pinned.linked[0].php_pinned());
+    assert_eq!(
+        Config::from_toml(&pinned.to_toml().unwrap()).unwrap(),
+        pinned
+    );
+}
+
+fn linked_site(name: &str) -> yerd_core::Site {
+    yerd_core::Site::linked(
+        name,
+        std::path::PathBuf::from(format!("/srv/{name}")),
+        yerd_core::PhpVersion::new(8, 3),
+    )
+    .unwrap()
+}
+
+#[test]
+fn lan_ports_round_trip() {
+    let mut c = Config::default();
+    c.linked.push(linked_site("api"));
+    c.lan_ports.linked.insert("api".to_owned(), 7400);
+    c.lan_ports.parked.insert("/srv/shop".to_owned(), 7401);
+    let s = c.to_toml().unwrap();
+    assert!(s.contains("[lan_ports.linked]\napi = 7400\n"), "got: {s}");
+    assert_eq!(Config::from_toml(&s).unwrap(), c);
+}
+
+#[test]
+fn invalid_lan_ports_are_rejected() {
+    use yerd_config::ValidateErrorReason as R;
+    let cases: [(&str, &str, R); 9] = [
+        (
+            "default mail port",
+            "[lan_ports.parked]\n\"/srv/a\" = 2525\n",
+            R::LanPortConflict,
+        ),
+        (
+            "default dumps port",
+            "[lan_ports.parked]\n\"/srv/a\" = 2304\n",
+            R::LanPortConflict,
+        ),
+        (
+            "explicit service port",
+            "[services.redis]\nport = 7402\n\n[lan_ports.parked]\n\"/srv/a\" = 7402\n",
+            R::LanPortConflict,
+        ),
+        (
+            "unknown linked site",
+            "[lan_ports.linked]\nghost = 7400\n",
+            R::LanPortUnknownSite,
+        ),
+        (
+            "privileged",
+            "[lan_ports.parked]\n\"/srv/a\" = 80\n",
+            R::LanPortPrivileged,
+        ),
+        (
+            "duplicate",
+            "[lan_ports.parked]\n\"/srv/a\" = 7400\n\"/srv/b\" = 7400\n",
+            R::LanPortDuplicate,
+        ),
+        (
+            "rootless web port",
+            "[lan_ports.parked]\n\"/srv/a\" = 8080\n",
+            R::LanPortConflict,
+        ),
+        (
+            "remote-setup port",
+            "[lan_ports.parked]\n\"/srv/a\" = 7073\n",
+            R::LanPortConflict,
+        ),
+        (
+            "app port",
+            "[laravel_rust.parked]\n\"/srv/b\" = 8100\n\n[lan_ports.parked]\n\"/srv/a\" = 8100\n",
+            R::LanPortConflict,
+        ),
+    ];
+    for (label, tables, want) in cases {
+        let toml = format!("version = 42\n\n{tables}");
+        match Config::from_toml(&toml) {
+            Err(yerd_config::ConfigError::Validate { reason }) => {
+                assert_eq!(reason, want, "{label}");
+            }
+            other => panic!("{label}: expected {want:?}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn db_snapshot_keep_round_trips() {
+    for keep in [1, 10, 250] {
+        let mut c = Config::default();
+        c.db_snapshot_keep = Some(keep);
+        let s = c.to_toml().unwrap();
+        assert!(
+            s.contains(&format!("db_snapshot_keep = {keep}\n")),
+            "got: {s}"
+        );
+        assert_eq!(Config::from_toml(&s).unwrap(), c);
+    }
+}
+
+#[test]
+fn zero_db_snapshot_keep_is_rejected() {
+    match Config::from_toml("version = 40\ndb_snapshot_keep = 0\n") {
+        Err(yerd_config::ConfigError::Validate {
+            reason: yerd_config::ValidateErrorReason::DbSnapshotKeepZero,
+        }) => {}
+        other => panic!("expected DbSnapshotKeepZero, got {other:?}"),
+    }
+}
+
+#[test]
+fn language_round_trips_for_every_value() {
+    for language in yerd_core::Language::ALL {
+        let mut c = Config::default();
+        c.language = Some(language);
+        let s = c.to_toml().unwrap();
+        assert!(
+            s.contains(&format!("language = \"{}\"\n", language.as_str())),
+            "got: {s}"
+        );
+        assert_eq!(Config::from_toml(&s).unwrap(), c);
+    }
+}
+
+#[test]
+fn unknown_language_value_is_a_parse_error() {
+    let text = "version = 39\nlanguage = \"it\"\n";
+    assert!(Config::from_toml(text).is_err());
+}
+
+const LARAVEL_GO: &str = r#"
+version = 38
+
+[[linked]]
+name = "app"
+document_root = "/srv/app"
+php = "8.3"
+secure = false
+kind = "linked"
+
+[laravel_rust.parked]
+"/srv/blog" = 8100
+
+[laravel_go.linked]
+app = 8101
+
+[laravel_go.parked]
+"/srv/shop" = 8102
+"#;
+
+#[test]
+fn laravel_go_round_trip_linked_and_parked() {
+    let parsed = Config::from_toml(LARAVEL_GO).unwrap();
+    assert_eq!(parsed.laravel_go.linked["app"], 8101);
+    assert_eq!(parsed.laravel_go.parked["/srv/shop"], 8102);
+    assert_eq!(parsed.laravel_rust.parked["/srv/blog"], 8100);
+    let s = parsed.to_toml().unwrap();
+    assert_eq!(Config::from_toml(&s).unwrap(), parsed);
+}
+
+#[test]
+fn laravel_go_validation_errors() {
+    use yerd_config::{ConfigError, ValidateErrorReason};
+    let cases: [(&str, String, ValidateErrorReason); 5] = [
+        (
+            "go and go share a port",
+            LARAVEL_GO.replace("= 8102", "= 8101"),
+            ValidateErrorReason::LaravelGoDuplicatePort,
+        ),
+        (
+            "go shares a port with rust",
+            LARAVEL_GO.replace("= 8102", "= 8100"),
+            ValidateErrorReason::LaravelGoDuplicatePort,
+        ),
+        (
+            "zero port",
+            LARAVEL_GO.replace("= 8102", "= 0"),
+            ValidateErrorReason::LaravelGoPortZero,
+        ),
+        (
+            "unknown linked site",
+            LARAVEL_GO.replace("app = 8101", "nope = 8101"),
+            ValidateErrorReason::LaravelGoUnknownSite,
+        ),
+        (
+            "rust duplicate still reports rust",
+            format!("{LARAVEL_GO}\n[laravel_rust.linked]\napp = 8100\n"),
+            ValidateErrorReason::LaravelRustDuplicatePort,
+        ),
+    ];
+    for (label, toml, want) in cases {
+        match Config::from_toml(&toml) {
+            Err(ConfigError::Validate { reason }) => assert_eq!(reason, want, "{label}"),
+            other => panic!("{label}: unexpected {other:?}"),
+        }
+    }
+    assert!(Config::from_toml(&format!("{LARAVEL_GO}\n[laravel_go.other]\nx = 1\n")).is_err());
+}
+
+const LARAVEL_RUST: &str = r#"
+version = 37
+
+[[linked]]
+name = "app"
+document_root = "/srv/app"
+php = "8.3"
+secure = false
+kind = "linked"
+
+[laravel_rust.linked]
+app = 8100
+
+[laravel_rust.parked]
+"/srv/blog" = 8101
+"#;
+
+#[test]
+fn laravel_rust_round_trip_linked_and_parked() {
+    let parsed = Config::from_toml(LARAVEL_RUST).unwrap();
+    assert_eq!(parsed.laravel_rust.linked["app"], 8100);
+    assert_eq!(parsed.laravel_rust.parked["/srv/blog"], 8101);
+    let s = parsed.to_toml().unwrap();
+    assert_eq!(Config::from_toml(&s).unwrap(), parsed);
+}
+
+#[test]
+fn laravel_rust_validation_errors() {
+    use yerd_config::{ConfigError, ValidateErrorReason};
+    let cases: [(&str, String, ValidateErrorReason); 4] = [
+        (
+            "duplicate port across maps",
+            LARAVEL_RUST.replace("= 8101", "= 8100"),
+            ValidateErrorReason::LaravelRustDuplicatePort,
+        ),
+        (
+            "duplicate port within parked",
+            format!("{LARAVEL_RUST}\"/srv/other\" = 8101\n"),
+            ValidateErrorReason::LaravelRustDuplicatePort,
+        ),
+        (
+            "zero port",
+            LARAVEL_RUST.replace("= 8101", "= 0"),
+            ValidateErrorReason::LaravelRustPortZero,
+        ),
+        (
+            "unknown linked site",
+            LARAVEL_RUST.replace("app = 8100", "nope = 8100"),
+            ValidateErrorReason::LaravelRustUnknownSite,
+        ),
+    ];
+    for (label, toml, want) in cases {
+        match Config::from_toml(&toml) {
+            Err(ConfigError::Validate { reason }) => assert_eq!(reason, want, "{label}"),
+            other => panic!("{label}: unexpected {other:?}"),
+        }
+    }
+    assert!(Config::from_toml(&format!("{LARAVEL_RUST}\n[laravel_rust.other]\nx = 1\n")).is_err());
+}
+
+#[test]
+fn insights_sites_and_thresholds_round_trip() {
+    let mut c = Config::default();
+    c.insights.sites.insert("api".to_string());
+    c.insights.sites.insert("blog".to_string());
+    c.insights.thresholds.duplicate_min = 3;
+    c.insights.thresholds.max_queries = 80;
+    c.validate().unwrap();
+    let s = c.to_toml().unwrap();
+    let back = Config::from_toml(&s).unwrap();
+    assert_eq!(back, c);
 }

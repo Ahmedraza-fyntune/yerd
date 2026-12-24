@@ -2,7 +2,7 @@
 
 Yerd installs and supervises local database, cache, search, and S3 storage engines
 as native, per-user processes - no Docker. Each service is identified by a short `id`:
-`redis`, `mysql`, `mariadb`, `postgres`, `meilisearch`, `versitygw`, or - per site -
+`redis`, `mysql`, `mariadb`, `postgres`, `mongodb`, `meilisearch`, `versitygw`, or - per site -
 `reverb:<site>` (see [Instances](#instances)). The [Services & Databases
 guide](../../guide/services) covers the model in depth; this page is the command
 reference. For creating and managing the databases *inside* a SQL engine, see
@@ -17,8 +17,8 @@ It is displayed as `Redis (Valkey)` and your clients are unaffected.
 
 | Command | Description |
 | --- | --- |
-| `yerd services` | List every known service: installed version, run state (running / stopped / failed), port, and whether it hosts databases. |
-| `yerd service available` | List the versions installable from Yerd's hosted distribution for your platform, tagging any already installed. |
+| `yerd services` | List every known service: installed version, run state (running / stopped / failed), port, and whether it hosts databases. The `UPDATE` column names a newer patch of the installed release line when one is published, or `-`. |
+| `yerd service available` | List the versions installable from Yerd's hosted distribution for your platform (MongoDB's come from MongoDB's own downloads feed), tagging any already installed. |
 
 ```sh
 yerd services             # what's installed and running
@@ -30,12 +30,14 @@ yerd service available    # what you could install
 | Command | Description | Example |
 | --- | --- | --- |
 | `yerd service install <SVC> <VERSION>` | Download and install a service build, then start and enable it. | `yerd service install redis 8` |
-| `yerd service change-version <SVC> <VERSION>` | Switch an installed service to a different version. The data directory is kept, except across PostgreSQL majors: each major has its own, so a new major starts with an empty cluster and the old one stays on disk for switching back. Engines can't open data written by a newer version, so don't downgrade MySQL, MariaDB or PostgreSQL. | `yerd service change-version postgres 16.2` |
-| `yerd service uninstall <SVC> <VERSION> [--purge]` | Remove an installed version. Add `--purge` to also delete the engine's stored data (destructive). | `yerd service uninstall mysql 8.4 --purge` |
+| `yerd service change-version <SVC> <VERSION>` | Switch an installed service to a different version. The data directory is kept, except across PostgreSQL majors and MongoDB release lines: each PostgreSQL major and each MongoDB release line (`8.0`, `8.2`) has its own, so a new one starts empty and the old one stays on disk for switching back (the CLI prints a note when a MongoDB switch crosses release lines). Engines can't open data written by a newer version, so don't downgrade MySQL, MariaDB or PostgreSQL. | `yerd service change-version postgres 16.2` |
+| `yerd service update <SVC>` | Move an installed service to the newest patch of its release line, keeping its data. It restarts only if it was running, and if the new patch fails to start the previous version is restored. It never crosses a release line, and Meilisearch is never updated this way. Updates are checked every 12 hours and never installed automatically. See [Updating a service](../../guide/services#updating-a-service). | `yerd service update redis` |
+| `yerd service uninstall <SVC> <VERSION> [--purge]` | Remove an installed version. Add `--purge` to also delete the engine's stored data (destructive); the purge is refused, with nothing changed, while another installed version still uses the same data directory. | `yerd service uninstall mysql 8.4 --purge` |
 
 ```sh
 yerd service install redis 8           # install + start + enable
 yerd service change-version redis 8.1  # upgrade in place, keep data
+yerd service update redis              # newest patch of the same line, keep data
 yerd service uninstall redis 8         # remove binaries, keep data
 yerd service uninstall redis 8 --purge # remove binaries AND data
 ```
@@ -44,7 +46,26 @@ yerd service uninstall redis 8 --purge # remove binaries AND data
 Without `--purge`, uninstalling keeps the data directory so a later reinstall
 picks up where you left off. With `--purge` the engine's stored data is deleted -
 there is no undo. For `versitygw`, `--purge` also deletes the generated access
-keys, so a reinstall gets new ones.
+keys, so a reinstall gets new ones. A purge is refused, with nothing changed,
+while another installed version of the service still uses the same data
+directory; uninstall that version first, or uninstall without `--purge`.
+Uninstalling an engine's last installed version also removes its settings
+(port, autostart, config overrides), and with `--purge` its logs and config
+files too.
+:::
+
+::: info MongoDB comes from MongoDB, under the SSPL
+`mongodb` installs MongoDB Community Server straight from MongoDB's servers;
+Yerd hosts nothing for it. `install`, `change-version`, `update` and `add --type mongodb`
+print a one-line SSPL licence notice to stderr before the download (stderr, so
+`--json` output stays clean). Only the current patch of each release line
+exists, and `install`, `change-version` and `add` take an exact version from
+`yerd service available` (a prefix such as `8` is not resolved on the CLI). To
+pin a release line in a project, use a `.yerd.toml` `[services]` table with
+`mongodb = "8"`, which resolves to the newest matching version. The install also
+puts `mongosh` on your PATH. See
+[MongoDB](../../guide/services#mongodb) for build selection on Linux and the
+system libraries it needs.
 :::
 
 ::: info PostgreSQL has a `full` (PostGIS) variant
@@ -63,7 +84,7 @@ for the extension lists, the shared-datadir behaviour, and the GPL posture of
 | Command | Description |
 | --- | --- |
 | `yerd service start <SVC>` | Start the service now. |
-| `yerd service stop <SVC>` | Stop the service for the current session. Installed engines auto-start again on the next daemon start; `uninstall` to keep one off. |
+| `yerd service stop <SVC>` | Stop the service now. Auto-start is unchanged, so an engine set to start with Yerd comes back on the next daemon start; `yerd service set-autostart <SVC> off` keeps it off. |
 | `yerd service restart <SVC>` | Restart the running service. |
 
 ```sh
@@ -82,6 +103,8 @@ yerd service restart postgres
 | `yerd service overrides <SVC>` | List the directives currently set for a service (`no overrides` when there are none). | `yerd service overrides mysql` |
 | `yerd service logs <SVC> [--lines <N>]` | Print the tail of the service's log. `--lines` defaults to 100. | `yerd service logs mysql --lines 200` |
 
+`set-port`, `set` / `unset` and `set-autostart` need the engine installed first: on an engine with no installed version they are refused with the `yerd service install` command to run.
+
 ```sh
 yerd service set-port redis 6380
 yerd service logs mysql              # last 100 lines
@@ -89,7 +112,7 @@ yerd service logs mysql --lines 50
 ```
 
 Default ports: Redis `6379`, MySQL / MariaDB `3306` (they share the port, so only
-one can be enabled on it at a time), PostgreSQL `5432`, Meilisearch `7700`.
+one can be enabled on it at a time), PostgreSQL `5432`, MongoDB `27017`, Meilisearch `7700`.
 
 ### Configuration overrides
 
@@ -108,7 +131,7 @@ yerd service restart mysql           # overrides apply on the next start
 ```
 
 Supported by the config-backed engines only: `mysql`, `mariadb`, `postgres`, and
-`redis`. Meilisearch and Reverb are argv/env driven, so they answer
+`redis`. Meilisearch, MongoDB and Reverb are argv/env driven, so they answer
 `does not support configuration overrides`.
 
 Names and values are **shape-validated** client-side before connecting (and again
@@ -158,8 +181,8 @@ yerd service set-site reverb:blog shop         # becomes reverb:shop
 yerd service remove reverb:blog --purge
 ```
 
-- `--type` is a type id (`redis`, `mysql`, `mariadb`, `postgres`, `meilisearch`,
-  `versitygw`, `reverb`), not a wire id.
+- `--type` is a type id (`redis`, `mysql`, `mariadb`, `postgres`, `mongodb`,
+  `meilisearch`, `versitygw`, `reverb`), not a wire id.
 - `--site` is **required** for a per-site type, and must name a **linked Laravel**
   site (one with an `artisan` file). The instance runs against that site's PHP and
   document root, which is why `--version` doesn't apply to it.

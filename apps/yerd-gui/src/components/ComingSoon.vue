@@ -2,20 +2,19 @@
 import { cn } from "@/lib/utils";
 
 /**
- * A deliberately-disabled affordance for features that need a daemon-side IPC
- * that does not exist yet (log viewing, daemon restart, per-service restart).
- * Renders greyed and non-interactive with an explanatory native tooltip, so the
- * gap reads as intentional rather than broken. See the plan's "Coming soon" set.
+ * A deliberately disabled stand-in for an action this platform can't do yet,
+ * such as the elevation Fix where in-app elevation isn't available. Renders
+ * greyed and non-interactive with the reason as a native tooltip, so the gap
+ * reads as intentional rather than broken.
  */
 withDefaults(
   defineProps<{
-    /** Why it's disabled - shown on hover. */
-    reason?: string;
+    /** Why it's disabled, shown on hover. */
+    reason: string;
     /** Render as a small inline pill instead of a button-sized control. */
     pill?: boolean;
   }>(),
   {
-    reason: "Needs a daemon IPC that isn't built yet - coming soon.",
     pill: false,
   },
 );
@@ -34,7 +33,7 @@ withDefaults(
   >
     <slot />
     <span class="rounded bg-muted px-1 text-[10px] uppercase tracking-wide"
-      >soon</span
+      >{{ $t("comingSoon.badge") }}</span
     >
   </span>
 </template>

@@ -9,9 +9,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use yerd_core::network::{OutboundProxyMode, ProxyUrl};
+use yerd_core::site_process::{SiteProcessDefaults, SiteProcessSet};
 use yerd_core::tunnel_provider::TunnelProvider;
 use yerd_core::{
-    Domain, PhpVersion, ProxyRule, ProxySite, ResponseHeader, RouteRule, Site, SiteKind, Tld,
+    Domain, Language, PhpVersion, ProxyRule, ProxySite, ResponseHeader, RouteRule, Site, SiteKind,
+    Tld,
 };
 
 /// Top-level on-disk config.
@@ -46,7 +48,7 @@ pub struct Config {
     /// [`DEFAULT_SYMLINK_PROTECTION`].
     pub symlink_protection: bool,
     /// Whether `yerd mcp` serves Yerd's tools to local AI agents over MCP.
-    /// Default: `false` (opt in from the GUI's General settings). The daemon
+    /// Default: `false` (opt in from the GUI's Integrations and security settings). The daemon
     /// runs no MCP server itself: it only persists this flag and reports it in
     /// [`yerd_ipc::StatusReport`], which each `yerd mcp` session reads to decide
     /// whether to serve. See [`DEFAULT_MCP_ENABLED`].
@@ -61,6 +63,15 @@ pub struct Config {
     /// and the device installer script; see `yerd remote-setup`). Config-derived
     /// so isolated dev instances don't collide. Default: [`DEFAULT_LAN_SETUP_PORT`].
     pub lan_setup_port: u16,
+    /// The user-interface language the daemon, CLI and GUI render in.
+    /// `None` until the daemon seeds it from the OS locale on a fresh
+    /// install's first start; a migrated pre-v39 config is `en`. Readers
+    /// treat `None` as English.
+    pub language: Option<Language>,
+    /// How many unnamed snapshots to keep per database; older ones are pruned
+    /// after each new snapshot. Named snapshots are never pruned. `None` means
+    /// [`DEFAULT_DB_SNAPSHOT_KEEP`]; `Some(0)` is rejected by validation.
+    pub db_snapshot_keep: Option<u32>,
     /// HTTP / HTTPS listen ports.
     pub ports: Ports,
     /// PHP defaults.
@@ -89,7 +100,7 @@ pub struct Config {
     pub services: ServicesSection,
     /// Built-in mail-capture SMTP server (Herd-style). Enabled by default.
     pub mail: MailSection,
-    /// Dump-telemetry settings (the Laravel ▸ Dumps feature).
+    /// Extension-capture settings (dumps, queries and other telemetry).
     pub dumps: DumpsSection,
     /// Cloudflare Tunnel persistence (Named Tunnels). Empty by default.
     pub tunnel: TunnelSection,
@@ -118,6 +129,27 @@ pub struct Config {
     /// When each site was added to Yerd, for the GUI's "Recently added" list.
     /// Empty by default.
     pub added: AddedSection,
+    /// Sites with Insights recording on, plus the issue-detection thresholds.
+    /// Empty and default by default.
+    pub insights: InsightsSection,
+    /// Per-site on-demand process definitions (`npm run dev`), split by site
+    /// class. Empty by default.
+    pub site_processes: SiteProcessesSection,
+    /// Global defaults for site processes (idle timeout, hold time, ...).
+    /// Built-in values by default, and then the table is not written.
+    pub site_process_defaults: SiteProcessDefaults,
+    /// Loopback ports assigned to Laravel Rust sites, split by site class.
+    /// Empty by default.
+    pub laravel_rust: LaravelRustSection,
+    /// Loopback ports assigned to Laravel Go sites, split by site class.
+    /// Empty by default.
+    pub laravel_go: LaravelRustSection,
+    /// Settings of the daemon-owned web tools (the Adminer domain). Empty by
+    /// default.
+    pub web_tools: WebToolsSection,
+    /// LAN ports of the sites opened on the LAN (`yerd lan open`), split by
+    /// site class. Empty by default.
+    pub lan_ports: LanPortsSection,
 }
 
 impl Default for Config {
@@ -131,6 +163,8 @@ impl Default for Config {
             mcp_enabled: DEFAULT_MCP_ENABLED,
             lan_enabled: DEFAULT_LAN_ENABLED,
             lan_setup_port: DEFAULT_LAN_SETUP_PORT,
+            language: None,
+            db_snapshot_keep: None,
             ports: Ports::default(),
             php: PhpSection::default(),
             node: NodeSection::default(),
@@ -150,7 +184,143 @@ impl Default for Config {
             network: NetworkSection::default(),
             favourites: FavouritesSection::default(),
             added: AddedSection::default(),
+            insights: InsightsSection::default(),
+            site_processes: SiteProcessesSection::default(),
+            site_process_defaults: SiteProcessDefaults::default(),
+            laravel_rust: LaravelRustSection::default(),
+            laravel_go: LaravelRustSection::default(),
+            web_tools: WebToolsSection::default(),
+            lan_ports: LanPortsSection::default(),
         }
+    }
+}
+
+/// Settings of the daemon-owned web tools (see [`Config::web_tools`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebToolsSection {
+    /// Adminer's settings (`[web_tools.adminer]`).
+    pub adminer: WebToolSettings,
+}
+
+impl WebToolsSection {
+    /// True when every tool has default settings, matching the serialiser,
+    /// which then omits the table.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.adminer.is_default()
+    }
+}
+
+/// One web tool's settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebToolSettings {
+    /// The domain sub-part the tool answers (`db` for `db.test`). `None`
+    /// means the tool's default (`adminer`). Never a wildcard.
+    pub domain: Option<Domain>,
+}
+
+impl WebToolSettings {
+    /// True when nothing is customised, so the table is omitted.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self.domain.is_none()
+    }
+}
+
+/// The LAN port of each site opened on the LAN (see [`Config::lan_ports`]).
+///
+/// Keyed like [`LaravelRustSection`]: **linked** entries by site name,
+/// **parked** entries by document-root string (byte-exact). A port is assigned
+/// once and kept, so the site's LAN URL survives daemon restarts. Only the
+/// sites listed here are served on a LAN port.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LanPortsSection {
+    /// Linked-site ports, keyed by site name.
+    pub linked: BTreeMap<String, u16>,
+    /// Parked-site ports, keyed by document-root string.
+    pub parked: BTreeMap<String, u16>,
+}
+
+impl LanPortsSection {
+    /// True when no site is open on the LAN, matching the serialiser, which
+    /// then omits the table.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.linked.is_empty() && self.parked.is_empty()
+    }
+
+    /// Every assigned port, linked then parked.
+    pub fn ports(&self) -> impl Iterator<Item = u16> + '_ {
+        self.linked.values().chain(self.parked.values()).copied()
+    }
+}
+
+/// Loopback ports of Laravel Rust sites (see [`Config::laravel_rust`]). The
+/// same shape also holds Laravel Go ports ([`Config::laravel_go`]).
+///
+/// Keyed exactly like [`SiteProcessesSection`]: **linked** entries by site
+/// name, **parked** entries by document-root string (byte-exact). A port is
+/// assigned once and kept, so it survives daemon restarts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaravelRustSection {
+    /// Linked-site ports, keyed by site name.
+    pub linked: BTreeMap<String, u16>,
+    /// Parked-site ports, keyed by document-root string.
+    pub parked: BTreeMap<String, u16>,
+}
+
+impl LaravelRustSection {
+    /// True when no site has a port, matching the serialiser, which then omits
+    /// the table.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.linked.is_empty() && self.parked.is_empty()
+    }
+}
+
+/// Per-site process definitions (see [`Config::site_processes`]).
+///
+/// Keyed exactly like [`RouteRulesSection`]: **linked** entries by site name,
+/// **parked** entries by document-root string (byte-exact, never canonicalised -
+/// see [`SiteOverride`]). An entry with no processes, no overrides and no trust
+/// digest is equivalent to no entry and is not written.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SiteProcessesSection {
+    /// Linked-site entries, keyed by site name. `BTreeMap` for stable order.
+    pub linked: BTreeMap<String, SiteProcessesConfigEntry>,
+    /// Parked-site entries, keyed by document-root string. `BTreeMap` for
+    /// stable order.
+    pub parked: BTreeMap<String, SiteProcessesConfigEntry>,
+}
+
+impl SiteProcessesSection {
+    /// True when no entry carries anything worth writing, matching the
+    /// serialiser, which prunes such entries and then omits the table.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.linked
+            .values()
+            .chain(self.parked.values())
+            .all(SiteProcessesConfigEntry::is_empty)
+    }
+}
+
+/// One site's process definitions plus the digest of the project-file
+/// `[[processes]]` block the user last confirmed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SiteProcessesConfigEntry {
+    /// The validated definitions and per-site overrides.
+    pub set: SiteProcessSet,
+    /// `sha256:<hex>` of the confirmed `.yerd.toml` `[[processes]]` block, if
+    /// the definitions came from one.
+    pub project_trust: Option<String>,
+}
+
+impl SiteProcessesConfigEntry {
+    /// True when the entry has no definitions, no overrides and no digest.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty() && self.project_trust.is_none()
     }
 }
 
@@ -350,6 +520,70 @@ impl FavouritesSection {
     }
 }
 
+/// Insights recording (see [`Config::insights`]).
+///
+/// `sites` is a GUI overlay like [`FavouritesSection`]: lowercased site names,
+/// never validated against live sites, so an entry for a site that later
+/// disappears is simply ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InsightsSection {
+    /// Lowercased names of the sites with Insights recording on.
+    pub sites: BTreeSet<String>,
+    /// Issue-detection thresholds.
+    pub thresholds: InsightsThresholds,
+}
+
+impl InsightsSection {
+    /// True when no site records and the thresholds are the defaults, so the
+    /// serialiser omits the `[insights]` table and a default config stays
+    /// byte-stable.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sites.is_empty() && self.thresholds == InsightsThresholds::default()
+    }
+}
+
+/// Persisted Insights issue-detection thresholds. Every value must be at least
+/// 1, and `duplicate_min` at least 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InsightsThresholds {
+    /// Minimum repeats of one query shape from one call site to flag an N+1.
+    pub n_plus_one_min: u32,
+    /// Minimum identical queries (same SQL and bindings) to flag a duplicate.
+    pub duplicate_min: u32,
+    /// A query slower than this many milliseconds is flagged as slow.
+    pub slow_query_ms: u32,
+    /// A read without `LIMIT` returning at least this many rows is flagged.
+    pub large_read_rows: u32,
+    /// A request running more than this many queries is flagged.
+    pub max_queries: u32,
+}
+
+impl Default for InsightsThresholds {
+    fn default() -> Self {
+        Self {
+            n_plus_one_min: 5,
+            duplicate_min: 2,
+            slow_query_ms: 100,
+            large_read_rows: 1000,
+            max_queries: 50,
+        }
+    }
+}
+
+impl InsightsThresholds {
+    /// True when every value is in range: at least 1, `duplicate_min` at
+    /// least 2.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.n_plus_one_min >= 1
+            && self.duplicate_min >= 2
+            && self.slow_query_ms >= 1
+            && self.large_read_rows >= 1
+            && self.max_queries >= 1
+    }
+}
+
 /// When each site was added to Yerd (see [`Config::added`]), as Unix seconds.
 ///
 /// A GUI overlay keyed like [`DomainsSection`]: **linked** sites by site name,
@@ -459,15 +693,15 @@ impl fmt::Debug for NgrokSettings {
 /// Default loopback port for the dump server (see [`DumpsSection::port`]).
 pub const DEFAULT_DUMP_PORT: u16 = 2304;
 
-/// Dump-telemetry settings.
+/// Extension-capture settings.
 ///
-/// The daemon writes a runtime mirror of these to a state file the
-/// `yerd-php-ext` extension reads each request; the config here is the durable
-/// source of truth. Defaults are off, port [`DEFAULT_DUMP_PORT`], and no
-/// per-feature overrides (every feature on when interception is enabled).
+/// The config here is the durable source of truth for the dump server and the
+/// extension's capture features. Defaults are on, port [`DEFAULT_DUMP_PORT`],
+/// and no per-feature overrides (every feature on when capture is enabled).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DumpsSection {
-    /// Whether dump interception is enabled (the "antenna").
+    /// Global extension-capture switch, on by default; per-site recording is
+    /// chosen in Insights.
     pub enabled: bool,
     /// Loopback port the dump server listens on and the extension connects to.
     pub port: u16,
@@ -484,7 +718,7 @@ pub struct DumpsSection {
 impl Default for DumpsSection {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             port: DEFAULT_DUMP_PORT,
             persist: false,
             features: BTreeMap::new(),
@@ -533,6 +767,73 @@ impl Config {
     pub fn save(&self, path: &std::path::Path) -> Result<(), crate::ConfigError> {
         crate::io::save(self, path)
     }
+
+    /// A copy of this config retargeted to the TLD `new`.
+    ///
+    /// Legacy `<host>.<old>` keys in `[tunnel.sites]` and `[tunnel.passwords]`
+    /// are rewritten to `<host>.<new>`. Keys are matched after the router's host
+    /// normalisation (case, trailing dot, port), since older builds stored them
+    /// as typed. A rewritten key replaces a stale `<host>.<new>` entry, which
+    /// never resolved under `old`; among legacy spellings of one host, the
+    /// already-normal key wins. The result is validated, so a
+    /// proxy target that would loop under `new` is refused, and every stored
+    /// domain delta and the Adminer domain must still form a valid FQDN.
+    pub fn with_tld(&self, new: &Tld) -> Result<Self, crate::ConfigError> {
+        let mut next = self.clone();
+        next.tld = new.clone();
+        let old_suffix = format!(".{}", self.tld.as_str());
+        next.tunnel.sites = retarget_keys(&self.tunnel.sites, &old_suffix, new);
+        next.tunnel.passwords = retarget_keys(&self.tunnel.passwords, &old_suffix, new);
+        next.validate()?;
+        let deltas = next
+            .domains
+            .linked
+            .values()
+            .chain(next.domains.parked.values())
+            .chain(next.domains.proxy.values());
+        let domains = deltas
+            .flat_map(|d| d.added.iter().chain(&d.suppressed).chain(&d.primary))
+            .chain(&next.web_tools.adminer.domain);
+        for domain in domains {
+            Domain::parse(&domain.to_fqdn(new.as_str()), new.as_str())?;
+        }
+        Ok(next)
+    }
+}
+
+fn retarget_keys(
+    map: &BTreeMap<String, String>,
+    old_suffix: &str,
+    new: &Tld,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut moved: BTreeMap<String, (bool, &String)> = BTreeMap::new();
+    for (key, value) in map {
+        let normal = yerd_core::normalise_host(key);
+        let host = normal
+            .as_deref()
+            .and_then(|n| n.strip_suffix(old_suffix))
+            .filter(|h| !h.is_empty());
+        let Some(host) = host else {
+            out.insert(key.clone(), value.clone());
+            continue;
+        };
+        let exact = normal.as_deref() == Some(key.as_str());
+        let slot = moved.entry(format!("{host}.{}", new.as_str()));
+        match slot {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert((exact, value));
+            }
+            std::collections::btree_map::Entry::Occupied(mut o) if exact && !o.get().0 => {
+                o.insert((exact, value));
+            }
+            std::collections::btree_map::Entry::Occupied(_) => {}
+        }
+    }
+    for (key, (_, value)) in moved {
+        out.insert(key, value.clone());
+    }
+    out
 }
 
 /// Default loopback port for the embedded DNS responder (see [`Config::dns_port`]).
@@ -558,6 +859,10 @@ pub const DEFAULT_LAN_ENABLED: bool = false;
 /// Default port for the LAN remote-device bootstrap endpoint (see
 /// [`Config::lan_setup_port`]). `7073` matches Lerd's remote-setup port.
 pub const DEFAULT_LAN_SETUP_PORT: u16 = 7073;
+
+/// Default for [`Config::db_snapshot_keep`]: the number of unnamed snapshots
+/// kept per database when the user has not set one.
+pub const DEFAULT_DB_SNAPSHOT_KEEP: u32 = 10;
 
 /// The lowest non-privileged port. Ports below this need elevation on
 /// macOS / Linux, which is precisely what the rootless fallback exists to
@@ -964,6 +1269,145 @@ mod tests {
                 front_controller: None,
             }
         );
+    }
+
+    fn tld(s: &str) -> Tld {
+        Tld::new(s).unwrap()
+    }
+
+    #[test]
+    fn with_tld_rewrites_legacy_tunnel_keys() {
+        let mut c = Config::default();
+        c.tunnel.sites = BTreeMap::from([
+            ("blog.test".to_owned(), "blog.example.com".to_owned()),
+            ("shop".to_owned(), "shop.example.com".to_owned()),
+        ]);
+        c.tunnel.passwords = BTreeMap::from([
+            ("blog.test".to_owned(), "secret-one".to_owned()),
+            ("blog".to_owned(), "secret-two".to_owned()),
+        ]);
+        let next = c.with_tld(&tld("yerd")).unwrap();
+        assert_eq!(next.tld.as_str(), "yerd");
+        assert_eq!(
+            next.tunnel.sites,
+            BTreeMap::from([
+                ("blog.yerd".to_owned(), "blog.example.com".to_owned()),
+                ("shop".to_owned(), "shop.example.com".to_owned()),
+            ])
+        );
+        assert_eq!(
+            next.tunnel.passwords,
+            BTreeMap::from([
+                ("blog".to_owned(), "secret-two".to_owned()),
+                ("blog.yerd".to_owned(), "secret-one".to_owned()),
+            ])
+        );
+        assert_eq!(c.tld.as_str(), "test");
+    }
+
+    #[test]
+    fn with_tld_retargets_keys_by_normalised_host() {
+        type Pairs = &'static [(&'static str, &'static str)];
+        let cases: &[(Pairs, Pairs)] = &[
+            (
+                &[("blog.test", "legacy-pass"), ("blog.yerd", "stale-pass")],
+                &[("blog.yerd", "legacy-pass")],
+            ),
+            (&[("Blog.test", "upper")], &[("blog.yerd", "upper")]),
+            (&[("blog.test.", "dotted")], &[("blog.yerd", "dotted")]),
+            (&[("blog.TEST:8443", "ported")], &[("blog.yerd", "ported")]),
+            (
+                &[("Blog.test", "upper"), ("blog.test", "normal")],
+                &[("blog.yerd", "normal")],
+            ),
+            (
+                &[("blog", "bare"), ("api.lan", "other")],
+                &[("api.lan", "other"), ("blog", "bare")],
+            ),
+            (&[(".test", "empty-host")], &[(".test", "empty-host")]),
+        ];
+        for (input, want) in cases {
+            let mut c = Config::default();
+            c.tunnel.passwords = input
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            let next = c.with_tld(&tld("yerd")).unwrap();
+            let want: BTreeMap<String, String> = want
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            assert_eq!(next.tunnel.passwords, want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn with_tld_refuses_proxy_target_that_would_loop() {
+        let mut c = Config::default();
+        c.proxies.push(
+            ProxySite::new(
+                "api",
+                yerd_core::UpstreamTarget::from_url_str("http://api.yerd:8080").unwrap(),
+            )
+            .unwrap(),
+        );
+        assert!(c.with_tld(&tld("lan")).is_ok());
+        match c.with_tld(&tld("yerd")) {
+            Err(crate::ConfigError::Validate {
+                reason: crate::ValidateErrorReason::ProxyTargetLoop,
+            }) => {}
+            other => panic!("expected ProxyTargetLoop, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn with_tld_refuses_over_long_fqdn_in_every_delta_slot() {
+        let sub = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(55)
+        );
+        let long = Domain::parse_subpart(&sub).unwrap();
+        assert!(Domain::parse(&long.to_fqdn("test"), "test").is_ok());
+        let longer_tld = tld("internal");
+        let slots: [fn(&mut DomainDelta, Domain); 3] = [
+            |d, x| d.added.push(x),
+            |d, x| d.suppressed.push(x),
+            |d, x| d.primary = Some(x),
+        ];
+        for (i, put) in slots.iter().enumerate() {
+            let mut c = Config::default();
+            let mut delta = DomainDelta::default();
+            put(&mut delta, long.clone());
+            c.domains.linked.insert("blog".to_owned(), delta);
+            assert!(c.with_tld(&tld("lan")).is_ok(), "slot {i}");
+            assert!(
+                matches!(
+                    c.with_tld(&longer_tld),
+                    Err(crate::ConfigError::Core(
+                        yerd_core::CoreError::InvalidDomain { .. }
+                    ))
+                ),
+                "slot {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_tld_refuses_over_long_adminer_domain() {
+        let sub = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(55)
+        );
+        let mut c = Config::default();
+        c.web_tools.adminer.domain = Some(Domain::parse_subpart(&sub).unwrap());
+        assert!(c.with_tld(&tld("test")).is_ok());
+        assert!(c.with_tld(&tld("internal")).is_err());
     }
 
     #[test]

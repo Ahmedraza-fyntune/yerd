@@ -1,12 +1,30 @@
 import { computed, type ComputedRef, type UnwrapNestedRefs } from "vue";
 
+import { t } from "@/i18n";
 import type { SiteBasicsForm } from "@/composables/useSiteBasics";
 import type { PrereqRow, ToolPrereqs } from "@/composables/useToolPrereqs";
 import { comparePhpVersions } from "@/lib/phpVersion";
 import type { ComposerFramework, CreateSiteSpec, StatusReport } from "@/ipc/types";
 
 /** Which starter the New site dialog creates from. */
-export type StarterId = "laravel" | "wordpress" | ComposerFramework;
+export type StarterId =
+  | "laravel"
+  | "laravel_rust"
+  | "laravel_go"
+  | "wordpress"
+  | ComposerFramework;
+
+/** The Laravel tile's Language choice: each language keeps its own starter. */
+export const LARAVEL_LANGUAGES = [
+  { value: "laravel", label: "PHP" },
+  { value: "laravel_rust", label: "Rust" },
+  { value: "laravel_go", label: "Go" },
+] as const;
+
+/** Whether `id` is one of the Laravel tile's starters (PHP, Rust or Go). */
+export function isLaravelStarter(id: StarterId): boolean {
+  return LARAVEL_LANGUAGES.some((l) => l.value === id);
+}
 
 /** What every starter reads from the New site dialog. */
 export interface StarterContext {
@@ -26,6 +44,8 @@ export interface StarterContext {
 export interface StarterModel {
   id: StarterId;
   label: string;
+  /** Whether the site runs on PHP, so the dialog shows the PHP picker. Absent means true. */
+  usesPhp?: boolean;
   /** The daemon's phase names for this starter's job, in order. */
   phases: string[];
   supportsPhp(v: string): boolean;
@@ -96,7 +116,7 @@ export function useComposerStarter(
   const ready = computed(() => !noSupportedPhp.value && !needsComposer.value);
 
   function installPhp(): Promise<boolean> {
-    return prereqs.installPhp(supportsPhp, `No installable PHP ${meta.minPhp} or newer was found.`);
+    return prereqs.installPhp(supportsPhp, t("siteCreate.php.noneMin", { min: meta.minPhp }));
   }
 
   const prereqRows = computed<PrereqRow[]>(() => [
@@ -105,15 +125,15 @@ export function useComposerStarter(
       label: "PHP",
       sub:
         noSupportedPhp.value && ctx.phpVersions().length > 0
-          ? `Installed, but not ${meta.minPhp}+`
-          : `Runtime ${meta.minPhp}+`,
+          ? t("siteCreate.php.installedNotMin", { min: meta.minPhp })
+          : t("siteCreate.php.runtimeMin", { min: meta.minPhp }),
       ok: !noSupportedPhp.value,
       install: installPhp,
     },
     {
       id: "composer",
       label: "Composer",
-      sub: "Dependency manager",
+      sub: t("siteCreate.composer.dependencyManager"),
       ok: !needsComposer.value,
       install: () => prereqs.installTool("composer"),
     },
@@ -145,10 +165,14 @@ export function useComposerStarter(
     supportsPhp,
     preferredPhp: () => preferredPhp(ctx.phpVersions(), ctx.defaultPhp(), supportsPhp),
     phpLabel: (v) => v,
-    phpHint: () => `The version this site runs on. ${meta.label} needs PHP ${meta.minPhp} or newer.`,
-    noPhpText: "No supported PHP installed.",
+    phpHint: () => t("siteCreate.php.hintMin", { label: meta.label, min: meta.minPhp }),
+    get noPhpText() {
+      return t("siteCreate.php.noSupported");
+    },
     prereqRows,
-    prereqSummary: `Creating a ${meta.label} site needs PHP and Composer.`,
+    get prereqSummary() {
+      return t("siteCreate.composer.summary", { label: meta.label });
+    },
     ready,
     installAll,
     optionsValid: computed(() => true),

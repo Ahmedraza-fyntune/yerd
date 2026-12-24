@@ -16,7 +16,7 @@ The crate has three jobs, layered so they can be tested in isolation:
 The top three layers are **pure**: no sockets, no async, no I/O. The `transport` feature pulls in `tokio` async helpers; the actual socket/named-pipe binding never enters the crate at all - it lives in `yerdd`, `yerd`, and the Tauri sidecar.
 
 ::: info Source map
-`crates/yerd-ipc/src/`: `lib.rs` (re-exports + `PROTOCOL_VERSION`), `frame.rs` (framing), `message.rs` (JSON codec), `request.rs` / `response.rs` / `status.rs` (the wire types), `dump.rs` (the Laravel ▸ Dumps data model: `DumpCategory`, `DumpEvent`, `DumpCounts`, `DumpExtStatus`), `error.rs` (`FrameError` / `IpcError`), `transport.rs` (feature-gated async helpers). Tests: `tests/frame_codec.rs`, `tests/wire_stability.rs`, `tests/roundtrip.rs`. Browse them on [GitHub](https://github.com/forjedio/yerd).
+`crates/yerd-ipc/src/`: `lib.rs` (re-exports + `PROTOCOL_VERSION`), `frame.rs` (framing), `message.rs` (JSON codec), `request.rs` / `response.rs` / `status.rs` (the wire types), `dump.rs` (the Laravel ▸ Dumps data model: `DumpCategory`, `DumpEvent`, `DumpCounts`, `DumpExtStatus`), `insights.rs` (the Insights payloads), `error.rs` (`FrameError` / `IpcError`), `transport.rs` (feature-gated async helpers). Tests: `tests/frame_codec.rs`, `tests/wire_stability.rs`, `tests/roundtrip.rs`. Browse them on [GitHub](https://github.com/forjedio/yerd).
 :::
 
 ## Transport
@@ -149,7 +149,7 @@ The two derives differ in one respect: `Request` derives `Eq`, but **`Response` 
 
 ### Request (client → daemon)
 
-The variant set is the daemon's whole RPC surface - liveness, site management, PHP version management, **database/cache service management**, **SQL database administration**, **mail capture**, **dump telemetry**, **Cloudflare Tunnel sharing**, status/doctor, and daemon lifecycle. A representative sample with its exact wire shape (the full list of tags lives in `request.rs`):
+The variant set is the daemon's whole RPC surface - liveness, site management, PHP version management, **database/cache service management**, **SQL database administration**, **mail capture**, **dump telemetry**, **Insights**, **Cloudflare Tunnel sharing**, status/doctor, and daemon lifecycle. A representative sample with its exact wire shape (the full list of tags lives in `request.rs`):
 
 | Variant | Wire JSON |
 | --- | --- |
@@ -157,7 +157,8 @@ The variant set is the daemon's whole RPC surface - liveness, site management, P
 | `ListSites` | `{"type":"list_sites"}` |
 | `Park { path }` | `{"type":"park","path":"/srv/foo"}` |
 | `Link { name, path }` | `{"type":"link","name":"foo","path":"/srv/foo"}` |
-| `SetPhp { name, version }` | `{"type":"set_php","name":"foo","version":"8.3"}` |
+| `SetPhp { name, version }` | `{"type":"set_php","name":"foo","version":"8.3"}` (pins the site's version) |
+| `ClearPhp { name }` | `{"type":"clear_php","name":"foo"}` (clears the pin so the site follows the global default: unpins a linked site, or drops `php` from a parked site's override; also removes `php` from the site's `.yerd.toml`) |
 | `SetSecure { name, secure }` | `{"type":"set_secure","name":"foo","secure":true}` |
 | `SetWebRoot { name, path: Option }` | `{"type":"set_web_root","name":"foo","path":"public"}` or `…,"path":null` (reset to auto-detect) |
 | `AddDomain { name, domain }` | `{"type":"add_domain","name":"foo","domain":"api.foo.test"}` (exact host or single-label wildcard `*.foo.test`) |
@@ -178,6 +179,7 @@ The variant set is the daemon's whole RPC surface - liveness, site management, P
 | `ListServices` / `AvailableServices` | `{"type":"list_services"}` / `{"type":"available_services"}` |
 | `InstallService { service, version }` | `{"type":"install_service","service":"redis","version":"8"}` |
 | `ChangeServiceVersion { service, version }` | `{"type":"change_service_version","service":"redis","version":"8.1"}` |
+| `UpdateService { service }` | `{"type":"update_service","service":"redis"}` (moves to the newest patch label on the installed release line, keeping the datadir; restarts only if running; replies `Ok`, or `NotFound` when already on the newest patch) |
 | `UninstallService { service, version, purge }` | `{"type":"uninstall_service","service":"redis","version":"8","purge":false}` |
 | `StartService` / `StopService` / `RestartService` | `{"type":"start_service","service":"redis"}` (and `stop_`/`restart_`) |
 | `SetServicePort { service, port }` | `{"type":"set_service_port","service":"redis","port":6380}` |
@@ -192,8 +194,16 @@ The variant set is the daemon's whole RPC surface - liveness, site management, P
 | `ServiceLogs { service, lines }` | `{"type":"service_logs","service":"redis","lines":100}` |
 | `ListDatabases { service }` | `{"type":"list_databases","service":"mysql"}` |
 | `CreateDatabase` / `DropDatabase` | `{"type":"create_database","service":"mysql","name":"app"}` (and `drop_database`) |
-| `BackupDatabase { service, name, path }` | `{"type":"backup_database","service":"mysql","name":"app","path":"/tmp/app.sql"}` |
-| `RestoreDatabase { service, name, path }` | `{"type":"restore_database","service":"mysql","name":"app","path":"/tmp/app.sql"}` |
+| `BackupDatabase { service, name, path }` | `{"type":"backup_database","service":"mysql","name":"app","path":"/tmp/app.sql"}` (gzip when `path` ends in `.gz`) |
+| `RestoreDatabase { service, name, path, replace, skip_snapshot }` | `{"type":"restore_database","service":"mysql","name":"app","path":"/tmp/app.sql","replace":true}` (`replace` and `skip_snapshot` default `false` and are skipped; with `replace: true` an existing database is first saved as an unnamed safety snapshot unless `skip_snapshot`, then dropped and recreated, or created when missing, before the replay; without it, as older clients send, the file is replayed into the existing database with no drop or create; a `.gz` source is gunzipped and a source that is not SQL text is refused before anything runs) |
+| `ImportDatabase { service, name, path }` | `{"type":"import_database","service":"mysql","name":"app","path":"/tmp/app.sql.gz"}` (creates the database when missing, never drops; replies `JobStarted`; poll `JobStatus`) |
+| `CreateDbSnapshot { service, name, snapshot_name: Option }` | `{"type":"create_db_snapshot","service":"mysql","name":"app","snapshot_name":"before"}` (`snapshot_name` skipped when `None`; replies `JobStarted`) |
+| `ListDbSnapshots { service, name }` | `{"type":"list_db_snapshots","service":"mysql","name":"app"}` (replies `DbSnapshots { snapshots, keep }`, newest first) |
+| `RestoreDbSnapshot { service, name, id, skip_snapshot }` | `{"type":"restore_db_snapshot","service":"mysql","name":"app","id":"20261209T143005000Z"}` (safety snapshot unless `skip_snapshot`, then drop, recreate, replay; `skip_snapshot` defaults `false` and is skipped; replies `JobStarted`) |
+| `DeleteDbSnapshot { service, name, id }` | `{"type":"delete_db_snapshot","service":"mysql","name":"app","id":"20261209T143005000Z"}` (replies `Ok`) |
+| `SetDbSnapshotKeep { keep }` | `{"type":"set_db_snapshot_keep","keep":10}` (replies `Ok`; `0` is refused with `InvalidSetting`) |
+| `OpenAdminer { service, database: Option }` | `{"type":"open_adminer","service":"mysql","database":"app"}` (`database` skipped when `None`; replies `AdminerUrl { url }`, a single-use login URL valid for 30 seconds; refused with `NotFound` when Adminer or the default PHP version isn't installed, `AlreadyExists` when a site or proxy uses Adminer's domain, `InvalidPath` for a bad database name, `InvalidSetting` when the web proxy isn't running or `.test` names don't resolve, and the `yerd db` errors for the service) |
+| `SetWebToolDomain { tool, domain }` | `{"type":"set_web_tool_domain","tool":"adminer","domain":"db.test"}` (replies `Ok`; an unknown tool is `NotFound`, a wildcard or a domain outside the TLD is `InvalidSetting`, a domain a site or proxy uses is `AlreadyExists`; the tool's default domain restores it) |
 | `ListBuckets` | `{"type":"list_buckets"}` (replies `Buckets { buckets }`) |
 | `CreateBucket { name }` | `{"type":"create_bucket","name":"assets"}` (replies `Ok`) |
 | `DropBucket { name }` | `{"type":"drop_bucket","name":"assets"}` (replies `BucketDropped { objects_removed }`) |
@@ -210,6 +220,9 @@ The variant set is the daemon's whole RPC surface - liveness, site management, P
 | `SetMailPort { port }` | `{"type":"set_mail_port","port":2525}` |
 | `SetMailEnabled { enabled }` | `{"type":"set_mail_enabled","enabled":true}` |
 | `SetMcpEnabled { enabled }` | `{"type":"set_mcp_enabled","enabled":true}` |
+| `SetLanguage { language }` | `{"type":"set_language","language":"fr"}` |
+| `SetSiteLan { site, open }` | `{"type":"set_site_lan","site":"shop","open":true}` (`site` is a site name or one of its hosts; opening keeps the site's saved `[lan_ports]` port or takes the first free one in `7400-7599` and replies `LanSite`, a full range is `port_in_use`; closing replies `Ok` and is a no-op for a site that isn't open) |
+| `ListLanSites` | `{"type":"list_lan_sites"}` (replies `LanSites { active, running, sites }`: every open site, sorted by name, whether LAN mode is serving them now, and whether the daemon started in LAN mode at all, which stays true when no LAN address was found) |
 | `ListDumps { since_id }` | `{"type":"list_dumps","since_id":0}` |
 | `ClearDumps` | `{"type":"clear_dumps"}` |
 | `DeleteDump { id }` | `{"type":"delete_dump","id":1}` |
@@ -218,14 +231,23 @@ The variant set is the daemon's whole RPC surface - liveness, site management, P
 | `SetDumpFeature { feature, enabled }` | `{"type":"set_dump_feature","feature":"queries","enabled":true}` |
 | `SetDumpsPersist { persist }` | `{"type":"set_dumps_persist","persist":true}` |
 | `DumpsStatus` | `{"type":"dumps_status"}` |
+| `InsightsStatus` | `{"type":"insights_status"}` (replies `InsightsStatus`) |
+| `SetInsightsEnabled { site, enabled }` | `{"type":"set_insights_enabled","site":"blog","enabled":true}` (starts or stops [Insights](../guide/laravel-dumps) recording for one site; disabling flushes that site first; replies `Ok`) |
+| `SetInsightsThresholds { thresholds }` | `{"type":"set_insights_thresholds","thresholds":{"n_plus_one_min":5,"duplicate_min":2,"slow_query_ms":100,"large_read_rows":1000,"max_queries":50}}` (every value at least 1, `duplicate_min` at least 2; applies to new requests only; replies `Ok`) |
+| `InsightsOverview { site, range }` | `{"type":"insights_overview","site":"blog","range":"1h"}` (`range` is `"5m"`, `"1h"` or `"24h"`; replies `InsightsOverview`) |
+| `ListInsightsRequests { site, range, query: Option, sort, limit }` | `{"type":"list_insights_requests","site":"blog","range":"24h","query":"orders","sort":"slowest","limit":10}` (`query` skipped when `None`; `sort` is `"recent"` or `"slowest"`; `limit` is clamped to 500; replies `InsightsRequests`) |
+| `GetInsightsRequest { site, request_id, ts_ms }` | `{"type":"get_insights_request","site":"blog","request_id":"0123456789abcdef0000000000000001","ts_ms":1}` (`ts_ms` picks the one hour file to read; an unknown id is `not_found`; replies `InsightsRequest`) |
+| `DismissInsightsIssue { site, key, dismissed }` | `{"type":"dismiss_insights_issue","site":"blog","key":"00000000000000ff","dismissed":true}` (`key` is the 16-char hex issue key; replies `Ok`) |
+| `ClearInsights { site }` | `{"type":"clear_insights","site":"blog"}` (deletes the site's recorded data in memory and on disk; replies `Ok`) |
 | `ListTools` | `{"type":"list_tools"}` |
+| `CheckToolUpdates` | `{"type":"check_tool_updates"}` (polls every installed tool for a newer release now, the same poll as the 12-hour tick; replies `Tools`) |
 | `InstallTool { tool }` | `{"type":"install_tool","tool":"node"}` |
 | `UninstallTool { tool }` | `{"type":"uninstall_tool","tool":"bun"}` |
 | `InstallNode { version }` | `{"type":"install_node","version":"24"}` (blocking; major, minor, exact, `node`, `lts/*`, or `lts/<codename>`; the CLI sends it only with `--json`) |
 | `SetNodeVersion { version, site: Option }` | `{"type":"set_node_version","version":"22.9.0","site":"blog"}` or `…,"site":null` (global default) |
 | `ListNode` | `{"type":"list_node"}` (replies `NodeVersions { installed }`; disk only) |
 | `AvailableNode` | `{"type":"available_node"}` (replies `AvailableNode { majors }`; fetches the nodejs.org index on demand) |
-| `InstallNodeStreamed { version, update }` | `{"type":"install_node_streamed","version":"22"}` (`update` defaults `false` and is skipped; `…,"update":true` may move the global default; replies `JobStarted`) |
+| `InstallNodeStreamed { version, update }` | `{"type":"install_node_streamed","version":"22"}` (`update` defaults `false` and is skipped; `…,"update":true` replaces older patches of that major when the new patch is the newest installed one; replies `JobStarted`) |
 | `UninstallNode { version }` | `{"type":"uninstall_node","version":"22.9.0"}` (one exact release; replies `NodeVersions`) |
 | `ClearNodeVersion { site }` | `{"type":"clear_node_version","site":"blog"}` (removes the saved preference; idempotent; replies `Ok`) |
 | `NodeSite { site }` | `{"type":"node_site","site":"blog"}` (replies `NodeSite`) |
@@ -241,13 +263,37 @@ The variant set is the daemon's whole RPC surface - liveness, site management, P
 | `ProjectConfigDraft { path }` | `{"type":"project_config_draft","path":"/p/acme"}` (replies `ProjectConfig`; the existing `.yerd.toml`, else a draft from the site at that folder, else defaults) |
 | `ApplyProjectConfig { path, contents: Option }` | `{"type":"apply_project_config","path":"/p/acme"}` or `…,"contents":"php = \"8.4\"\n"}` (`contents` skipped when `None`; replies `JobStarted`; poll `JobStatus`) |
 | `ExportProjectConfig { site }` | `{"type":"export_project_config","site":"acme"}` (writes the site's settings to its `.yerd.toml`; replies `ProjectConfig`) |
+| `MigrationPreview { path, tool: Option }` | `{"type":"migration_preview","path":"/p/acme"}` or `…,"tool":"envkit"}` (another tool's settings for the folder as a `.yerd.toml`; replies `MigrationPreview`) |
+| `MigrationCandidates { root: Option }` | `{"type":"migration_candidates"}` or `{"type":"migration_candidates","root":"/u/Sites"}` (sites another tool has settings for; replies `MigrationCandidates`) |
+| `MigrationPlan { tool }` | `{"type":"migration_plan","tool":"lerd"}` (the bulk import dry run; replies `MigrationPlan`) |
+| `ApplyMigration { tool, trust_processes }` | `{"type":"apply_migration","tool":"herd"}` or `{"type":"apply_migration","tool":"lerd","trust_processes":{"/p/acme":"sha256:ab"}}` (`trust_processes` skipped when empty; replies `JobStarted`; poll `JobStatus`) |
+| `RunTinker { site, code }` | `{"type":"run_tinker","site":"app","code":"User::count()"}` (runs the code once through `php artisan tinker` in a Laravel site; the code goes to the child on stdin; replies `JobStarted` for a **private** job; poll `JobStatus`) |
+| `AgentJobStatus { job_id, cursor }` | `{"type":"agent_job_status","job_id":"job-3","cursor":0}` (`JobStatus` for `yerd mcp`: a private job such as a Tinker run answers `NotFound`, exactly like an unknown id) |
 
 Database `name` has operation-specific validation. `CreateDatabase` uses Yerd's
-portable creation allowlist. `DropDatabase`, `BackupDatabase`, and
-`RestoreDatabase` address an existing engine database and preserve the supplied
-name exactly; only an empty name or embedded NUL is rejected. Drop and restore
-continue to protect engine system databases. `ListDatabases` returns exact decoded
-names in `DatabaseSummary`, including surrounding whitespace and line breaks.
+portable creation allowlist. `DropDatabase`, `BackupDatabase`, `RestoreDatabase`,
+`ImportDatabase` and the snapshot requests address an existing engine database and
+preserve the supplied name exactly; only an empty name or embedded NUL is
+rejected. `RestoreDatabase` with `replace: true` and `RestoreDbSnapshot` drop and
+recreate the target before replaying, and `ImportDatabase` never drops an existing
+one; when the target is missing, these three create it, and then the name must
+pass the strict creation allowlist. `RestoreDatabase` without `replace` neither
+drops nor creates, and a missing target is refused with `NotFound`. A daemon
+older than the `replace` field ignores it and replays without dropping, so the
+CLI/GUI and the daemon must be upgraded together (Yerd ships them together). Drop, restore and import refuse engine system databases.
+Before a replacing restore (`RestoreDatabase` with `replace: true`, or
+`RestoreDbSnapshot`) drops an existing database, the daemon saves its current
+state as an unnamed snapshot. If that fails the restore fails before anything is
+dropped, and the error says nothing was changed. The safety snapshot counts
+toward the keep-count, and its prune never removes it or the snapshot being
+restored. `skip_snapshot: true` (the CLI's `--no-snapshot`) skips it; the GUI
+never sends it. A daemon older than `skip_snapshot` ignores the field.
+`ListDatabases` returns exact decoded names in `DatabaseSummary`, including
+surrounding whitespace and line breaks. `DbSnapshotSummary` is
+`{ id, name: Option, created_at, size_bytes }` (`name` skipped when `None`,
+`created_at` in Unix seconds UTC); the snapshot id is the file stem
+`YYYYMMDDTHHMMSSmmmZ[-<name>]` (UTC, with milliseconds) and is validated by the daemon, so a client cannot
+address a path outside the snapshot directory.
 
 Note `Unpark { path: String }` deliberately uses a `String`, not `PathBuf`: clients echo a value straight back from `Response::Parked`, and an exact-identity match avoids lossy path normalisation (the daemon does not canonicalise it).
 
@@ -275,6 +321,8 @@ pub enum Response {
     Sites { sites: Vec<Site> },
     Error { code: ErrorCode, message: String },
     Parked { paths: Vec<String> },
+    LanSite { site: LanSite },                    // SetSiteLan { open: true }
+    LanSites { active: bool, running: bool, sites: Vec<LanSite> }, // sorted by site name
     Info { dns_addr, tld, ca_path, ca_fingerprint, http_port, https_port },
     PhpVersions { installed, default, updates, settings, version_settings, directives, pool, ffi_versions, libvips_found, xdebug, xdebug_versions },
     AvailablePhp { available, installed, legacy },
@@ -321,8 +369,13 @@ pub enum Response {
         counts: DumpCounts,
         features: BTreeMap<String, bool>,
     },
+    InsightsStatus { sites: Vec<String>, thresholds: InsightsThresholds, capture_enabled: bool, open_issues: u32 },
+    InsightsOverview { overview: Box<InsightsOverview> },        // boxed: large payload
+    InsightsRequests { requests: Vec<InsightsRequestSummary> },
+    InsightsRequest { request: Box<InsightsRequestDetail> },     // boxed: large payload
     JobStarted { job_id: JobId },                 // CreateSite / InstallToolStreamed / InstallPhpStreamed / InstallNodeStreamed
     JobProgress { state: JobState, /* phase label, … */ },  // streamed updates
+    AdminerUrl { url: String },                   // OpenAdminer: single-use login URL
 }
 ```
 
@@ -340,6 +393,12 @@ pub enum Response {
 The multi-domain feature adds three more `SiteEntry` fields alongside `is_wordpress`: `primary_domain: Option<String>` (the canonical FQDN, populated only when it differs from the default `{name}.{tld}` apex), `domains: Vec<String>` (the full routable set, populated only for a customized site), and `apex_shadowed_by: Option<String>` (the other site claiming this apex, if any). All three are skipped when default/empty, so a default site's `Response::Sites` bytes are byte-identical to before - same additive, no-bump pattern as `web_subpath`. Separately, `StatusReport` gained `shadows: Vec<DomainShadow>` (skipped when empty): one `DomainShadow { site, shadowed_by }` per site that lost a domain to another when the router was built, which `yerd doctor` surfaces as a `DomainShadowed` warning. The four domain mutators (`AddDomain` / `RemoveDomain` / `SetPrimaryDomain` / `ResetDomains`) reply with the generic `Ok`.
 :::
 
+::: info Sites open on the LAN
+`SetSiteLan` and `ListLanSites` serve [`yerd lan open`](../reference/cli/lan#opening-a-site-on-its-own-port). Both reply with `LanSite { site, port, url: Option, listening, warnings }`: `url` (`http://<lan-ip>:<port>`) is skipped while LAN mode is off or the LAN address is unknown, `listening` says whether the daemon holds the port right now, and `warnings` (skipped when empty) is a list of `LanWarning` values tagged on `"kind"`: `{"kind":"local_env_url","key":"APP_URL"}` when that `.env` key points at a host under the configured TLD, and `{"kind":"vite"}` when the site has a `vite.config.*`. `SiteEntry` gained `lan_port: Option<u16>` (last field, skipped when `None`) so site lists can mark open sites. All of it is additive, with no `PROTOCOL_VERSION` bump; byte shapes are pinned in `tests/wire_stability.rs`.
+
+`ClearPhp` serves `yerd use <site> --default`. `SiteEntry` gained `php_pinned: bool` (skipped when `false`): `true` when the site's PHP version was chosen for it, `false` when it follows the global default. `Site`'s own serde shape has no pin, so decoding a `SiteEntry` copies `php_pinned` into the embedded `Site`. Both are additive, with no `PROTOCOL_VERSION` bump.
+:::
+
 ::: info Favourites on `SiteEntry`
 `SiteEntry` gained `favourite: bool` (last field, skipped when `false`): whether the user starred the site in the GUI, read from the config's `[favourites]` table. The matching mutator is `Request::SetSiteFavourite { site, favourite }`, which replies `Ok`. Same additive, no-bump pattern as `web_subpath`.
 :::
@@ -354,6 +413,34 @@ The multi-domain feature adds three more `SiteEntry` fields alongside `is_wordpr
 
 ::: info Update availability on `ToolStatus` and `CloudflaredStatus`
 `ToolStatus` (in `Response::Tools`) gained `update_available: Option<String>` (last field, skipped when `None`): the newer published version of a Yerd-managed, installed tool, matching `PhpPoolStatus::update_available`. Separately, the `cloudflared` status carried by `Response::Tunnels` (`CloudflaredStatus`) gained the same `update_available` field, set only for the Yerd-managed binary; a `cloudflared` found on `PATH` always omits it. Both are served from a daemon cache that a notify-only poll refreshes every 12 hours, so `ListTools` and `TunnelStatus` never touch the network. Same additive, no-bump pattern as `external_path`.
+:::
+
+::: info Tool update count and last check on `StatusReport`
+`StatusReport` gained `tool_updates: u32` (skipped when `0`) and `tools_checked_at: Option<u64>` (skipped when `None`), after `node_updates`. `tool_updates` counts the installed, Yerd-managed tools (Node excluded) with a newer release, from the daemon's cached check with no network, for the sidebar's Tooling badge. `tools_checked_at` is the Unix time of the last tool update poll that reached upstream (or had nothing to poll), `None` until the first since the daemon started. `CheckToolUpdates` runs that poll on demand. Same additive, no-bump pattern as `node_updates`.
+:::
+
+::: info Service patch updates
+`Request::UpdateService { service }` moves an installed engine to the newest published label on its release line (`17.10` to `17.12`, never `17` to `18`), keeping its datadir, and restarts it only if it was running. A failed start restores the previous label. It replies `Ok`, or `NotFound` when nothing newer is published. `ServiceStatus` gained `update_available: Option<String>` (last field, skipped when `None`): the newer label from the daemon's cached 12-hour check, with no network. `StatusReport` gained `service_updates: u32` (skipped when `0`, after `tool_updates`): the number of rows with `update_available`, for the sidebar's Services badge. All additive; no `PROTOCOL_VERSION` bump.
+:::
+
+::: info Bundled command versions on `ToolStatus`
+`ToolStatus` gained `components: Vec<ToolComponent>` (last field, skipped when empty): the versions of the other commands a tool bundles, each a `ToolComponent { name, version }` with `version` `null` when it could not be read. Only `rustup` sets it today, listing `cargo` and `rustc`. Same additive, no-bump pattern as `update_available`; no `PROTOCOL_VERSION` bump.
+:::
+
+::: info Default toolchain on `ToolStatus`
+`ToolStatus` gained `default_toolchain: Option<String>` (last field, skipped when `None`): the toolchain a detected rustup reports from `rustup default`, set only when it isn't a stable channel, such as `1.85.0-aarch64-apple-darwin` or `nightly-...`. Only `rustup` sets it. `rustup update stable` can't move such a default, so the daemon leaves rustup's `update_available` unset and the GUI says the old Rust is still the default. Same additive pattern; no `PROTOCOL_VERSION` bump.
+:::
+
+::: info External version on `ToolStatus`
+`ToolStatus` gained `external_version: Option<String>` (last field, skipped when `None`): the version of a copy found on the user's `PATH`, set only for tools whose version Yerd checks. Only `go` sets it today: a Go found on `PATH` is tagged `external` only when it is 1.27 or newer, and an older one keeps `external: false` but still carries `external_path` and `external_version`, so clients can show what was found. Same additive, no-bump pattern as `components`; no `PROTOCOL_VERSION` bump.
+:::
+
+::: info Web tool on `ToolStatus`
+`ToolStatus` gained `web_tool: Option<WebToolStatus>` (last field, skipped when `None`): for a tool the daemon serves as a web page, its full domain and the site or proxy that claims it, as `WebToolStatus { domain, conflict: Option<String> }` (`conflict` is always emitted, `null` when the tool is reachable). Only `adminer` sets it, installed or not. Same additive, no-bump pattern as `external_version`; no `PROTOCOL_VERSION` bump.
+:::
+
+::: info rustup updates through `InstallTool`
+`InstallTool` / `InstallToolStreamed` with `tool: "rustup"` no longer fail with `already_exists` when a usable rustup is on the machine: they run `rustup update stable --no-self-update` instead, and still run `rustup-init` when there is none. For `rustup`, `update_available` is the latest stable Rust (read from rustup's stable channel manifest) when the default `rustc` component is older. Only the documented meaning changed; the wire shapes are unchanged and there is no `PROTOCOL_VERSION` bump.
 :::
 
 ::: info The mail payloads gained read/unread fields additively
@@ -420,10 +507,10 @@ Alongside `InstallNode { version }` and `SetNodeVersion { version, site }`, six 
 - `AvailableNode { majors }` is a list of `yerd_core::node::MajorLine { major, latest, codename, eol, installed_latest, update_available }`, re-exported from `yerd-core` like `PhpVersion`. `eol` is absent when the release schedule couldn't be fetched. Majors below 9 and releases without a build for the host are never listed.
 - `NodeSite { preference, project_file, effective, source, error, missing }` reports a site's saved preference, its `NodeProjectFile { kind, selector }`, and the effective version with its `NodeSource`. A resolution failure (unknown site, invalid project file, release not installed) is the `error` field, not a `Response::Error`; when the chosen selector (project file, preference, or default) simply isn't installed, `missing` names it so the GUI can offer to install it.
 - `NodeSource` serialises kebab-case: `nvmrc`, `node-version`, `site`, `default`, the same strings `yerd which --json` prints. `NodeProjectFile.kind` is only ever `nvmrc` or `node-version`.
-- `InstallNodeStreamed`'s `update` flag (skipped when `false`) only controls whether the global default moves to the new patch: it moves when the default currently resolves to an older patch of that major. Site preferences are never repointed.
+- `InstallNodeStreamed`'s `update` flag (skipped when `false`) makes the install replace the older installed patches of the new patch's major, when the new patch is the newest installed patch of that major (otherwise nothing is removed): the global default and site preferences that would resolve only to a removed patch (an exact `22.9.0` or a minor `22.9`) are repointed to the new patch, selectors that still resolve (`22`, `lts/*`) are left as written, then the old patches are uninstalled. A plain install never removes or repoints anything. Separately, the first daemon start after upgrading keeps only the newest installed patch of each major, removing any older side-by-side install (not only ones left by Updates) and repointing affected pins to the kept patch the same way.
 - `UninstallNode` is refused with `ErrorCode::InvalidPath` (the same code `uninstall_php` uses for the default) when other releases remain but the default selector would no longer resolve to any of them - for example an exact default pinned to the release being removed; a partial default such as `22` that still matches another 22.x is fine. An unknown or malformed version is `NotFound`.
 
-Fields marked `skip_serializing_if` are omitted when empty: `NodeRelease.codename`, `.clears_preferences` and `.update`, `NodePreferenceRef.site`, the `MajorLine` options (`codename`, `eol`, `installed_latest`), every `NodeSite` field, `InstallNodeStreamed.update` (when `false`), `LaravelOptions.node`, and `StatusReport.node_updates` (when `0`). Others always serialise: `NodeVersions.installed` is `[]` when nothing is installed, and `SetNodeVersion.site` is `null` for the global default. No `PROTOCOL_VERSION` bump.
+Fields marked `skip_serializing_if` are omitted when empty: `NodeRelease.codename`, `.clears_preferences` and `.update`, `NodePreferenceRef.site`, the `MajorLine` options (`codename`, `eol`, `installed_latest`), every `NodeSite` field, `InstallNodeStreamed.update` (when `false`), `LaravelOptions.node`, `StatusReport.node_updates` and `.tool_updates` (when `0`), and `StatusReport.tools_checked_at` (when `None`). Others always serialise: `NodeVersions.installed` is `[]` when nothing is installed, and `SetNodeVersion.site` is `null` for the global default. No `PROTOCOL_VERSION` bump.
 :::
 
 ::: info Response headers mirror routing rules
@@ -453,6 +540,55 @@ log lines start with `applied:`, `installed:`, `started:`, `unchanged:`,
 `warning:` or `failed:`, followed by a `done: …` summary; any `failed:` line
 ends the job `Failed` with "N item(s) could not be applied". All additive, no
 `PROTOCOL_VERSION` bump.
+:::
+
+::: info Importing from other tools: four `Migration*` requests
+These back [Importing from Other Tools](../guide/importing-from-other-tools).
+`MigrationTool` is `"herd"`, `"valet"`, `"lerd"`, `"flock"` or `"envkit"`. The daemon reads
+the other tool's files through the `ImportFs` trait and never writes them.
+
+`MigrationPreview { path, tool }` replies `Response::MigrationPreview { file,
+project_file_exists, site, detected, tool, contents, unmapped }` plus the same
+skip-when-empty `processes`, `processes_digest` and `processes_trusted` as
+`ProjectConfig`. `detected` lists every tool with settings for the folder;
+`tool` and `contents` are `null` when none was detected, when several were and
+the request named none, or when the folder already has a `.yerd.toml`
+(`project_file_exists`). `unmapped` lists `{setting, value, reason}` with the
+reason localised. Accepting a preview is `ApplyProjectConfig` with its
+`contents`, so the import reuses that job and its trust digest.
+
+```json
+{"type":"migration_preview","file":"/p/acme/.yerd.toml","project_file_exists":false,"site":null,"detected":["herd"],"tool":"herd","contents":"php = \"8.3\"\n","unmapped":[{"setting":"integrations","value":"","reason":"no key"}],"processes_digest":"sha256:00"}
+```
+
+`MigrationCandidates { root }` replies `Response::MigrationCandidates {
+candidates, bulk_available }`: one `{site, path, tools}` per Yerd site (only those
+under `root` when given) that has no `.yerd.toml` but another tool's settings,
+and the tools whose machine registry was found, for which a bulk import is
+offered.
+
+`MigrationPlan { tool }` replies `Response::MigrationPlan { plan }` with `tool`,
+`source_found`, `parked` (`{path, already_parked}`), `sites` (`{name, path,
+action, conflict?, project_file_exists, contents?, unmapped?, processes?,
+processes_digest?}`, `action` being `link`, `already_site` or `skip`),
+`proxies` (`{name, url, secure, conflict?, unmapped?}`) and the registry-level
+`unmapped?`; optional keys are skipped when empty. EnvKit has no machine
+registry, so `MigrationPlan` and `ApplyMigration` with `envkit` are
+`InvalidSetting`.
+
+```json
+{"type":"migration_plan","plan":{"tool":"flock","source_found":true,"parked":[{"path":"/u/Sites","already_parked":true}],"sites":[{"name":"shop","path":"/p/shop","action":"link","project_file_exists":false}],"proxies":[{"name":"minio","url":"http://127.0.0.1:9000","secure":true,"conflict":"taken"}]}}
+```
+
+`ApplyMigration { tool, trust_processes }` recomputes the plan and runs it as a
+job: park, then each site (link, write and apply its `.yerd.toml`), then
+`AddProxy` and `SetSecure` per proxy. `trust_processes` maps a folder to the
+digest the user allowed; a site without an entry is imported without its
+processes. A conflict skips its item with a `warning: <site>: …` line, and
+lines from a site's apply carry the site after their status prefix
+(`warning: acme: …`), so the `warning:`/`failed:` parsing clients already do
+for `ApplyProjectConfig` works unchanged. All additive, no `PROTOCOL_VERSION`
+bump.
 :::
 
 ::: info Outbound proxy settings
@@ -529,9 +665,23 @@ There is deliberately **no `#[serde(other)]` catch-all**. An unknown code from a
 
 `ServiceStatus` gained `supports_overrides: bool` (last field, `#[serde(default, skip_serializing_if = "std::ops::Not::not")]`) - whether the engine accepts the free-form [configuration overrides](../guide/services#service-configuration-overrides) that `SetServiceOverrides` writes. It gates the GUI's **Override settings** dialog the way `supports_databases` gates "Create Database", and is `true` only for the config-backed engines (`mysql`, `mariadb`, `postgres`, `redis`); Meilisearch and Reverb are argv/env driven, so both override requests are refused for them with `ErrorCode::InvalidPath`. Skipped on the wire when `false` and defaulted on decode, so the byte shape is unchanged for the services that don't and an older daemon's status reads as "no overrides" rather than failing - the same additive, no-`PROTOCOL_VERSION`-bump pattern as `web_subpath`. `DiagnosisCode` separately gained `ServiceOverrideInvalid` (`"service_override_invalid"`), the `Warn` `yerd doctor` raises per bad line of a hand-edited `50-local.<ext>` file.
 
+`AddableServiceType` (one entry per type in the `AddableServices` reply to `AddableServiceTypes`, which feeds the GUI's **Add service** dialog) gained `license_notice: Option<String>` (last field, `#[serde(default, skip_serializing_if = "Option::is_none")]`): a one-line licence notice to show before installing the type. Only `mongodb` carries one (its SSPL line, rendered by the daemon in the configured language from `ServiceDefinition::license_notice_id()`); every other type omits the key, so their byte shape is unchanged and an older daemon's reply decodes as "no notice". Pinned in `tests/wire_stability.rs` with and without the field.
+
+`StatusReport.language` (additive, `#[serde(default)]`, always emitted) carries the interface language from the daemon's config (`"en"`, `"fr"`, `"es"`, `"nl"`, `"de"` or `"zh"`); an older daemon's status, which lacks the key, decodes as `"en"`. `SetLanguage { language }` persists a new one and replies `Ok`. The daemon renders its own user-facing messages in this language, so `Response::Error.message` and job text are localised while the `code` stays the machine contract. No `PROTOCOL_VERSION` bump: both changes are additive. `"nl"`, `"de"` and `"zh"` were added the same way, as new values of an existing enum: a strict older client fails closed decoding a `StatusReport` from a newer daemon set to one of them (an older CLI's pre-parse `yerd.toml` read errors too, is swallowed, and it falls back to the OS locale, then English), and an older daemon answers a newer client's `SetLanguage` with such a value with a decode error and closes the connection. The GUI, CLI and daemon ship together.
+
 `StatusReport` is also how the MCP gate is read back: `mcp_enabled: bool` (additive, `#[serde(default)]`, always emitted) reports whether `SetMcpEnabled` has been turned on. The daemon runs no MCP server itself - it persists the flag and reports it here, and each `yerd mcp` session reads it to decide whether to serve tools. See [yerd-mcp](./crates/yerd-mcp).
 
 `dump.rs` holds the dump-telemetry payloads carried inside the `Dumps` / `DumpsStatus` responses: `DumpCategory` (the per-tab category enum), `DumpEvent` (one buffered event; its `payload` is an opaque `serde_json::Value`), `DumpCounts` (per-category buffered counts), and `DumpExtStatus` (per-PHP-version extension presence). Same contract rules apply.
+
+`insights.rs` holds the [Insights](../guide/laravel-dumps) payloads: `InsightsRange` (`"5m"` / `"1h"` / `"24h"`), `InsightsSort` (`"recent"` / `"slowest"`), `InsightsThresholds`, `InsightsOverview` (with `InsightsKpis`, `InsightsPoint`, `InsightsSlice` / `InsightsTimePart`, `InsightsRoute` / `InsightsRouteKind`, `InsightsQuery`, and `InsightsIssue` / `InsightsIssueKind`), `InsightsRequestSummary`, and `InsightsRequestDetail` (with `InsightsEvent`, `InsightsRequestIssue` and the optional `InsightsLifecycle`). `InsightsRequestIssue.dismissed` is set by the daemon from the site's dismissed keys when the detail is fetched, and is skipped when false. Issue keys cross the wire as 16-char lowercase hex strings, not JSON numbers, because a `u64` does not survive a JavaScript `number`. Optional fields are skipped when absent and the enums are `#[non_exhaustive]`. The added `Request` and `Response` variants are pinned byte for byte in `tests/wire_stability.rs`, for example:
+
+```json
+{"type":"insights_status","sites":["blog"],"thresholds":{"n_plus_one_min":5,"duplicate_min":2,"slow_query_ms":100,"large_read_rows":1000,"max_queries":50},"capture_enabled":true,"open_issues":3}
+{"type":"insights_overview","overview":{"range":"5m","kpis":{"requests":0,"per_minute":0.0,"static_skipped":0,"failed_pct":0.0,"s5xx":0,"s4xx":0,"queries_max":0},"cold":0,"dropped_requests":0,"dropped_frames":0,"ext_seen":false,"ext_available":true,"series":[],"breakdown":[],"routes":[],"queries":[],"issues":[]}}
+{"type":"insights_requests","requests":[{"id":"0123456789abcdef0000000000000001","ts_ms":1700000000000,"method":"GET","path":"/orders/1042","route_label":"/orders/{order}","route_action":"OrderController@show","status":200,"duration_ms":48.5,"bytes":1024,"content_type":"text/html","cold":true,"traced":true,"queries":2,"dumps":0,"logs":1,"db_ms":1.5,"wait_ms":0.0,"app_ms":47.0}]}
+```
+
+The existing dump requests and their pins are unchanged, and no `PROTOCOL_VERSION` bump was needed. `capture_enabled` mirrors `[dumps] enabled`, which is now the global extension-capture switch; per-site recording is `SetInsightsEnabled`. See [yerd-insights](./crates/yerd-insights) for how the daemon computes these payloads.
 
 ::: tip Integer-encoded scalars (the load average)
 `Request` derives `Eq`, but `Response` does **not** - the `Dumps` response carries arbitrary JSON dump payloads (a `serde_json::Value`, which may hold floats), so an `Eq` derive is impossible there. That float escape hatch is confined to opaque dump payloads, though: the daemon never interprets them. The daemon's *own* status scalars are still integer-encoded so they stay exact and comparable. The system load average therefore crosses as integer hundredths - `StatusReport::load_avg` is `Option<[u32; 3]>`, each value `load × 100` - and the CLI renders it back to `x.xx`.

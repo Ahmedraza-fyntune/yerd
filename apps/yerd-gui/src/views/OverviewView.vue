@@ -13,6 +13,7 @@ import {
   Square,
 } from "lucide-vue-next";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { useI18n } from "vue-i18n";
 import { useRouter } from "vue-router";
 
 import DaemonDownHero from "@/components/DaemonDownHero.vue";
@@ -21,7 +22,7 @@ import ContributorsCard from "@/components/overview/ContributorsCard.vue";
 import FavouritesCard from "@/components/overview/FavouritesCard.vue";
 import OverviewStatusCard from "@/components/overview/OverviewStatusCard.vue";
 import ReleaseNotesCard from "@/components/overview/ReleaseNotesCard.vue";
-import ServicesCard from "@/components/overview/ServicesCard.vue";
+import RuntimesCard from "@/components/overview/RuntimesCard.vue";
 import SetupChecklist from "@/components/overview/SetupChecklist.vue";
 import Button from "@/components/ui/Button.vue";
 import ConfirmDialog from "@/components/ui/ConfirmDialog.vue";
@@ -33,10 +34,13 @@ import { useDaemon } from "@/composables/useDaemon";
 import { loadPlatform, usePlatform } from "@/composables/usePlatform";
 import { usePoll } from "@/composables/usePoll";
 import { useResource } from "@/composables/useResource";
+import { useTld } from "@/composables/useTld";
 import { useUpdateCheck } from "@/composables/useUpdateCheck";
 import {
   daemonVersionConflict,
   IpcError,
+  listNode,
+  listTools,
   openInBrowser,
   restartDaemon,
   sitesAndParked,
@@ -50,7 +54,9 @@ import { sharedSiteNames } from "@/lib/share";
 // The home/dashboard. It reads the shared daemon report (no poller of its own)
 // and shows the shared daemon-down hero, so it stays useful when the socket is
 // gone - the same surface that shows "N sites" becomes the start button.
-// Contributors and What's new load independently of the rest.
+// Contributors and What's new load independently of the rest. The tool and
+// Node lists behind the runtimes card load on mount, reconnect and refresh only.
+const { t } = useI18n();
 const { report, connected, lastError, refresh } = useDaemon();
 const toast = useToast();
 const router = useRouter();
@@ -82,9 +88,9 @@ async function confirmStopDaemon(): Promise<void> {
   stopDaemonOpen.value = false;
   try {
     await stopDaemon();
-    toast.success("Stopping daemon…");
+    toast.success(t("overview.daemon.stopping"));
   } catch (e) {
-    toast.error("Couldn't stop the daemon", (e as IpcError).message);
+    toast.error(t("overview.daemon.stopFailed"), (e as IpcError).message);
   } finally {
     busy.value = null;
     await refresh();
@@ -102,9 +108,9 @@ async function confirmRestartDaemon(): Promise<void> {
   restartDaemonOpen.value = false;
   try {
     await restartDaemon();
-    toast.info("Restarting daemon…", "It returns in a few seconds.");
+    toast.info(t("overview.daemon.restarting"), t("overview.daemon.restartingDetail"));
   } catch (e) {
-    toast.error("Couldn't restart the daemon", (e as IpcError).message);
+    toast.error(t("overview.daemon.restartFailed"), (e as IpcError).message);
   } finally {
     busy.value = null;
   }
@@ -134,7 +140,7 @@ async function retryStatus(): Promise<void> {
     retrying.value = false;
   }
 }
-const tld = computed(() => report.value?.tld ?? "test");
+const tld = useTld();
 
 // ── live site list (favourites and the site count) ──
 // Shared "sites" cache (same key + fetcher as the Sites view and the command
@@ -174,6 +180,16 @@ watch(
   { immediate: true },
 );
 
+// Shared "tools" and "node" caches (as the Tooling and Node pages). list_tools
+// can spawn the user's login shell and probe rustup, so it stays off the 5 s poll.
+const { data: toolsData, refresh: reloadTools } = useResource("tools", listTools, { immediate: false });
+const { data: nodeData, refresh: reloadNode } = useResource("node", listNode, { immediate: false });
+function reloadRuntimes(): void {
+  if (!running.value) return;
+  void reloadTools();
+  void reloadNode();
+}
+
 // macOS: set when this (older) GUI refused to reconfigure a NEWER registered
 // daemon. A GUI-vs-registered-daemon condition (independent of reachability), so
 // it shows above every branch below.
@@ -182,6 +198,7 @@ const versionConflict = ref<string | null>(null);
 onMounted(() => {
   void loadPlatform();
   if (running.value) void reloadSites();
+  reloadRuntimes();
   daemonVersionConflict()
     .then((v) => (versionConflict.value = v))
     .catch(() => {});
@@ -191,6 +208,7 @@ onMounted(() => {
 // hurt the Sites view / palette that share the entry.
 watch(running, (up) => {
   if (up) void reloadSites();
+  reloadRuntimes();
 });
 usePoll(
   () => (running.value ? Promise.all([reloadSites(), reloadSharing()]).then(() => {}) : Promise.resolve()),
@@ -201,6 +219,7 @@ onUnmounted(
   registerViewActions({
     refresh: () => {
       if (running.value) void reloadSites();
+      reloadRuntimes();
     },
   }),
 );
@@ -219,7 +238,7 @@ const showSetup = computed(
   () => !!report.value && setupPending(setupSteps(report.value, sitesData.value?.parked.length ?? 0)),
 );
 
-/** The Pinned/Services grid replaces the hero only while the daemon is up (or still connecting). */
+/** The Pinned/Runtimes grid replaces the hero only while the daemon is up (or still connecting). */
 const showGrid = computed(
   () => connecting.value || (running.value && !!report.value && statusError.value === null),
 );
@@ -230,14 +249,14 @@ const favouritesSkeleton = computed(
 
 const stopBody = computed(() =>
   siteCount.value > 0
-    ? `This stops all ${siteCount.value} .${tld.value} sites, DNS and your databases until you start Yerd again.`
-    : `This stops all .${tld.value} sites, DNS and your databases until you start Yerd again.`,
+    ? t("overview.daemon.stopBodyCount", { count: siteCount.value, tld: tld.value })
+    : t("overview.daemon.stopBody", { tld: tld.value }),
 );
 </script>
 
 <template>
   <div class="flex h-full flex-col">
-    <PageHeader title="Overview" docs="/guide/desktop-app" />
+    <PageHeader :title="$t('nav.overview')" docs="/guide/desktop-app" />
 
     <div
       v-if="versionConflict"
@@ -246,16 +265,16 @@ const stopBody = computed(() =>
     >
       <ShieldAlert class="size-4 shrink-0 text-destructive" aria-hidden="true" />
       <div class="min-w-0 flex-1">
-        <p class="text-[13px] font-semibold">This Yerd is older than your daemon</p>
-        <p class="text-xs text-muted-foreground">
-          The daemon is registered at
-          <span class="font-mono font-semibold text-foreground">{{ versionConflict }}</span>, newer
-          than this app. Yerd won't reconfigure or downgrade it. Update this app to
-          {{ versionConflict }} or newer.
-        </p>
+        <p class="text-[13px] font-semibold">{{ $t("overview.conflict.title") }}</p>
+        <i18n-t scope="global" keypath="overview.conflict.body" tag="p" class="text-xs text-muted-foreground">
+          <template #version>
+            <span class="font-mono font-semibold text-foreground">{{ versionConflict }}</span>
+          </template>
+          <template #minimum>{{ versionConflict }}</template>
+        </i18n-t>
       </div>
       <Button size="sm" class="shrink-0" @click="openInBrowser(RELEASES_URL)">
-        <Download /> Update
+        <Download /> {{ $t("common.update") }}
       </Button>
     </div>
 
@@ -263,7 +282,7 @@ const stopBody = computed(() =>
       <div class="flex min-w-0 flex-col gap-4">
         <div data-testid="overview-actions" class="flex items-center gap-2">
           <Button size="sm" class="h-[34px] px-3.5" :disabled="!running" @click="openSites('create')">
-            <Plus /> New site
+            <Plus /> {{ $t("overview.actions.newSite") }}
           </Button>
           <Button
             size="sm"
@@ -272,31 +291,31 @@ const stopBody = computed(() =>
             :disabled="!running"
             @click="openSites('link')"
           >
-            <Link class="!size-3.5" /> Link folder
+            <Link class="!size-3.5" /> {{ $t("overview.actions.linkFolder") }}
           </Button>
           <Button size="sm" variant="outline" class="h-[34px] px-3" :disabled="!running" @click="addService">
-            <Database class="!size-3.5" /> Add service
+            <Database class="!size-3.5" /> {{ $t("overview.actions.addService") }}
           </Button>
           <div class="ml-auto flex items-center gap-1">
             <Button
               size="sm"
               variant="ghost"
               class="h-[30px] px-2 text-muted-foreground"
-              aria-label="Check for updates"
-              title="Check for updates"
+              :aria-label="$t('overview.actions.checkUpdates')"
+              :title="$t('overview.actions.checkUpdates')"
               :disabled="!running || updates.checking.value"
               @click="updates.check(true)"
             >
               <Spinner v-if="updates.checking.value" class="!size-3.5" />
               <Download v-else class="!size-3.5" />
-              <span class="hidden xl:inline">Check for updates</span>
+              <span class="hidden xl:inline">{{ $t("overview.actions.checkUpdates") }}</span>
             </Button>
             <Button
               size="sm"
               variant="ghost"
               class="h-[30px] px-2 text-muted-foreground"
               aria-label="GitHub"
-              title="Open Yerd on GitHub"
+              :title="$t('overview.actions.openGithub')"
               @click="openInBrowser(REPO_URL)"
             >
               <Github class="!size-3.5" />
@@ -314,7 +333,7 @@ const stopBody = computed(() =>
           <div class="flex items-center gap-2">
             <LoaderCircle class="size-3.5 animate-spin text-brand" aria-hidden="true" />
             <span class="text-[11px] font-semibold uppercase tracking-[0.6px] text-brand">
-              Connecting
+              {{ $t("overview.connecting") }}
             </span>
           </div>
           <div class="mt-3 h-6 w-56 animate-pulse rounded-md bg-card dark:bg-background" />
@@ -329,16 +348,15 @@ const stopBody = computed(() =>
         >
           <div class="flex items-center gap-2">
             <CircleAlert class="size-4 text-destructive" aria-hidden="true" />
-            <h3 class="text-[15px] font-semibold">Couldn't read the daemon's status</h3>
+            <h3 class="text-[15px] font-semibold">{{ $t("overview.statusError.title") }}</h3>
           </div>
           <p class="mt-2 break-words text-[13px] text-muted-foreground">{{ statusError }}</p>
           <p class="mt-1 text-xs text-faint">
-            The daemon is running but its reply didn't make sense to this app. If you've just
-            updated, restarting Yerd usually fixes it.
+            {{ $t("overview.statusError.body") }}
           </p>
           <div class="mt-4 flex gap-2">
             <Button size="sm" :disabled="retrying" @click="retryStatus">
-              <RotateCw /> Retry
+              <RotateCw /> {{ $t("common.retry") }}
             </Button>
             <Button
               size="sm"
@@ -346,13 +364,13 @@ const stopBody = computed(() =>
               :disabled="busy !== null"
               @click="restartDaemonOpen = true"
             >
-              Restart daemon
+              {{ $t("overview.daemon.restartAction") }}
             </Button>
           </div>
         </section>
 
         <DaemonDownHero v-else-if="!running || !report" class="min-h-[480px]">
-          Your sites and services come back once Yerd is running.
+          {{ $t("overview.downHero") }}
         </DaemonDownHero>
 
         <template v-else>
@@ -401,7 +419,15 @@ const stopBody = computed(() =>
           </section>
 
           <div class="flex min-w-0 flex-col gap-4">
-            <ServicesCard v-if="report" :services="report.services ?? []" :tld="tld" :sites="sites" />
+            <RuntimesCard
+              v-if="report"
+              :report="report"
+              :sites="sites"
+              :sites-loaded="sitesLoaded"
+              :tld="tld"
+              :tools="toolsData"
+              :node="nodeData"
+            />
             <ContributorsCard :running="connected" />
           </div>
         </div>
@@ -416,8 +442,8 @@ const stopBody = computed(() =>
 
     <ConfirmDialog
       v-model:open="stopDaemonOpen"
-      title="Stop the daemon?"
-      confirm-label="Stop daemon"
+      :title="$t('overview.daemon.stopTitle')"
+      :confirm-label="$t('overview.daemon.stopAction')"
       tone="danger"
       :icon="Square"
       @confirm="confirmStopDaemon"
@@ -427,13 +453,13 @@ const stopBody = computed(() =>
 
     <ConfirmDialog
       v-model:open="restartDaemonOpen"
-      title="Restart the daemon?"
-      confirm-label="Restart"
+      :title="$t('overview.daemon.restartTitle')"
+      :confirm-label="$t('common.restart')"
       tone="primary"
       :icon="RotateCw"
       @confirm="confirmRestartDaemon"
     >
-      Sites, DNS and this connection pause briefly while it restarts. It's back in a few seconds.
+      {{ $t("overview.daemon.restartBody") }}
     </ConfirmDialog>
   </div>
 </template>

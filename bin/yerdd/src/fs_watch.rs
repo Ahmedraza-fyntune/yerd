@@ -29,8 +29,8 @@
 //! On either wake the task rebuilds the router from the *current* config under
 //! the config lock (same lock order as the mutation path: config → router), so
 //! it never races a concurrent mutation. It saves config only when the parked
-//! name claims, a renamed site's settings or the parked added times changed
-//! (or an earlier save failed);
+//! name claims, a renamed site's settings or the parked added times changed,
+//! or a Laravel Rust or Laravel Go site was given a port (or an earlier save failed);
 //! the config file lives outside the watched directories, so a save never
 //! feeds back into its own fs events.
 
@@ -92,8 +92,10 @@ pub async fn run(state: Arc<DaemonState>, mut shutdown_rx: watch::Receiver<bool>
 /// Rebuild the router from the current config and return the desired watch set
 /// (every parked root + every unresolved project root). A parked site renamed
 /// by the rebuild (see [`startup::live_parked_renames`]) has its name-keyed
-/// settings moved to the new name and its app-side URL synced, and the parked
-/// name claims and first-seen times are brought in line with the new router.
+/// settings moved to the new name and its app-side URL synced, the parked
+/// name claims and first-seen times are brought in line with the new router,
+/// and a newly detected Laravel Rust or Laravel Go site gets a port
+/// ([`crate::laravel_app::reconcile_ports`]).
 /// Config is saved when any of them changed, or when an earlier save failed
 /// (`unsaved`, cleared only by a successful save). The tunnel route map is then rebuilt (after the config
 /// lock is released), so a shared site that just appeared becomes routable.
@@ -124,9 +126,14 @@ async fn recompute(state: &DaemonState, unsaved: &mut bool) -> Option<HashSet<Pa
         crate::self_update::now_epoch(),
         |p| std::path::Path::new(p).is_dir(),
     );
-    if moved || claimed || stamped {
-        *state.site_added.write().await = next.added.clone();
-        *state.favourite_sites.write().await = next.favourites.sites.clone();
+    let new_app_sites = crate::laravel_app::reconcile_ports(
+        &mut next,
+        &routing.0,
+        &routing.3,
+        crate::laravel_app::port_is_free,
+    );
+    if moved || claimed || stamped || !new_app_sites.is_empty() {
+        startup::publish_name_mirrors(state, &next).await;
         *guard = next;
         *unsaved = true;
     }
@@ -139,6 +146,8 @@ async fn recompute(state: &DaemonState, unsaved: &mut bool) -> Option<HashSet<Pa
         }
     }
     let (router, wordpress_sites, laravel_sites, framework_sites, watch_roots) = routing;
+    *state.app_ports.write().await =
+        crate::laravel_app::ports_map(&guard, &router, &framework_sites);
     *state.router.write().await = router;
     *state.wordpress_sites.write().await = wordpress_sites;
     *state.laravel_sites.write().await = laravel_sites;
@@ -150,7 +159,10 @@ async fn recompute(state: &DaemonState, unsaved: &mut bool) -> Option<HashSet<Pa
     }
     drop(guard);
     crate::tunnel::rebuild_routes(state).await;
+    crate::lan_sites::reconcile(state).await;
+    crate::site_processes::reconcile(state, crate::site_processes::Launch::Now).await;
     startup::sync_renamed_site_urls(state, &startup::renamed_sites(&renames)).await;
+    crate::laravel_app::sync_new_sites(state, &new_app_sites).await;
     Some(desired)
 }
 
@@ -234,6 +246,7 @@ mod tests {
                 .paths
                 .insert(parked.to_string_lossy().into_owned());
             cfg.favourites.sites.insert("laravel-com".to_owned());
+            cfg.insights.sites.insert("laravel-com".to_owned());
         }
         recompute(&state, &mut false).await.unwrap();
         assert!(state.router.read().await.get("laravel-com").is_some());
@@ -244,13 +257,90 @@ mod tests {
         assert!(state.router.read().await.get("laravel").is_some());
         let mirror = state.favourite_sites.read().await.clone();
         assert!(mirror.contains("laravel") && !mirror.contains("laravel-com"));
+        assert!(state.insights.tap.is_enabled("laravel"));
+        assert!(!state.insights.tap.is_enabled("laravel-com"));
         let cfg = state.config.lock().await;
         assert!(cfg.favourites.sites.contains("laravel"));
         assert!(!cfg.favourites.sites.contains("laravel-com"));
+        assert!(cfg.insights.sites.contains("laravel"));
         let root = parked.join("laravel.com").to_string_lossy().into_owned();
         let claim = cfg.parked.claims.get(&root).unwrap();
         assert_eq!(claim.name, "laravel");
         assert!(claim.url_synced);
+    }
+
+    #[tokio::test]
+    async fn recompute_assigns_a_port_to_a_folder_that_becomes_laravel_rust() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parked = tmp.path().join("Sites");
+        std::fs::create_dir_all(parked.join("rusty")).unwrap();
+        let state = state_in(tmp.path());
+        {
+            let mut cfg = state.config.lock().await;
+            cfg.parked
+                .paths
+                .insert(parked.to_string_lossy().into_owned());
+        }
+        recompute(&state, &mut false).await.unwrap();
+        assert!(state.app_ports.read().await.is_empty());
+
+        std::fs::write(
+            parked.join("rusty").join("Cargo.toml"),
+            b"[dependencies]\nlaravel-rust = \"0.1\"\n",
+        )
+        .unwrap();
+        recompute(&state, &mut false).await.unwrap();
+
+        let port = *state.app_ports.read().await.get("rusty").unwrap();
+        let saved = yerd_config::Config::load(&state.config_path).unwrap();
+        let root = parked.join("rusty").to_string_lossy().into_owned();
+        assert_eq!(saved.laravel_rust.parked.get(&root), Some(&port));
+
+        recompute(&state, &mut false).await.unwrap();
+        assert_eq!(state.app_ports.read().await.get("rusty"), Some(&port));
+    }
+
+    #[tokio::test]
+    async fn recompute_assigns_a_port_to_a_folder_that_becomes_laravel_go() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parked = tmp.path().join("Sites");
+        std::fs::create_dir_all(parked.join("shop")).unwrap();
+        let state = state_in(tmp.path());
+        {
+            let mut cfg = state.config.lock().await;
+            cfg.parked
+                .paths
+                .insert(parked.to_string_lossy().into_owned());
+        }
+        recompute(&state, &mut false).await.unwrap();
+        assert!(state.app_ports.read().await.is_empty());
+
+        std::fs::write(
+            parked.join("shop").join("go.mod"),
+            b"module app\n\ngo 1.27\n\nignore ./node_modules\n\nrequire go.laravel.com v0.1.1\n",
+        )
+        .unwrap();
+        recompute(&state, &mut false).await.unwrap();
+
+        let port = *state.app_ports.read().await.get("shop").unwrap();
+        let saved = yerd_config::Config::load(&state.config_path).unwrap();
+        let root = parked.join("shop").to_string_lossy().into_owned();
+        assert_eq!(saved.laravel_go.parked.get(&root), Some(&port));
+        assert!(saved.laravel_rust.is_empty());
+        let server = saved
+            .site_processes
+            .parked
+            .get(&root)
+            .and_then(|e| e.set.get("laravel-go"))
+            .unwrap();
+        assert_eq!(
+            yerd_core::laravel_app::managed_server_of(server),
+            Some(yerd_core::laravel_app::AppFramework::Go)
+        );
+        assert_eq!(
+            state.framework_sites.read().await.get("shop"),
+            Some(&yerd_core::SiteFramework::LaravelGo)
+        );
     }
 
     #[tokio::test]

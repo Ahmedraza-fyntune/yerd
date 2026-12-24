@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, provide } from "vue";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { computed, onMounted, onUnmounted, provide } from "vue";
+import { useI18n } from "vue-i18n";
 import { useRoute } from "vue-router";
 
 import CommandPalette from "@/components/CommandPalette.vue";
@@ -12,6 +14,7 @@ import { OPEN_PALETTE_KEY } from "@/lib/shortcuts/registry";
 import { useShortcuts } from "@/lib/shortcuts/useShortcuts";
 import { useSiteCommands } from "@/lib/shortcuts/useSiteCommands";
 
+const { t } = useI18n();
 const route = useRoute();
 const { unreachable } = useDaemon();
 const { paletteOpen, cheatSheetOpen, commands, run, openPalette } = useShortcuts("main");
@@ -21,6 +24,18 @@ const paletteCommands = computed(() => [...commands, ...siteCommands.value]);
 // Every view's PageHeader toolbar injects this to open the palette from its
 // search trigger, the same as the ⌘K / Ctrl+K chord.
 provide(OPEN_PALETTE_KEY, openPalette);
+
+// The tray's "Jump to site…" item opens the palette where there is no tray
+// panel (Linux). Non-critical, so a failed `listen` is ignored.
+let unlistenPalette: UnlistenFn | undefined;
+onMounted(async () => {
+  try {
+    unlistenPalette = await listen("open-palette", () => openPalette());
+  } catch {
+    unlistenPalette = undefined;
+  }
+});
+onUnmounted(() => unlistenPalette?.());
 
 // Only two views work without a live daemon: Overview (owns its own
 // daemon-down hero + start affordance) and Settings/General (can start/install
@@ -33,7 +48,9 @@ const showPanel = computed(
 );
 
 // Mirror the blocked route's own header on the daemon-down screen.
-const pageTitle = computed(() => String(route.meta.title ?? "Yerd"));
+const pageTitle = computed(() =>
+  typeof route.meta.title === "string" ? t(route.meta.title) : "Yerd",
+);
 </script>
 
 <template>

@@ -13,12 +13,39 @@ vi.mock("@tauri-apps/api/path", () => ({
 import {
   addDomain,
   addRouteRule,
+  addSiteProcess,
   bucketStats,
   createBucket,
+  createDbSnapshot,
+  deleteDbSnapshot,
+  importDatabase,
+  listDbSnapshots,
+  restoreDbSnapshot,
+  setDbSnapshotKeep,
   dropBucket,
   listBuckets,
   s3Credentials,
   applyProjectConfig,
+  applyMigration,
+  migrationCandidates,
+  migrationPlan,
+  migrationPreview,
+  getSiteProcessDefaults,
+  laravelRustStatus,
+  setLaravelRustServer,
+  laravelGoStatus,
+  setLaravelGoServer,
+  listSiteProcesses,
+  removeSiteProcess,
+  setSiteProcessDefaults,
+  setSiteProcessSettings,
+  phpLogs,
+  runTinker,
+  siteProcessLogs,
+  startSiteProcesses,
+  stopSiteProcesses,
+  restartSiteProcess,
+  updateSiteProcess,
   exportProjectConfig,
   projectConfigDraft,
   suggestSiteName,
@@ -29,7 +56,15 @@ import {
   deleteMails,
   getMail,
   homeDirectory,
+  clearInsights,
+  dismissInsightsIssue,
+  getInsightsRequest,
+  insightsOverview,
+  insightsStatus,
   IpcError,
+  listInsightsRequests,
+  setInsightsEnabled,
+  setInsightsThresholds,
   installNodeStreamed,
   installNodeWithProgress,
   listMails,
@@ -57,6 +92,14 @@ import {
   setSiteFavourite,
   setSymlinkProtection,
   setMcpEnabled,
+  openAdminer,
+  setWebToolDomain,
+  setLanEnabled,
+  listLanSites,
+  openSiteOnLan,
+  closeSiteOnLan,
+  mintRemoteSetupCode,
+  qrSvg,
   setXdebug,
   getNetworkSettings,
   setNetworkSettings,
@@ -176,6 +219,63 @@ describe("client → command mapping", () => {
     invokeMock.mockResolvedValue({ type: "ok" });
     await setMcpEnabled(true);
     expect(invokeMock).toHaveBeenCalledWith("set_mcp_enabled", { enabled: true });
+  });
+
+  it("openAdminer sends the service and database and returns the URL", async () => {
+    invokeMock.mockResolvedValue({ type: "adminer_url", url: "http://adminer.test/?yerd_login_token=t" });
+    await expect(openAdminer("mysql", "app")).resolves.toBe("http://adminer.test/?yerd_login_token=t");
+    expect(invokeMock).toHaveBeenCalledWith("open_adminer", { service: "mysql", database: "app" });
+    invokeMock.mockResolvedValue({ type: "ok" });
+    await expect(openAdminer("postgres", null)).rejects.toBeInstanceOf(IpcError);
+    expect(invokeMock).toHaveBeenLastCalledWith("open_adminer", { service: "postgres", database: null });
+  });
+
+  it("setWebToolDomain sends the tool and domain", async () => {
+    invokeMock.mockResolvedValue({ type: "ok" });
+    await setWebToolDomain("adminer", "db.test");
+    expect(invokeMock).toHaveBeenCalledWith("set_web_tool_domain", { tool: "adminer", domain: "db.test" });
+  });
+
+  it("LAN calls map to their commands and unwrap the replies", async () => {
+    invokeMock.mockResolvedValue({ type: "ok" });
+    await setLanEnabled(true);
+    expect(invokeMock).toHaveBeenCalledWith("set_lan_enabled", { enabled: true });
+
+    const site = { site: "shop", port: 7400, url: "http://10.0.0.2:7400", listening: true };
+    invokeMock.mockResolvedValue({ type: "lan_sites", active: true, running: true, sites: [site] });
+    await expect(listLanSites()).resolves.toEqual({ active: true, running: true, sites: [site] });
+    expect(invokeMock).toHaveBeenCalledWith("list_lan_sites", undefined);
+
+    invokeMock.mockResolvedValue({ type: "lan_site", site });
+    await expect(openSiteOnLan("shop")).resolves.toEqual(site);
+    expect(invokeMock).toHaveBeenCalledWith("set_site_lan", { site: "shop", open: true });
+
+    invokeMock.mockResolvedValue({ type: "ok" });
+    await closeSiteOnLan("shop");
+    expect(invokeMock).toHaveBeenCalledWith("set_site_lan", { site: "shop", open: false });
+
+    invokeMock.mockResolvedValue({
+      type: "remote_setup",
+      code: "c",
+      url: "http://10.0.0.2:1057/remote-setup?code=c",
+      script_sha256: "ab",
+      expires_in_secs: 600,
+    });
+    await expect(mintRemoteSetupCode()).resolves.toEqual({
+      code: "c",
+      url: "http://10.0.0.2:1057/remote-setup?code=c",
+      script_sha256: "ab",
+      expires_in_secs: 600,
+    });
+
+    invokeMock.mockResolvedValue("<svg/>");
+    await expect(qrSvg("http://x")).resolves.toBe("<svg/>");
+    expect(invokeMock).toHaveBeenCalledWith("qr_svg", { text: "http://x" });
+  });
+
+  it("openSiteOnLan rejects an unexpected reply", async () => {
+    invokeMock.mockResolvedValue({ type: "ok" });
+    await expect(openSiteOnLan("shop")).rejects.toThrow(/unexpected/);
   });
 
   it("network settings calls send camelCase args and unwrap the reply", async () => {
@@ -426,10 +526,47 @@ describe("project file commands", () => {
     contents: 'name = "acme"\n',
   };
 
+  const noProcesses = { processes: [], processes_digest: null, processes_trusted: false };
+
   it("projectConfigDraft sends the path and unwraps the reply", async () => {
     invokeMock.mockResolvedValue({ type: "project_config", ...config });
-    await expect(projectConfigDraft("/code/acme")).resolves.toEqual(config);
+    await expect(projectConfigDraft("/code/acme")).resolves.toEqual({ ...config, ...noProcesses });
     expect(invokeMock).toHaveBeenCalledWith("project_config_draft", { path: "/code/acme" });
+  });
+
+  it("projectConfigDraft copies the file's processes and trust", async () => {
+    const processes = [
+      {
+        name: "vite",
+        command: "npm run dev",
+        kind: "daemon",
+        mode: "on_request",
+        readiness: { tcp: 5173 },
+        stop_signal: "term",
+      },
+    ];
+    invokeMock.mockResolvedValue({
+      type: "project_config",
+      ...config,
+      processes,
+      processes_digest: "sha256:abc",
+      processes_trusted: true,
+    });
+    await expect(projectConfigDraft("/code/acme")).resolves.toEqual({
+      ...config,
+      processes,
+      processes_digest: "sha256:abc",
+      processes_trusted: true,
+    });
+  });
+
+  it("applyProjectConfig passes the confirmed digest", async () => {
+    invokeMock.mockResolvedValue({ type: "job_started", job_id: "j9" });
+    await applyProjectConfig("/code/acme", "sha256:abc");
+    expect(invokeMock).toHaveBeenCalledWith("apply_project_config", {
+      path: "/code/acme",
+      trustProcesses: "sha256:abc",
+    });
   });
 
   it("suggestSiteName sends the folder name and returns the reply", async () => {
@@ -441,12 +578,78 @@ describe("project file commands", () => {
   it("applyProjectConfig returns the job id", async () => {
     invokeMock.mockResolvedValue({ type: "job_started", job_id: "j9" });
     await expect(applyProjectConfig("/code/acme")).resolves.toBe("j9");
-    expect(invokeMock).toHaveBeenCalledWith("apply_project_config", { path: "/code/acme" });
+    expect(invokeMock.mock.calls[0]).toEqual(["apply_project_config", { path: "/code/acme" }]);
+  });
+
+  it("applyProjectConfig passes imported contents", async () => {
+    invokeMock.mockResolvedValue({ type: "job_started", job_id: "j9" });
+    await applyProjectConfig("/code/acme", undefined, 'php = "8.3"\n');
+    expect(invokeMock).toHaveBeenCalledWith("apply_project_config", {
+      path: "/code/acme",
+      contents: 'php = "8.3"\n',
+    });
+  });
+
+  it("migrationPreview sends the path and tool and fills the process keys", async () => {
+    invokeMock.mockResolvedValue({
+      type: "migration_preview",
+      file: "/code/acme/.yerd.toml",
+      project_file_exists: false,
+      site: null,
+      detected: ["herd", "lerd"],
+      tool: "lerd",
+      contents: 'php = "8.2"\n',
+      unmapped: [],
+    });
+    await expect(migrationPreview("/code/acme", "lerd")).resolves.toMatchObject({
+      tool: "lerd",
+      contents: 'php = "8.2"\n',
+      processes: [],
+      processes_digest: null,
+      processes_trusted: false,
+    });
+    expect(invokeMock).toHaveBeenCalledWith("migration_preview", {
+      path: "/code/acme",
+      tool: "lerd",
+    });
+    await migrationPreview("/code/acme");
+    expect(invokeMock).toHaveBeenLastCalledWith("migration_preview", { path: "/code/acme" });
+  });
+
+  it("migrationCandidates sends the root only when given", async () => {
+    invokeMock.mockResolvedValue({
+      type: "migration_candidates",
+      candidates: [{ site: "acme", path: "/code/acme", tools: ["herd"] }],
+      bulk_available: ["herd"],
+    });
+    await expect(migrationCandidates()).resolves.toEqual({
+      candidates: [{ site: "acme", path: "/code/acme", tools: ["herd"] }],
+      bulk_available: ["herd"],
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("migration_candidates", {});
+    await migrationCandidates("/code");
+    expect(invokeMock).toHaveBeenLastCalledWith("migration_candidates", { root: "/code" });
+  });
+
+  it("migrationPlan unwraps the plan", async () => {
+    const plan = { tool: "flock", source_found: true, parked: [], sites: [], proxies: [] };
+    invokeMock.mockResolvedValue({ type: "migration_plan", plan });
+    await expect(migrationPlan("flock")).resolves.toEqual(plan);
+    expect(invokeMock).toHaveBeenCalledWith("migration_plan", { tool: "flock" });
+  });
+
+  it("applyMigration sends the trust map and returns the job id", async () => {
+    invokeMock.mockResolvedValue({ type: "job_started", job_id: "j3" });
+    await expect(applyMigration("lerd", { "/code/acme": "sha256:aa" })).resolves.toBe("j3");
+    expect(invokeMock).toHaveBeenCalledWith("apply_migration", {
+      tool: "lerd",
+      trustProcesses: { "/code/acme": "sha256:aa" },
+    });
   });
 
   it("exportProjectConfig sends the site name", async () => {
     invokeMock.mockResolvedValue({ type: "project_config", ...config });
-    await expect(exportProjectConfig("acme")).resolves.toEqual(config);
+    await expect(exportProjectConfig("acme")).resolves.toEqual({ ...config, ...noProcesses });
     expect(invokeMock).toHaveBeenCalledWith("export_project_config", { site: "acme" });
   });
 
@@ -463,6 +666,206 @@ describe("project file commands", () => {
   });
 });
 
+describe("site process commands", () => {
+  const spec = {
+    name: "vite",
+    command: "npm run dev",
+    kind: "daemon" as const,
+    mode: "on_request" as const,
+    readiness: { tcp: 5173 },
+    stop_signal: "term" as const,
+  };
+  const defaults = {
+    idle_minutes: 15,
+    hold_secs: 30,
+    failure_cooldown_secs: 10,
+    run_timeout_secs: 600,
+    alive_secs: 3,
+    stop_grace_secs: 10,
+    wake_on_shared: true,
+    log_max_mb: 10,
+  };
+
+  it("listSiteProcesses unwraps the sites", async () => {
+    const entry = {
+      site: "acme",
+      idle_timeout_minutes: 15,
+      wake_on_shared: true,
+      phase: "cold",
+      processes: [],
+    };
+    invokeMock.mockResolvedValue({ type: "site_processes", sites: [entry] });
+    await expect(listSiteProcesses()).resolves.toEqual([entry]);
+    expect(invokeMock).toHaveBeenCalledWith("list_site_processes", undefined);
+  });
+
+  it("start and stop send the site and an optional name", async () => {
+    invokeMock.mockResolvedValue({ type: "ok" });
+    await startSiteProcesses("acme");
+    await startSiteProcesses("acme", "vite");
+    await stopSiteProcesses("acme");
+    await stopSiteProcesses("acme", "vite");
+    expect(invokeMock.mock.calls).toEqual([
+      ["start_site_processes", { site: "acme", name: null }],
+      ["start_site_processes", { site: "acme", name: "vite" }],
+      ["stop_site_processes", { site: "acme", name: null }],
+      ["stop_site_processes", { site: "acme", name: "vite" }],
+    ]);
+  });
+
+  it("restart sends the site and process name", async () => {
+    invokeMock.mockResolvedValue({ type: "ok" });
+    await restartSiteProcess("acme", "horizon");
+    expect(invokeMock).toHaveBeenCalledWith("restart_site_process", { site: "acme", name: "horizon" });
+  });
+
+  it("start surfaces process_start_failed", async () => {
+    invokeMock.mockResolvedValue({ type: "error", code: "process_start_failed", message: "vite exited" });
+    await expect(startSiteProcesses("acme")).rejects.toMatchObject({ code: "process_start_failed" });
+  });
+
+  it("phpLogs unwraps the lines", async () => {
+    invokeMock.mockResolvedValue({ type: "php_logs", lines: ["NOTICE: ready"] });
+    await expect(phpLogs("8.4", 500)).resolves.toEqual(["NOTICE: ready"]);
+    expect(invokeMock).toHaveBeenCalledWith("php_logs", { version: "8.4", lines: 500 });
+  });
+
+  it("runTinker sends the site and code and returns the job id", async () => {
+    invokeMock.mockResolvedValue({ type: "job_started", job_id: "job-7" });
+    await expect(runTinker("acme", "User::count()")).resolves.toBe("job-7");
+    expect(invokeMock).toHaveBeenCalledWith("run_tinker", { site: "acme", code: "User::count()" });
+  });
+
+  it("runTinker rejects a reply that is not a job", async () => {
+    invokeMock.mockResolvedValue({ type: "ok" });
+    await expect(runTinker("acme", "1")).rejects.toThrow("run_tinker");
+  });
+
+  it("siteProcessLogs unwraps the lines", async () => {
+    invokeMock.mockResolvedValue({ type: "site_process_logs", lines: ["a", "b"] });
+    await expect(siteProcessLogs("acme", "vite", 200)).resolves.toEqual(["a", "b"]);
+    expect(invokeMock).toHaveBeenCalledWith("site_process_logs", { site: "acme", name: "vite", lines: 200 });
+  });
+
+  it("add, update and remove send the definition", async () => {
+    invokeMock.mockResolvedValue({ type: "ok" });
+    await addSiteProcess("acme", spec);
+    await updateSiteProcess("acme", "vite", { ...spec, name: "web" });
+    await removeSiteProcess("acme", "web");
+    expect(invokeMock.mock.calls).toEqual([
+      ["add_site_process", { site: "acme", process: spec }],
+      ["update_site_process", { site: "acme", name: "vite", process: { ...spec, name: "web" } }],
+      ["remove_site_process", { site: "acme", name: "web" }],
+    ]);
+  });
+
+  it("setSiteProcessSettings sends values and reset flags", async () => {
+    invokeMock.mockResolvedValue({ type: "ok" });
+    await setSiteProcessSettings("acme", { idleTimeoutMinutes: 5 });
+    await setSiteProcessSettings("acme", { resetWakeOnShared: true });
+    expect(invokeMock.mock.calls).toEqual([
+      [
+        "set_site_process_settings",
+        {
+          site: "acme",
+          idleTimeoutMinutes: 5,
+          wakeOnShared: null,
+          resetIdleTimeout: false,
+          resetWakeOnShared: false,
+        },
+      ],
+      [
+        "set_site_process_settings",
+        {
+          site: "acme",
+          idleTimeoutMinutes: null,
+          wakeOnShared: null,
+          resetIdleTimeout: false,
+          resetWakeOnShared: true,
+        },
+      ],
+    ]);
+  });
+
+  it("getSiteProcessDefaults unwraps defaults and built-ins", async () => {
+    invokeMock.mockResolvedValue({ type: "site_process_defaults", defaults, built_in: defaults });
+    await expect(getSiteProcessDefaults()).resolves.toEqual({ defaults, built_in: defaults });
+    expect(invokeMock).toHaveBeenCalledWith("get_site_process_defaults", undefined);
+  });
+
+  it("setSiteProcessDefaults sends the patch and the reset list", async () => {
+    invokeMock.mockResolvedValue({ type: "site_process_defaults", defaults, built_in: defaults });
+    await setSiteProcessDefaults({ idle_minutes: 20, wake_on_shared: false, log_max_mb: 25 }, ["hold_secs"]);
+    expect(invokeMock).toHaveBeenCalledWith("set_site_process_defaults", {
+      idleMinutes: 20,
+      holdSecs: null,
+      failureCooldownSecs: null,
+      runTimeoutSecs: null,
+      aliveSecs: null,
+      stopGraceSecs: null,
+      wakeOnShared: false,
+      logMaxMb: 25,
+      reset: ["hold_secs"],
+    });
+  });
+
+  it("setSiteProcessDefaults rejects an unexpected reply", async () => {
+    invokeMock.mockResolvedValue({ type: "ok" });
+    await expect(setSiteProcessDefaults({})).rejects.toBeInstanceOf(IpcError);
+  });
+});
+
+describe("laravel rust", () => {
+  it("setLaravelRustServer sends the site and the flag", async () => {
+    invokeMock.mockResolvedValue({ type: "ok" });
+    await setLaravelRustServer("app", true);
+    expect(invokeMock).toHaveBeenCalledWith("set_laravel_rust_server", { site: "app", enabled: true });
+  });
+
+  it("laravelRustStatus unwraps the status", async () => {
+    const status = {
+      site: "app",
+      port: 8100,
+      managed: false,
+      manual_command: "SERVER_HOST=127.0.0.1 SERVER_PORT=8100 npm run dev",
+    };
+    invokeMock.mockResolvedValue({ type: "laravel_rust_status", status });
+    await expect(laravelRustStatus("app")).resolves.toEqual(status);
+    expect(invokeMock).toHaveBeenCalledWith("laravel_rust_status", { site: "app" });
+  });
+
+  it("laravelRustStatus rejects an unexpected reply", async () => {
+    invokeMock.mockResolvedValue({ type: "ok" });
+    await expect(laravelRustStatus("app")).rejects.toBeInstanceOf(IpcError);
+  });
+});
+
+describe("laravel go", () => {
+  it("setLaravelGoServer sends the site and the flag", async () => {
+    invokeMock.mockResolvedValue({ type: "ok" });
+    await setLaravelGoServer("shop", false);
+    expect(invokeMock).toHaveBeenCalledWith("set_laravel_go_server", { site: "shop", enabled: false });
+  });
+
+  it("laravelGoStatus unwraps the status", async () => {
+    const status = {
+      site: "shop",
+      port: 8101,
+      managed: true,
+      manual_command: "SERVER_HOST=127.0.0.1 SERVER_PORT=8101 npm run dev",
+      go_problem: "Go isn't installed.",
+    };
+    invokeMock.mockResolvedValue({ type: "laravel_go_status", status });
+    await expect(laravelGoStatus("shop")).resolves.toEqual(status);
+    expect(invokeMock).toHaveBeenCalledWith("laravel_go_status", { site: "shop" });
+  });
+
+  it("laravelGoStatus rejects an unexpected reply", async () => {
+    invokeMock.mockResolvedValue({ type: "laravel_rust_status", status: {} });
+    await expect(laravelGoStatus("shop")).rejects.toBeInstanceOf(IpcError);
+  });
+});
+
 describe("error handling", () => {
   it("converts a daemon Response::Error into an IpcError with its code", async () => {
     invokeMock.mockResolvedValue({
@@ -476,6 +879,77 @@ describe("error handling", () => {
     });
   });
 
+});
+
+describe("insights commands", () => {
+  const thresholds = {
+    n_plus_one_min: 5,
+    duplicate_min: 2,
+    slow_query_ms: 100,
+    large_read_rows: 1000,
+    max_queries: 50,
+  };
+
+  it("insightsStatus returns the status variant", async () => {
+    const r = { type: "insights_status", sites: ["blog"], thresholds, capture_enabled: true, open_issues: 2 };
+    invokeMock.mockResolvedValue(r);
+    await expect(insightsStatus()).resolves.toEqual(r);
+    expect(invokeMock).toHaveBeenCalledWith("insights_status", undefined);
+  });
+
+  it("insightsOverview unwraps the overview", async () => {
+    const overview = { range: "1h", kpis: { requests: 3 } };
+    invokeMock.mockResolvedValue({ type: "insights_overview", overview });
+    await expect(insightsOverview("blog", "1h")).resolves.toBe(overview);
+    expect(invokeMock).toHaveBeenCalledWith("insights_overview", { site: "blog", range: "1h" });
+  });
+
+  it("listInsightsRequests sends a null query when blank", async () => {
+    invokeMock.mockResolvedValue({ type: "insights_requests", requests: [] });
+    await expect(listInsightsRequests("blog", "5m", "slowest", 10, "  ")).resolves.toEqual([]);
+    expect(invokeMock).toHaveBeenCalledWith("list_insights_requests", {
+      site: "blog",
+      range: "5m",
+      query: null,
+      sort: "slowest",
+      limit: 10,
+    });
+  });
+
+  it("listInsightsRequests trims a query", async () => {
+    invokeMock.mockResolvedValue({ type: "insights_requests", requests: [] });
+    await listInsightsRequests("blog", "24h", "recent", 100, " orders ");
+    expect(invokeMock).toHaveBeenCalledWith(
+      "list_insights_requests",
+      expect.objectContaining({ query: "orders", range: "24h", sort: "recent" }),
+    );
+  });
+
+  it("getInsightsRequest passes the id and start time", async () => {
+    const request = { summary: { id: "ab" }, events: [], issues: [] };
+    invokeMock.mockResolvedValue({ type: "insights_request", request });
+    await expect(getInsightsRequest("blog", "ab", 17)).resolves.toBe(request);
+    expect(invokeMock).toHaveBeenCalledWith("get_insights_request", { site: "blog", requestId: "ab", tsMs: 17 });
+  });
+
+  it("getInsightsRequest rejects an unexpected variant", async () => {
+    invokeMock.mockResolvedValue({ type: "ok" });
+    await expect(getInsightsRequest("blog", "ab", 1)).rejects.toBeInstanceOf(IpcError);
+  });
+
+  it("mutations map onto their commands", async () => {
+    invokeMock.mockResolvedValue({ type: "ok" });
+    await setInsightsEnabled("blog", true);
+    await setInsightsThresholds(thresholds);
+    await dismissInsightsIssue("blog", "00000000000000ff", true);
+    await clearInsights("blog");
+    expect(invokeMock.mock.calls).toEqual([
+      ["set_insights_enabled", { site: "blog", enabled: true }],
+      ["set_insights_thresholds", { thresholds }],
+      ["dismiss_insights_issue", { site: "blog", key: "00000000000000ff", dismissed: true }],
+      ["clear_insights", { site: "blog" }],
+    ]);
+  });
 });
 
 describe("node commands", () => {
@@ -709,6 +1183,76 @@ describe("S3 bucket commands", () => {
   it("dropBucket rejects an unexpected response type", async () => {
     invokeMock.mockResolvedValue({ type: "ok" });
     await expect(dropBucket("media")).rejects.toBeInstanceOf(IpcError);
+  });
+});
+
+describe("database snapshot commands", () => {
+  it("createDbSnapshot sends the optional name and returns the job id", async () => {
+    invokeMock.mockResolvedValue({ type: "job_started", job_id: "j1" });
+    await expect(createDbSnapshot("mysql", "app", "before")).resolves.toBe("j1");
+    expect(invokeMock).toHaveBeenCalledWith("create_db_snapshot", {
+      service: "mysql",
+      name: "app",
+      snapshotName: "before",
+    });
+  });
+
+  it("createDbSnapshot sends null for an unnamed snapshot", async () => {
+    invokeMock.mockResolvedValue({ type: "job_started", job_id: "j2" });
+    await expect(createDbSnapshot("mysql", "app")).resolves.toBe("j2");
+    expect(invokeMock).toHaveBeenCalledWith("create_db_snapshot", {
+      service: "mysql",
+      name: "app",
+      snapshotName: null,
+    });
+  });
+
+  it("createDbSnapshot rejects a reply that is not a job", async () => {
+    invokeMock.mockResolvedValue({ type: "ok" });
+    await expect(createDbSnapshot("mysql", "app")).rejects.toBeInstanceOf(IpcError);
+  });
+
+  it("listDbSnapshots returns the snapshots and keep-count", async () => {
+    const snapshots = [{ id: "20261209T143005000Z", created_at: 1_796_826_605, size_bytes: 1024 }];
+    invokeMock.mockResolvedValue({ type: "db_snapshots", snapshots, keep: 10 });
+    await expect(listDbSnapshots("postgres", "app")).resolves.toEqual({ snapshots, keep: 10 });
+    expect(invokeMock).toHaveBeenCalledWith("list_db_snapshots", { service: "postgres", name: "app" });
+  });
+
+  it("restoreDbSnapshot sends the id and returns the job id", async () => {
+    invokeMock.mockResolvedValue({ type: "job_started", job_id: "j3" });
+    await expect(restoreDbSnapshot("mysql", "app", "20261209T143005000Z")).resolves.toBe("j3");
+    expect(invokeMock).toHaveBeenCalledWith("restore_db_snapshot", {
+      service: "mysql",
+      name: "app",
+      id: "20261209T143005000Z",
+    });
+  });
+
+  it("deleteDbSnapshot sends the id", async () => {
+    invokeMock.mockResolvedValue({ type: "ok" });
+    await deleteDbSnapshot("mysql", "app", "20261209T143005000Z-before");
+    expect(invokeMock).toHaveBeenCalledWith("delete_db_snapshot", {
+      service: "mysql",
+      name: "app",
+      id: "20261209T143005000Z-before",
+    });
+  });
+
+  it("importDatabase sends the path and returns the job id", async () => {
+    invokeMock.mockResolvedValue({ type: "job_started", job_id: "j4" });
+    await expect(importDatabase("mariadb", "shop", "/tmp/shop.sql.gz")).resolves.toBe("j4");
+    expect(invokeMock).toHaveBeenCalledWith("import_database", {
+      service: "mariadb",
+      name: "shop",
+      path: "/tmp/shop.sql.gz",
+    });
+  });
+
+  it("setDbSnapshotKeep sends the count", async () => {
+    invokeMock.mockResolvedValue({ type: "ok" });
+    await setDbSnapshotKeep(5);
+    expect(invokeMock).toHaveBeenCalledWith("set_db_snapshot_keep", { keep: 5 });
   });
 });
 

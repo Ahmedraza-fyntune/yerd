@@ -28,7 +28,158 @@ Each entry below states what changed, whether the daemon's own migration is a ba
 
 ## Version-by-version
 
-### v34 (current)
+### v43 (current)
+
+**Changed:** `php` is optional on a `[[linked]]` entry. Without it the site follows `[php] default`, like an unpinned parked site. `yerd link` no longer writes it; `yerd use <site> <version>` adds it and `yerd use <site> --default` removes it.
+
+**Migration from v42:** bare version bump. Existing entries keep their `php` and stay pinned.
+
+**To downgrade to v42:** stop the daemon, add `php = "<version>"` to every `[[linked]]` entry without one, and change `version = 43` to `version = 42`.
+
+### v42
+
+**Added:** the optional `[lan_ports]` table: the saved port of each site [open on the LAN](../reference/cli/lan#opening-a-site-on-its-own-port). Linked sites are keyed by name under `[lan_ports.linked]` and parked sites by document root under `[lan_ports.parked]`, the same split `[laravel_rust]` uses. The table is omitted while no site is open. Ports come from `7400-7599`; validation rejects a port below 1024, a port used twice, a port another setting claims (web, fallback, DNS, `lan_setup_port`, `mail.port`, `dumps.port`, a service's explicit `port`, Laravel Rust or Laravel Go) and a linked name with no `[[linked]]` entry.
+
+```toml
+version = 42
+
+[lan_ports.linked]
+shop = 7400
+
+[lan_ports.parked]
+"/Users/me/Sites/blog" = 7401
+```
+
+**Migration from v41:** bare version bump - the table reads as empty when absent.
+
+**To downgrade to v41:** stop the daemon, delete the `[lan_ports.linked]` and `[lan_ports.parked]` tables with their entries, and change `version = 42` to `version = 41` (a v41 daemon rejects the unknown table under `deny_unknown_fields`). The sites stop being served on their own ports; LAN mode itself (`lan_enabled`) is unchanged.
+
+### v41
+
+**Added:** the optional `[web_tools]` table, holding the domain of each web tool the daemon serves itself. Today the only one is [Adminer](../guide/tooling#adminer): `[web_tools.adminer]` with a single `domain` key, stored as a sub-part below the TLD (`"db"` means `db.test`). It is omitted while Adminer is on its default `adminer` domain, and a wildcard is rejected at load (`WebToolWildcardDomain`).
+
+```toml
+version = 41
+
+[web_tools.adminer]
+domain = "db"
+```
+
+**Migration from v40:** bare version bump - the table reads as empty (Adminer on `adminer.test`) when absent.
+
+**To downgrade to v40:** stop the daemon, delete the `[web_tools]` / `[web_tools.adminer]` table and its `domain = …` line, and change `version = 41` to `version = 40` (a v40 daemon rejects the unknown table under `deny_unknown_fields`). An older build doesn't know Adminer: it leaves `{data}/tools/adminer/` and `{data}/web-tools/adminer/` on disk unused, and you can delete both folders by hand.
+
+### v40
+
+**Added:** the optional top-level `db_snapshot_keep` scalar: how many unnamed [database snapshots](../reference/cli/db) to keep per database (pruning runs after each new snapshot; named snapshots are never pruned). It is omitted until set with `yerd db snapshot keep <count>` or from the desktop app, and absent means the default of 10. Validation rejects `0`.
+
+```toml
+version = 40
+db_snapshot_keep = 5
+```
+
+**Migration from v39:** bare version bump - the key reads as unset (keep 10) when absent.
+
+**To downgrade to v39:** stop the daemon, delete the `db_snapshot_keep = …` line and change `version = 40` to `version = 39` (a v39 daemon rejects the unknown key under `deny_unknown_fields`). Snapshot files under the data directory's `snapshots/` folder are plain `.sql.gz` files: an older build ignores them, and they still restore by hand with `gunzip -c <file> | mysql <db>` (or `psql`).
+
+### v39
+
+**Added:** the optional top-level `language` scalar: the interface language the daemon, the `yerd` CLI and the desktop app render in (`"en"`, `"fr"`, `"es"`, `"nl"`, `"de"` or `"zh"`; `"nl"`, `"de"` and `"zh"` were added later without a schema bump, so a build that predates one of them refuses to start on that `language` value until you change it to a language it ships or delete the line). It stays absent until the daemon seeds it from a supported OS locale, so a file from a daemon that has never started, or whose OS locale is unsupported or `C`/`POSIX`, carries no `language` key.
+
+```toml
+version = 39
+language = "fr"
+```
+
+**Migration from v38:** inserts `language = "en"` when the key is absent, so an upgraded install reads as English and existing users switch with `yerd language` or Settings. The daemon does not rewrite the file at startup for this, so the value is saved to `yerd.toml` with the next config change. An install with no `yerd.toml` whose CA already exists predates translations too, so the daemon pins it to `en` at startup. Any other install with no `language` key seeds it from the OS locale, including a fresh install whose first start found an unsupported locale. The daemon now always writes `yerd.toml` on its first start, before it creates the CA, so a fresh install is never mistaken for an old one.
+
+**To downgrade to v38:** stop the daemon, delete the `language = "…"` line and change `version = 39` to `version = 38` (a v38 daemon rejects the unknown key under `deny_unknown_fields`). No other data changes; an older build is English-only.
+
+**Downgrading to a build with fewer languages:** the daemon rejects an unknown language code. Before downgrading, change `language = "zh"` (or any other unsupported code) to `language = "en"` or delete the line. Adding a language leaves the schema version unchanged.
+
+### v38
+
+**Added:** the optional `[laravel_go]` table: the loopback port of each [Laravel Go](../guide/laravel-go) site, shaped exactly like `[laravel_rust]` (`[laravel_go.linked]` by site name, `[laravel_go.parked]` by byte-exact document root). Validation rejects a port of `0`, a linked key that names no `[[linked]]` site, and a port used twice anywhere across `[laravel_rust]` and `[laravel_go]`. The table is omitted while it is empty.
+
+```toml
+[laravel_go.linked]
+api = 8102
+
+[laravel_go.parked]
+"/Users/you/Sites/shop" = 8103
+```
+
+**Migration from v37:** bare version bump - the table defaults to empty when absent, so a v37 file needs no other change.
+
+**To downgrade to v37:** change `version = 38` to `version = 37` and delete the `[laravel_go]` table with its sub-tables (a v37 daemon rejects the unknown table under `deny_unknown_fields`). The sites' ports are lost; a v37 build serves those folders as plain PHP sites. Any `laravel-go` process left in `[site_processes]` is a valid v37 definition and keeps working as an ordinary process, or remove it with `yerd processes remove <site> laravel-go`.
+
+### v37
+
+**Added:** the optional `[laravel_rust]` table: the loopback port of each [Laravel Rust](../guide/laravel-rust) site, keyed like `[site_processes]` (`[laravel_rust.linked]` by site name, `[laravel_rust.parked]` by byte-exact document root). Validation rejects a port of `0`, a port used twice across both maps, and a linked key that names no `[[linked]]` site. The table is omitted while it is empty.
+
+```toml
+[laravel_rust.linked]
+my-app = 8100
+
+[laravel_rust.parked]
+"/Users/you/Sites/shop" = 8101
+```
+
+**Migration from v36:** bare version bump - the table defaults to empty when absent, so a v36 file needs no other change.
+
+**To downgrade to v36:** change `version = 37` to `version = 36` and delete the `[laravel_rust]` table with its sub-tables (a v36 daemon rejects the unknown table under `deny_unknown_fields`). The sites' ports are lost; a v36 build serves those folders as plain PHP sites. Any `laravel-rust` process left in `[site_processes]` is a valid v36 definition and keeps working as an ordinary process, or remove it with `yerd processes remove <site> laravel-rust`.
+
+### v36
+
+**Added:** two optional tables for on-demand site processes. `[site_processes]` holds per-site process definitions, keyed like `[route_rules]`: `[site_processes.linked.<name>]` by site name and `[site_processes.parked."<docroot>"]` by byte-exact document root. Each entry may override the global `idle_timeout` (minutes) and `wake_on_shared`, may carry the `project_trust` digest of a confirmed `.yerd.toml` `[[processes]]` block, and lists its processes as an array of tables in start order. `[site_process_defaults]` holds the global defaults (`idle_minutes`, `hold_secs`, `failure_cooldown_secs`, `run_timeout_secs`, `alive_secs`, `stop_grace_secs`, `wake_on_shared`, and `log_max_mb`, the size in MiB at which a process log is rotated to `<name>.log.1`); a key left out uses the built-in value. Defaults are omitted on write, so an entry with nothing set, and a defaults table with only built-in values, are never written.
+
+```toml
+[site_processes.linked.app]
+idle_timeout = 30
+
+[[site_processes.linked.app.processes]]
+name = "migrate"
+command = "php artisan migrate --force"
+kind = "run"
+
+[[site_processes.linked.app.processes]]
+name = "vite"
+command = "npm run dev"
+ready = { tcp = 5173 }
+
+[site_process_defaults]
+hold_secs = 60
+```
+
+Yerd writes a readiness check as a `[site_processes.linked.app.processes.ready]` sub-table; the inline form above is equivalent and also accepted.
+
+**Migration from v35:** bare version bump - both tables default when absent, so a v35 file needs no other change.
+
+**To downgrade to v35:** change `version = 36` to `version = 35` and delete the `[site_processes]` table with all its sub-tables, and the `[site_process_defaults]` table (a v35 daemon rejects the unknown tables under `deny_unknown_fields`). The process definitions and the custom defaults are lost.
+
+### v35
+
+**Added:** the optional `[insights]` table - the sites with [Insights](../guide/laravel-dumps) recording on (`sites`, lowercased names) and the issue-detection thresholds (`[insights.thresholds]`: `n_plus_one_min`, `duplicate_min`, `slow_query_ms`, `large_read_rows`, `max_queries`). Every key defaults when absent, the whole table is omitted while no site records and the thresholds are the defaults, and `[insights.thresholds]` is omitted while every value is the default. Validation rejects a threshold of `0` and a `duplicate_min` below `2`.
+
+**Changed:** `[dumps] enabled` is now the global extension-capture switch and **defaults to `true`** (it was `false`). A v35 file with no `[dumps]` table, or a `[dumps]` table with no `enabled` key, therefore has capture on, and a default config still omits `[dumps]` entirely. Which sites are actually recorded is chosen per site in `[insights] sites`.
+
+```toml
+[insights]
+sites = ["blog"]
+
+[insights.thresholds]
+n_plus_one_min = 5
+duplicate_min = 2
+slow_query_ms = 250
+large_read_rows = 1000
+max_queries = 50
+```
+
+**Migration from v34:** structural but small - the migration sets `[dumps] enabled = true`, creating the `[dumps]` table when absent and leaving its other keys alone. An older explicit `enabled = false` meant "no dumps anywhere", which v35 expresses by leaving every Insights site off, so it is overridden once on upgrade. `[insights]` defaults to empty, so nothing else changes.
+
+**To downgrade to v34:** change `version = 35` to `version = 34` and delete the `[insights]` table and its `[insights.thresholds]` sub-table (a v34 daemon rejects the unknown table under `deny_unknown_fields`). If you want the old Laravel Dumps antenna on under v34, make sure `[dumps]` contains `enabled = true`, since v34 defaults an absent key to `false`. The recorded Insights data under the state directory's `insights/` folder is ignored by older builds and can be deleted.
+
+### v34
 
 **Added:** the optional `[added]` table - when each site was added to Yerd, as Unix seconds, for the desktop app's **Recently added** list. `[added.linked]` is keyed by site name and `[added.parked]` by byte-exact document root (like `[domains.parked]`), so renaming a parked folder never carries a time across to a different site. A value of `0` means the site was already there before Yerd recorded added times: it is kept so the site is never stamped later, but reported as undated. `baseline_pending` lists the parked roots whose existing sites the migration asked to record as undated. The table is omitted when empty, so a fresh config never writes it.
 

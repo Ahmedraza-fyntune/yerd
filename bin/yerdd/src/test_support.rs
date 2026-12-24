@@ -9,7 +9,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::sync::{Mutex, RwLock};
@@ -32,6 +32,69 @@ impl yerd_php::CommandRunner for NoFfiRunner {
             stdout: "[PHP Modules]\nCore\n".to_owned(),
             stderr: String::new(),
         })
+    }
+}
+
+/// A fixed, login-only `/bin/sh` for site processes, so tests never resolve
+/// the real user's shell.
+pub fn test_shell() -> crate::site_processes::spawn::LaunchShell {
+    crate::site_processes::spawn::LaunchShell {
+        path: "/bin/sh".to_owned(),
+        interactive: false,
+    }
+}
+
+/// A [`yerd_platform::FakeProcessTable`] whose chosen groups survive even a
+/// forced signal, for cleanup paths that cannot finish.
+pub struct UnkillableTable {
+    fake: yerd_platform::FakeProcessTable,
+    unkillable: std::sync::Mutex<std::collections::HashSet<u32>>,
+}
+
+impl UnkillableTable {
+    /// Wrap `fake` with no unkillable groups.
+    pub fn wrap(fake: yerd_platform::FakeProcessTable) -> Self {
+        Self {
+            fake,
+            unkillable: std::sync::Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    /// Make the group `pgid` survive every signal (`true`), or let it follow
+    /// the fake again (`false`).
+    pub fn set_unkillable(&self, pgid: u32, unkillable: bool) {
+        let mut set = self.unkillable.lock().unwrap();
+        if unkillable {
+            set.insert(pgid);
+        } else {
+            set.remove(&pgid);
+        }
+    }
+}
+
+impl std::ops::Deref for UnkillableTable {
+    type Target = yerd_platform::FakeProcessTable;
+
+    fn deref(&self) -> &Self::Target {
+        &self.fake
+    }
+}
+
+impl yerd_platform::ProcessTable for UnkillableTable {
+    fn command_line(&self, pid: u32) -> Option<String> {
+        self.fake.command_line(pid)
+    }
+
+    fn signal_group(&self, pid: u32, force: bool) {
+        self.fake.signal_group(pid, force);
+    }
+
+    fn is_alive(&self, pid: u32) -> bool {
+        self.fake.is_alive(pid)
+    }
+
+    fn group_alive(&self, pgid: u32) -> bool {
+        self.unkillable.lock().unwrap().contains(&pgid) || self.fake.group_alive(pgid)
     }
 }
 
@@ -75,6 +138,31 @@ pub fn dirs_in(tmp: &Path) -> PlatformDirs {
     }
 }
 
+/// Seed `id`'s config, log and init-SQL files plus a `data/ibdata1` the way
+/// macOS lays them out (`state` is `data`, so they share the service root
+/// with the version dirs). Returns the `ibdata1` path.
+pub fn seed_macos_service_files(dirs: &PlatformDirs, id: &str) -> PathBuf {
+    let mac = PlatformDirs {
+        state: dirs.data.clone(),
+        ..dirs.clone()
+    };
+    let files = [
+        yerd_services::version::config_path(&mac, id),
+        yerd_services::version::log_path(&mac, id),
+        yerd_services::version::init_file_path(&mac, id),
+    ];
+    for file in files {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+    }
+    let ibdata = yerd_services::version::service_root(&mac, id)
+        .join("data")
+        .join("ibdata1");
+    std::fs::create_dir_all(ibdata.parent().unwrap()).unwrap();
+    std::fs::write(&ibdata, b"rows").unwrap();
+    ibdata
+}
+
 /// Lay down a fake bundled PHP-FPM binary so `discover_bundled` reports
 /// `version` as installed.
 pub fn fake_php(dirs: &PlatformDirs, version: &str) {
@@ -95,19 +183,13 @@ pub fn fake_php(dirs: &PlatformDirs, version: &str) {
 /// field is `pub` within the crate - rather than this function growing an
 /// ever-longer parameter list for every caller's one differing field.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn state_in(tmp: &Path) -> DaemonState {
     let dirs = dirs_in(tmp);
     let router = SiteRouter::new(RouterConfig::with_tld(Tld::new("test").unwrap()));
     let ca_path = dirs.data.join("ca.cert.pem");
-    let php_manager = Arc::new(Mutex::new(yerd_php::PhpManager::new(
-        yerd_php::TokioProcessSpawner,
-        yerd_php::SystemClock,
-        yerd_php::io::FastCgiProbe,
-        dirs.clone(),
-        yerd_platform::ActivePortBinder::new(),
-        std::process::id(),
-        std::collections::BTreeMap::new(),
-    )));
+    let insights_root = crate::insights::Insights::store_root(&dirs.state);
+    let php_manager = php_manager_in(&dirs);
     DaemonState {
         config: Mutex::new(yerd_config::Config::default()),
         router: Arc::new(RwLock::new(router)),
@@ -121,6 +203,11 @@ pub fn state_in(tmp: &Path) -> DaemonState {
         node_updates: RwLock::new(std::collections::BTreeMap::new()),
         node_update_count: std::sync::atomic::AtomicU32::new(0),
         tool_updates: RwLock::new(std::collections::BTreeMap::new()),
+        tool_update_ids: RwLock::new(std::collections::BTreeSet::new()),
+        service_releases: RwLock::new(std::collections::BTreeMap::new()),
+        service_update_lock: tokio::sync::Mutex::new(()),
+        tools_checked_at: std::sync::atomic::AtomicU64::new(0),
+        tool_generation: std::sync::atomic::AtomicU64::new(0),
         release_notes_cache: RwLock::new(None),
         contributors_cache: RwLock::new(None),
         yerd_update: RwLock::new(Vec::new()),
@@ -141,6 +228,7 @@ pub fn state_in(tmp: &Path) -> DaemonState {
         },
         redirect_https_port: Arc::new(std::sync::atomic::AtomicU16::new(8443)),
         symlink_protection: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        language: yerd_i18n::LanguageCell::default(),
         web_unbound: None,
         dns_unbound: None,
         boot_id: 1,
@@ -150,6 +238,14 @@ pub fn state_in(tmp: &Path) -> DaemonState {
         detect_cache: Arc::new(crate::detect_cache::DetectCache::new()),
         ffi_cache: Arc::new(crate::ffi_cache::FfiCache::new(Arc::new(NoFfiRunner))),
         libvips_probe: Arc::new(yerd_platform::FakeLibvipsProbe { found: None }),
+        import_fs: Arc::new(yerd_platform::FakeImportFs::default()),
+        resolver: Arc::new(yerd_platform::FakeResolverInstaller {
+            installed: std::collections::BTreeSet::from(["test".to_owned()]),
+            lookup: Some(vec![std::net::IpAddr::from([127, 0, 0, 1])]),
+            ..yerd_platform::FakeResolverInstaller::default()
+        }),
+        dns_pending_tld: yerd_dns::PendingTld::default(),
+        tld_lookup_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         network: crate::network::NetworkRuntime::new(
             Arc::new(yerd_platform::FakeSystemProxySource::default()),
             false,
@@ -159,8 +255,14 @@ pub fn state_in(tmp: &Path) -> DaemonState {
         watch_dirty: tokio::sync::Notify::new(),
         config_unsaved: std::sync::atomic::AtomicBool::new(false),
         dumps: Arc::new(crate::dump_server::DumpStore::new()),
+        insights: Arc::new(crate::insights::Insights::new(
+            yerd_insights::Store::new(insights_root),
+            1,
+            &yerd_config::Config::default(),
+        )),
         shim_reconcile: Mutex::new(()),
         tunnel_manager: Arc::new(Mutex::new(crate::tunnel::new_manager())),
+        site_processes: Arc::new(crate::site_processes::new_registry(test_shell())),
         cloudflared_resolution: RwLock::new(None),
         tunnel_origin_port: None,
         tunnel_routes: Arc::new(RwLock::new(std::collections::HashMap::new())),
@@ -174,6 +276,7 @@ pub fn state_in(tmp: &Path) -> DaemonState {
         php_mutate: Mutex::new(()),
         php_settings_mutate: Mutex::new(()),
         jobs: crate::jobs::JobRegistry::default(),
+        db_ops: crate::db_admin::DbOpLocks::default(),
         reserved_names: Mutex::new(std::collections::HashSet::new()),
         project_file_mutate: Mutex::new(()),
         url_sync: Mutex::new(()),
@@ -183,13 +286,28 @@ pub fn state_in(tmp: &Path) -> DaemonState {
         wordpress_sites: Arc::new(RwLock::new(std::collections::HashMap::new())),
         laravel_sites: Arc::new(RwLock::new(std::collections::HashMap::new())),
         framework_sites: Arc::new(RwLock::new(std::collections::HashMap::new())),
+        app_ports: Arc::new(RwLock::new(std::collections::HashMap::new())),
         favourite_sites: RwLock::new(std::collections::BTreeSet::new()),
         site_added: RwLock::new(yerd_config::AddedSection::default()),
         lan_ip: None,
+        lan_mode: false,
         lan_setup_bound: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         remote_setup_code: tokio::sync::Mutex::new(None),
         lan_setup_script_sha256: tokio::sync::Mutex::new(None),
+        lan_listeners: crate::lan_sites::LanListeners::default(),
     }
+}
+
+fn php_manager_in(dirs: &PlatformDirs) -> Arc<Mutex<crate::backend_resolver::DaemonPhpManager>> {
+    Arc::new(Mutex::new(yerd_php::PhpManager::new(
+        yerd_php::TokioProcessSpawner,
+        yerd_php::SystemClock,
+        yerd_php::io::FastCgiProbe,
+        dirs.clone(),
+        yerd_platform::ActivePortBinder::new(),
+        std::process::id(),
+        std::collections::BTreeMap::new(),
+    )))
 }
 
 /// A `php.json` body plus its detached minisign signature and the public key it

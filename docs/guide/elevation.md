@@ -59,7 +59,7 @@ helper under an OS prompt, and once a row is configured a **Revert** button
 reverts it.
 :::
 
-<ThemedImage light="/images/doctor-permissions-light.png" dark="/images/doctor-permissions-dark.png" alt="The Doctor page's System permissions: the local CA and .test resolver not yet granted, with Fix and Fix all" />
+<ThemedImage light="/images/doctor-permissions-light.webp" dark="/images/doctor-permissions-dark.webp" alt="The Doctor page's System permissions: the local CA and .test resolver not yet granted, with Fix and Fix all" />
 
 Reverse any of it with `unelevate`, using the same targets:
 
@@ -70,7 +70,7 @@ sudo yerd unelevate resolver  # restore the prior resolver (macOS) / remove the 
 ```
 
 ::: tip Unelevate restores your previous resolver
-On macOS, if `elevate resolver` replaced a pre-existing `/etc/resolver/<tld>` (a Valet/Herd leftover), it saved a backup. `unelevate resolver` **restores that backup** - returning DNS to its pre-Yerd state - and then clears the saved backups; with no backup it just removes Yerd's file. On Linux it removes all Yerd-owned systemd-resolved and NetworkManager snippets. `unelevate ports` is reversible on macOS only (see [Ports](#ports)).
+On macOS, if `elevate resolver` replaced a pre-existing `/etc/resolver/<tld>` (a Valet/Herd leftover), it saved a backup. `unelevate resolver` **restores that backup** - returning DNS to its pre-Yerd state - and then clears the saved backups; with no backup it just removes Yerd's file. On Linux it removes the TLD's systemd-resolved and NetworkManager snippets, keeping the shared NetworkManager switch while another Yerd TLD still uses it. `unelevate ports` is reversible on macOS only (see [Ports](#ports)).
 :::
 
 ::: tip Removing yerd entirely
@@ -140,20 +140,20 @@ The platforms diverge most here.
   The capability lives on the binary file, so replacing that file (a package upgrade) clears it. The Linux packages re-apply it on every upgrade (the `.deb`'s post-install and the Arch package's `.install` scriptlet); other install methods need `sudo yerd elevate ports` again after upgrading. That includes a [headless install](./headless): `yerd update --yes` swaps in a new `yerdd` without root, so the daemon drops back to `8080`/`8443` until you re-run `sudo ~/.yerd/bin/yerd elevate ports` (the updater prints the command). If `/home` is mounted `nosuid`, the kernel ignores the capability altogether; see the headless page. There's no clean reverse, so `sudo yerd unelevate ports` only prints the manual command (`sudo setcap -r <path-to-yerdd>`).
   :::
 
-- **macOS:** no `setcap`. The helper installs two root-owned LaunchDaemons in `/Library/LaunchDaemons`, `dev.yerd.ports.http` and `dev.yerd.ports.https`, whose sockets make **launchd** listen on `127.0.0.1:80` and `127.0.0.1:443`. On the first connection launchd starts `yerd-forward` (a tiny forwarder shipped in `Yerd.app/Contents/MacOS/` next to `yerd-helper`) **as your user, never root**, and hands it the listening socket. The forwarder relays each connection to the rootless ports the daemon already bound (`8080`/`8443` by default). The daemon keeps its high ports; the forwarder carries the privileged ones. launchd loads the jobs at boot, so the setup survives a reboot. It's live immediately (no restart) and fully reversible via `sudo yerd unelevate ports`. The daemon also polls for the redirect every few seconds, so a secure site's `http://` → `https://` redirect drops the `:8443`-style port from the URL shortly after you elevate (and brings it back if you `unelevate`) - no restart needed for that either.
+- **macOS:** no `setcap`. The helper installs two root-owned LaunchDaemons in `/Library/LaunchDaemons`, `dev.yerd.forward.http` and `dev.yerd.forward.https`, whose sockets make **launchd** listen on `127.0.0.1:80` and `127.0.0.1:443`. On the first connection launchd starts `yerd-forward` (a tiny forwarder shipped in `Yerd.app/Contents/MacOS/` next to `yerd-helper`) **as your user, never root**, and hands it the listening socket. The forwarder relays each connection to the rootless ports the daemon already bound (`8080`/`8443` by default). The daemon keeps its high ports; the forwarder carries the privileged ones. launchd loads the jobs at boot, so the setup survives a reboot. It's live immediately (no restart) and fully reversible via `sudo yerd unelevate ports`. The daemon also polls for the redirect every few seconds, so a secure site's `http://` → `https://` redirect drops the `:8443`-style port from the URL shortly after you elevate (and brings it back if you `unelevate`) - no restart needed for that either.
 
   After installing, `elevate ports` checks that port 80 actually reaches Yerd. If it doesn't, it prints `installed, but port 80 isn't reaching Yerd yet`: another web server (Apache, nginx, Valet) is probably holding 80/443. Stop it, re-run `sudo yerd elevate ports`, and see `yerd doctor`.
 
   ::: warning Things that stop the macOS forwarder
   - Run `sudo yerd elevate ports` with `sudo` from your own account, not a root login: the forwarder runs as the user who invoked `sudo`.
-  - If you turn off "Yerd" in System Settings ▸ General ▸ Login Items ▸ Allow in the Background, the jobs may not load.
+  - The forwarder jobs are listed as "Yerd" in System Settings ▸ General ▸ Login Items ▸ Allow in the Background. If you turn that off, the jobs may not load. (Forwarders installed by Yerd 2.1.1 or earlier may show under a developer name until you re-run `sudo yerd elevate ports`, and `sudo yerd elevate lan` if you use LAN access.)
   - If you move or delete `Yerd.app`, the jobs point at a missing forwarder: requests to 80/443 hang instead of failing, and `yerd doctor` reports that the redirect is installed but not reaching Yerd. Re-run `sudo yerd elevate ports` from the app's new location.
   :::
 
   ::: info Upgrading from a pf-based Yerd
   Older Yerd versions used a `pf` redirect (anchors `dev.yerd` and `dev.yerd.lan`, plus `dev.yerd.pf.plist` / `dev.yerd.lan.pf.plist` boot jobs). That could break when OrbStack, Docker, or Internet Sharing reloaded pf, and enabling pf broke iCloud Private Relay. Yerd no longer uses pf. After upgrading, re-run `sudo yerd elevate ports` once (and `sudo yerd elevate lan` if you used [LAN access](../reference/cli/lan)). Until you do, `yerd doctor` (and the app's diagnostics) shows a `LegacyPortRedirect` warning.
 
-  Every macOS `elevate` / `unelevate` (ports or lan) and `sudo yerd uninstall` first removes all the old pf state in one go: the old boot jobs, Yerd's lines in `/etc/pf.conf`, the loaded anchors (this restores Private Relay without a reboot), and the anchor files. Yerd never turns pf off with `pfctl -d`; it only releases the enable references taken through `pfctl`, and only when the remaining pf state is just Apple's defaults (so nothing else, such as a VPN kill switch or Internet Sharing, is relying on pf). Otherwise it prints `pf may stay enabled until the next reboot`. `sudo pfctl -s info` may still show pf as enabled afterwards because macOS enables it for its own use (a reference held by `pfd`); that's normal and doesn't affect Yerd.
+  Every macOS `elevate` / `unelevate` (ports or lan) and `sudo yerd uninstall` also removes all the old pf state in one go (`elevate` does this only once the new forwarders are running, so a failed `elevate` leaves it in place until a later run succeeds): the old boot jobs, Yerd's lines in `/etc/pf.conf`, the loaded anchors (this restores Private Relay without a reboot), and the anchor files. Yerd never turns pf off with `pfctl -d`; it only releases the enable references taken through `pfctl`, and only when the remaining pf state is just Apple's defaults (so nothing else, such as a VPN kill switch or Internet Sharing, is relying on pf). Otherwise it prints `pf may stay enabled until the next reboot`. `sudo pfctl -s info` may still show pf as enabled afterwards because macOS enables it for its own use (a reference held by `pfd`); that's normal and doesn't affect Yerd.
 
   Because that cleanup removes both old redirects, running only one of the two commands prints a reminder to run the other: `elevate ports` reminds you to run `sudo yerd elevate lan`, and `elevate lan` reminds you to run `sudo yerd elevate ports`. The desktop app's **Fix** button shows no such message, so if you used LAN access, run `sudo yerd elevate lan` from a terminal after fixing ports in the app.
   :::
@@ -161,6 +161,12 @@ The platforms diverge most here.
   To remove the forwarder by hand (for example before downgrading to a pf-based Yerd):
 
   ```sh
+  sudo launchctl bootout system/dev.yerd.forward.http
+  sudo launchctl bootout system/dev.yerd.forward.https
+  sudo launchctl bootout system/dev.yerd.lan.forward.http
+  sudo launchctl bootout system/dev.yerd.lan.forward.https
+  sudo rm -f /Library/LaunchDaemons/dev.yerd.forward.http.plist /Library/LaunchDaemons/dev.yerd.forward.https.plist \
+    /Library/LaunchDaemons/dev.yerd.lan.forward.http.plist /Library/LaunchDaemons/dev.yerd.lan.forward.https.plist
   sudo launchctl bootout system/dev.yerd.ports.http
   sudo launchctl bootout system/dev.yerd.ports.https
   sudo launchctl bootout system/dev.yerd.lan.ports.http
@@ -168,6 +174,36 @@ The platforms diverge most here.
   sudo rm -f /Library/LaunchDaemons/dev.yerd.ports.http.plist /Library/LaunchDaemons/dev.yerd.ports.https.plist \
     /Library/LaunchDaemons/dev.yerd.lan.ports.http.plist /Library/LaunchDaemons/dev.yerd.lan.ports.https.plist
   ```
+
+## Declarative systems (NixOS)
+
+Some Linux systems generate `/etc` from a configuration and keep programs in a read-only store, so `yerd-helper` has nowhere to write. On such a system, let the configuration provide the same three things:
+
+| Target | What the system provides |
+|---|---|
+| `trust` | Yerd's CA certificate (`ca.cert.pem` in the [data directory](./daemon#where-the-daemon-keeps-its-files)) in the system root bundle. Only counts when none of the [anchor directories](#trust) exists. |
+| `resolver` | A [`systemd.dns-delegate`](https://www.freedesktop.org/software/systemd/man/latest/systemd.dns-delegate.html) file, `/etc/systemd/dns-delegate.d/yerd-<tld>.dns-delegate`, that sends `~<tld>` to Yerd's DNS address. |
+| `ports` | The sysctl `net.ipv4.ip_unprivileged_port_start` set to `80` or lower. |
+
+Yerd detects each one. `yerd status` and `yerd doctor` then report it as set up, and `sudo yerd elevate` prints `already provided by the system configuration` for it instead of running the helper. `elevate trust` still updates your browsers.
+
+On NixOS, the settings are:
+
+```nix
+{
+  security.pki.certificateFiles = [ ./yerd-ca.cert.pem ];
+  services.resolved = {
+    enable = true;
+    dnsDelegates.yerd-test.Delegate = {
+      DNS = "127.0.0.1:1053";
+      Domains = [ "~test" ];
+    };
+  };
+  boot.kernel.sysctl."net.ipv4.ip_unprivileged_port_start" = 80;
+}
+```
+
+`unelevate` can't undo settings that come from the system configuration. Remove them there. See [The Daemon](./daemon#a-unit-from-the-system-configuration) for the matching systemd unit.
 
 ## The rootless fallback
 
@@ -187,7 +223,7 @@ If you have no admin rights to route `.test`, those names won't resolve anywhere
 Run [`yerd doctor`](./diagnostics) to see which ports are live and what to do.
 
 ::: warning If even the fallback can't bind
-Rare, but possible if something else already holds the rootless ports too: the daemon comes up with no web listener at all. `yerd status` reports "not serving" for both ports, and `yerd doctor` raises a hard `WebPortsUnbound` failure. In this state `sudo yerd elevate ports` **refuses** on macOS - the port forwarder needs a live bound port to point at, and there isn't one. Free a port, or change the fallback pair in Settings (Yerd ▸ General), then restart the daemon before elevating. See [Diagnostics](./diagnostics).
+Rare, but possible if something else already holds the rootless ports too: the daemon comes up with no web listener at all. `yerd status` reports "not serving" for both ports, and `yerd doctor` raises a hard `WebPortsUnbound` failure. In this state `sudo yerd elevate ports` **refuses** on macOS - the port forwarder needs a live bound port to point at, and there isn't one. Free a port, or change the fallback pair in Settings ▸ Application ports, then restart the daemon before elevating. See [Diagnostics](./diagnostics).
 :::
 
 ::: info macOS port status
@@ -248,6 +284,7 @@ See [`bin/yerd/src/elevate.rs`](https://github.com/forjedio/yerd/blob/main/bin/y
 Outcomes:
 
 - **`ok`** - succeeded (operations are idempotent, so re-running is safe).
+- **`already provided by the system configuration`** - there was nothing to install (see [Declarative systems](#declarative-systems-nixos)).
 - **`skipped (unsupported on this host)`** - the target doesn't apply here (e.g. `resolver` on Linux without a positively detected supported manager). The run continues.
 - **`failed: ...`** - a real error; that target's exit status is reported and the command exits non-zero, but the other targets still run.
 

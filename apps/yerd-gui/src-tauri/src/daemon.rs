@@ -11,6 +11,11 @@
 //! app (Tauri `externalBin`) - there is no runtime download.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use yerd_core::Language;
+use yerd_i18n::tr;
 
 use crate::error::GuiError;
 
@@ -289,6 +294,46 @@ pub async fn stop_daemon() -> Result<(), GuiError> {
     stop().await
 }
 
+/// Set by the self-update just before it exits the app, so the quit-time stop
+/// leaves the daemon alone for the applier and the relaunched GUI.
+static SELF_UPDATE_EXIT: AtomicBool = AtomicBool::new(false);
+
+/// Mark the coming app exit as the self-update relaunch rather than a user quit.
+pub(crate) fn mark_self_update_exit() {
+    SELF_UPDATE_EXIT.store(true, Ordering::SeqCst);
+}
+
+/// Whether the quit-time hook should stop the daemon.
+fn should_stop_on_exit(stop_on_quit: bool, self_update: bool) -> bool {
+    stop_on_quit && !self_update
+}
+
+/// Upper bound on the quit-time stop, so a stalled service manager can't hold
+/// the quit forever.
+const QUIT_STOP_BUDGET: Duration = Duration::from_secs(6);
+
+/// Stop the daemon on an explicit quit when the user turned on "Stop the daemon
+/// when the Yerd app quits", unless this exit is the self-update relaunch.
+///
+/// Runs synchronously on the main thread from `RunEvent::Exit`, before the
+/// process exits: macOS `terminate:` (app-menu Quit, Cmd+Q, Dock Quit) exits as
+/// soon as the hook returns, so there is no later point to do it. The stop is
+/// bounded by [`QUIT_STOP_BUDGET`] because `launchctl`/`systemctl` run without a
+/// time limit; work still pending on the blocking pool dies with the process.
+/// Closing the window only hides it and never exits the app, so it never gets
+/// here.
+pub(crate) fn stop_on_exit() {
+    if !should_stop_on_exit(
+        crate::autostart::stop_daemon_on_quit(),
+        SELF_UPDATE_EXIT.load(Ordering::SeqCst),
+    ) {
+        return;
+    }
+    let _ = tauri::async_runtime::block_on(async {
+        tokio::time::timeout(QUIT_STOP_BUDGET, stop()).await
+    });
+}
+
 /// The running daemon's pid via a `status` IPC, or `None` if unreachable.
 async fn running_pid() -> Option<u32> {
     match crate::ipc::exchange_timeout(
@@ -481,6 +526,7 @@ fn build_diagnostics(
         .unwrap_or_default();
 
     let hints = compute_hints(
+        crate::language::get(),
         pending_approval,
         translocated,
         yerdd_path.is_none(),
@@ -574,8 +620,10 @@ pub(crate) fn tail_lines(path: &std::path::Path, n: usize) -> Vec<String> {
     lines[start..].iter().map(|s| (*s).to_owned()).collect()
 }
 
-/// Map the gathered signals to one actionable plain-English line each.
+/// Map the gathered signals to one actionable line each, in `lang`.
+#[allow(clippy::too_many_arguments)]
 fn compute_hints(
+    lang: Language,
     pending_approval: bool,
     translocated: bool,
     yerdd_missing: bool,
@@ -586,20 +634,13 @@ fn compute_hints(
 ) -> Vec<String> {
     let mut hints = Vec::new();
     if pending_approval {
-        hints.push(
-            "Approve Yerd under System Settings → Login Items; it'll connect automatically."
-                .to_owned(),
-        );
+        hints.push(tr!(lang, "desktop-hint-pending-approval"));
     }
     if translocated {
-        hints.push(
-            "Yerd is running from a temporary location. Move Yerd.app to your Applications \
-             folder, then try again."
-                .to_owned(),
-        );
+        hints.push(tr!(lang, "desktop-hint-translocated"));
     }
     if yerdd_missing {
-        hints.push("The bundled daemon (yerdd) wasn't found — reinstall Yerd.".to_owned());
+        hints.push(tr!(lang, "desktop-hint-yerdd-missing"));
     }
     let logs = log_tail
         .iter()
@@ -608,48 +649,66 @@ fn compute_hints(
         .collect::<Vec<_>>()
         .join("\n");
     if logs.contains("dns_port") {
-        hints.push(
-            "Another service is holding the DNS port. Change `dns_port` in yerd.toml or stop \
-             the conflicting resolver."
-                .to_owned(),
-        );
+        hints.push(tr!(lang, "desktop-hint-dns-port"));
     }
     if logs.contains("already running") {
-        hints.push("Another Yerd daemon is already running.".to_owned());
+        hints.push(tr!(lang, "desktop-hint-already-running"));
     }
     if logs.contains("incompatible with supported version") {
-        hints.push(
-            "The background daemon is running an older version of Yerd and can't read the \
-             current config — it may not have finished upgrading. Re-register it (toggle the \
-             daemon login item off then on in Settings) or remove any old Yerd.app copies."
-                .to_owned(),
-        );
+        hints.push(tr!(lang, "desktop-hint-older-daemon"));
     }
     if service_manager == "detached spawn" {
-        hints.push(
-            "systemd --user wasn't detected in this session, so the daemon was started \
-             detached and won't run at login."
-                .to_owned(),
-        );
+        hints.push(tr!(lang, "desktop-hint-detached-spawn"));
     }
     if let Some(err) = start_error {
-        hints.push(format!("Start error: {err}"));
+        hints.push(tr!(lang, "desktop-hint-start-error", error = err));
     }
     hints
 }
 
 #[cfg(test)]
 mod tests {
-    use super::compute_hints;
+    use yerd_core::Language;
+
+    use super::{compute_hints, should_stop_on_exit};
 
     #[test]
-    fn version_skew_log_yields_reregister_hint() {
-        let log = vec![
+    fn should_stop_on_exit_cases() {
+        let cases = [
+            (false, false, false),
+            (false, true, false),
+            (true, false, true),
+            (true, true, false),
+        ];
+        for (stop_on_quit, self_update, expected) in cases {
+            assert_eq!(
+                should_stop_on_exit(stop_on_quit, self_update),
+                expected,
+                "stop_on_quit={stop_on_quit} self_update={self_update}"
+            );
+        }
+    }
+
+    fn skew_log() -> Vec<String> {
+        vec![
             "ERROR yerdd: yerdd exiting with error error=config: config schema version 7 is \
              incompatible with supported version 6"
                 .to_owned(),
-        ];
-        let hints = compute_hints(false, false, false, None, "launchd", &log, &[]);
+        ]
+    }
+
+    #[test]
+    fn version_skew_log_yields_reregister_hint() {
+        let hints = compute_hints(
+            Language::En,
+            false,
+            false,
+            false,
+            None,
+            "launchd",
+            &skew_log(),
+            &[],
+        );
         assert!(
             hints.iter().any(|h| h.contains("older version of Yerd")),
             "expected a re-register hint, got {hints:?}"
@@ -658,7 +717,45 @@ mod tests {
 
     #[test]
     fn no_version_skew_hint_when_logs_clean() {
-        let hints = compute_hints(false, false, false, None, "launchd", &[], &[]);
+        let hints = compute_hints(Language::En, false, false, false, None, "launchd", &[], &[]);
         assert!(!hints.iter().any(|h| h.contains("older version of Yerd")));
+    }
+
+    #[test]
+    fn hints_render_in_the_app_language() {
+        let cases = [
+            (Language::En, "older version of Yerd", "Start error: boom"),
+            (
+                Language::Fr,
+                "ancienne version de Yerd",
+                "Erreur de démarrage : boom",
+            ),
+            (
+                Language::Es,
+                "versión anterior de Yerd",
+                "Error al iniciar: boom",
+            ),
+            (Language::Nl, "oudere versie van Yerd", "Startfout: boom"),
+            (Language::De, "älteren Yerd-Version", "Startfehler: boom"),
+            (Language::Zh, "旧版 Yerd", "启动出错：boom"),
+        ];
+        for (lang, skew, start) in cases {
+            let hints = compute_hints(
+                lang,
+                true,
+                true,
+                true,
+                Some("boom"),
+                "detached spawn",
+                &skew_log(),
+                &[],
+            );
+            assert_eq!(hints.len(), 6, "{lang:?}: {hints:?}");
+            assert!(
+                hints.iter().any(|h| h.contains(skew)),
+                "{lang:?}: {hints:?}"
+            );
+            assert_eq!(hints.last().map(String::as_str), Some(start), "{lang:?}");
+        }
     }
 }

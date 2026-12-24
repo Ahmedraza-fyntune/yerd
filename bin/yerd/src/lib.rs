@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adminer_cmd;
 pub mod apply;
 pub mod cli;
 #[cfg(unix)]
@@ -23,14 +24,19 @@ pub mod elevate;
 pub mod error;
 #[cfg(unix)]
 pub mod exec_cmd;
+pub mod i18n;
 pub mod init_cmd;
+mod lan_cmd;
 #[cfg(unix)]
 pub mod laravel_shim;
 pub mod map;
 pub mod mcp_cmd;
+pub mod migrate_cmd;
 #[cfg(unix)]
 pub mod node_cmd;
 pub mod path_cmd;
+pub mod processes_cmd;
+mod qr;
 pub mod secret;
 #[cfg(unix)]
 pub mod service_client_shim;
@@ -38,6 +44,7 @@ pub mod service_client_shim;
 pub mod shim;
 #[cfg(unix)]
 pub mod site_scope;
+pub mod tinker_cmd;
 #[cfg(unix)]
 pub mod tool_shim;
 pub mod transport;
@@ -55,82 +62,146 @@ use cli::{Cli, Command};
 /// render the response. Returns the process exit code:
 /// `0` success, `1` daemon error response, `2` usage error, `69` daemon
 /// unreachable, `74` other transport/IO failure.
-#[allow(clippy::too_many_lines)]
 pub async fn run(cli: Cli) -> ExitCode {
-    match &cli.command {
-        Command::Elevate { target } => return elevate::run_elevate(*target, false).await,
-        Command::Unelevate { target } => return elevate::run_elevate(*target, true).await,
-        Command::Path { action } => return path_cmd::run(*action),
-        Command::Daemon { action } => return daemon_cmd::run(*action),
-        Command::Mcp => return mcp_cmd::run().await,
-        Command::Init => return init_cmd::run(cli.json).await,
+    if let Some(code) = run_local_or_streamed(&cli).await {
+        return code;
+    }
+    if let Some(noun) = map::db_job_noun(&cli.command) {
+        return run_db_job(&cli.command, cli.json, &noun).await;
+    }
+    run_single_exchange(&cli).await
+}
+
+/// The commands handled without a single request/response exchange: local
+/// commands, streamed jobs, and multi-request flows. `None` for every other
+/// command.
+#[allow(clippy::too_many_lines)]
+async fn run_local_or_streamed(cli: &Cli) -> Option<ExitCode> {
+    let code = match &cli.command {
+        Command::Elevate { target } => elevate::run_elevate(*target, false).await,
+        Command::Unelevate { target } => {
+            elevate::run_elevate(target.map(crate::cli::ElevateTarget::from), true).await
+        }
+        Command::Tld { action } => elevate::run_tld_change(action).await,
+        Command::Path { action } => path_cmd::run(*action),
+        Command::Daemon { action } => daemon_cmd::run(*action),
+        Command::Mcp => mcp_cmd::run().await,
+        Command::Init => init_cmd::run(cli.json).await,
+        Command::Migrate { tool, yes } => migrate_cmd::run(*tool, *yes, cli.json).await,
+        Command::Tinker { site, execute } => {
+            tinker_cmd::run(site.as_deref(), execute, cli.json).await
+        }
+        Command::LaravelRust {
+            action:
+                crate::cli::LaravelRustAction::New {
+                    name,
+                    path,
+                    database,
+                    secure,
+                },
+        } => {
+            run_laravel_app_new(
+                name,
+                path.as_deref(),
+                cli.json,
+                map::laravel_rust_name_error(name),
+                |parent| map::laravel_rust_create_request(name, parent, *database, *secure),
+            )
+            .await
+        }
+        Command::LaravelGo {
+            action:
+                crate::cli::LaravelGoAction::New {
+                    name,
+                    path,
+                    database,
+                    secure,
+                },
+        } => {
+            run_laravel_app_new(
+                name,
+                path.as_deref(),
+                cli.json,
+                map::laravel_go_name_error(name),
+                |parent| map::laravel_go_create_request(name, parent, *database, *secure),
+            )
+            .await
+        }
         #[cfg(unix)]
         Command::Node {
             action: crate::cli::NodeAction::List,
-        } => return node_cmd::list(cli.json),
+        } => node_cmd::list(cli.json),
         #[cfg_attr(not(unix), allow(unused_variables))]
         Command::Coverage { args } => {
             #[cfg(unix)]
             {
-                return cover_shim::run_coverage(args);
+                return Some(cover_shim::run_coverage(args));
             }
             #[cfg(not(unix))]
             {
-                eprintln!("yerd: coverage is only available on macOS and Linux");
-                return ExitCode::from(2);
+                eprintln!(
+                    "yerd: {}",
+                    crate::t!("cli-lib-unix-only", command = "coverage")
+                );
+                return Some(ExitCode::from(2));
             }
         }
         Command::Go { args } => {
-            return run_go(args);
+            return Some(run_go(args));
         }
         #[cfg_attr(not(unix), allow(unused_variables))]
         Command::Exec { site, tool, args } => {
             #[cfg(unix)]
             {
-                return exec_cmd::run_exec(*tool, site.as_deref(), args).await;
+                return Some(exec_cmd::run_exec(*tool, site.as_deref(), args).await);
             }
             #[cfg(not(unix))]
             {
-                eprintln!("yerd: exec is only available on macOS and Linux");
-                return ExitCode::from(2);
+                eprintln!("yerd: {}", crate::t!("cli-lib-unix-only", command = "exec"));
+                return Some(ExitCode::from(2));
             }
         }
         #[cfg_attr(not(unix), allow(unused_variables))]
         Command::Which { tool, site } => {
             #[cfg(unix)]
             {
-                return exec_cmd::run_which(*tool, site.as_deref(), cli.json).await;
+                return Some(exec_cmd::run_which(*tool, site.as_deref(), cli.json).await);
             }
             #[cfg(not(unix))]
             {
-                eprintln!("yerd: which is only available on macOS and Linux");
-                return ExitCode::from(2);
+                eprintln!(
+                    "yerd: {}",
+                    crate::t!("cli-lib-unix-only", command = "which")
+                );
+                return Some(ExitCode::from(2));
             }
         }
         Command::Domain {
             action: crate::cli::DomainAction::List { site },
-        } => return run_domain_list(site.as_deref(), cli.json).await,
+        } => run_domain_list(site.as_deref(), cli.json).await,
         Command::Route {
             action: crate::cli::RouteAction::List { site: Some(site) },
-        } => return run_route_list(site, cli.json).await,
+        } => run_route_list(site, cli.json).await,
         Command::Header {
             action: crate::cli::HeaderAction::List { site: Some(site) },
-        } => return run_header_list(site, cli.json).await,
-        Command::Uninstall { target: None, yes } => return uninstall::run(*yes),
+        } => run_header_list(site, cli.json).await,
+        Command::Processes { action } => processes_cmd::run(action, cli.json).await,
+        Command::Adminer { action } => {
+            adminer_cmd::run(action, cli.json, &yerd_platform::ActiveSystemOpener::new()).await
+        }
+        Command::Uninstall { target: None, yes } => uninstall::run(*yes),
         Command::Install {
             target: crate::cli::InstallTarget::Tool { .. },
-        } if !cli.json => {
-            return match map::to_request(&cli.command) {
-                Ok(req) => stream_install_tool(map::streamed_install(req), cli.json).await,
-                Err(e) => {
-                    eprintln!("yerd: {e}");
-                    ExitCode::from(2)
-                }
-            };
-        }
+        } if !cli.json => match map::to_request(&cli.command) {
+            Ok(req) => stream_install_tool(map::streamed_install(req), cli.json).await,
+            Err(e) => {
+                eprintln!("yerd: {}", e.user_message());
+                ExitCode::from(2)
+            }
+        },
         Command::Tunnel {
             action: crate::cli::TunnelAction::Login,
-        } if !cli.json => return stream_tunnel_job(yerd_ipc::Request::CloudflaredLogin).await,
+        } if !cli.json => stream_tunnel_job(yerd_ipc::Request::CloudflaredLogin).await,
         Command::Tunnel {
             action:
                 crate::cli::TunnelAction::Share {
@@ -138,7 +209,7 @@ pub async fn run(cli: Cli) -> ExitCode {
                     ..
                 },
         } if provider.provider() != yerd_core::tunnel_provider::TunnelProvider::Cloudflare => {
-            return run_provider_share(&cli.command, provider.provider(), cli.json).await;
+            run_provider_share(&cli.command, provider.provider(), cli.json).await
         }
         Command::Update {
             target: None,
@@ -146,125 +217,258 @@ pub async fn run(cli: Cli) -> ExitCode {
             edge,
             stable,
             force,
-        } => return run_self_update_apply(cli.json, *edge, *stable, *force).await,
+        } => run_self_update_apply(cli.json, *edge, *stable, *force).await,
         Command::Lan {
             action: crate::cli::LanAction::Enable,
-        } => return run_lan_toggle(true, cli.json).await,
+        } => run_lan_toggle(true, cli.json).await,
         Command::Lan {
             action: crate::cli::LanAction::Disable,
-        } => return run_lan_toggle(false, cli.json).await,
+        } => run_lan_toggle(false, cli.json).await,
         Command::Lan {
             action: crate::cli::LanAction::Status,
-        } => return run_lan_status(cli.json).await,
-        _ => {}
-    }
-
-    let req = match &cli.command {
-        Command::Link { name_or_path, path } => {
-            resolve_link(name_or_path.as_deref(), path.as_deref())
-        }
-        Command::Tunnel { action } if map::stdin_secret_prompt(action).is_some() => {
-            secret::read_secret_line(map::stdin_secret_prompt(action).unwrap_or_default())
-                .and_then(|token| map::tunnel_secret_request(action, token))
-        }
-        _ => map::to_request(&cli.command)
-            .map(canonicalize_unpark)
-            .and_then(canonicalize_db_paths)
-            .and_then(canonicalize_park_path),
+        } => run_lan_status(cli.json).await,
+        Command::Lan {
+            action: crate::cli::LanAction::Open { site },
+        } => lan_cmd::run_set(site, true, cli.json).await,
+        Command::Lan {
+            action: crate::cli::LanAction::Close { site },
+        } => lan_cmd::run_set(site, false, cli.json).await,
+        Command::Language { language } => run_language(*language, cli.json).await,
+        _ => return None,
     };
-    let req = match req {
+    Some(code)
+}
+
+/// Send the command's single request and render the reply.
+async fn run_single_exchange(cli: &Cli) -> ExitCode {
+    let req = match single_request(&cli.command) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("yerd: {e}");
+            eprintln!("yerd: {}", e.user_message());
             return ExitCode::from(2);
         }
     };
 
+    if let Some(confirmation) = map::confirmation(&cli.command) {
+        if let Err(code) = confirm(&confirmation, false) {
+            return code;
+        }
+    }
+
+    if let Some(id) = map::license_notice_id(&cli.command) {
+        eprintln!("{}", yerd_i18n::tr(i18n::lang(), id, &[]));
+    }
+    let previous_version = previous_service_version(cli).await;
     match transport::exchange(&req).await {
         Ok(resp) => {
-            let r = render_for(&cli.command, &resp, cli.json);
+            let code = render_reply(cli, &resp, previous_version.as_deref());
+            if !cli.json && resp == yerd_ipc::Response::Ok {
+                print_import_hint(&req).await;
+            }
+            code
+        }
+        Err(e) if e.is_daemon_down() && matches!(cli.command, Command::Doctor { .. }) => {
+            let r = map::render(&daemon_down_response(), cli.json);
             if !r.stdout.is_empty() {
                 println!("{}", r.stdout);
             }
-            if !r.stderr.is_empty() {
-                eprintln!("{}", r.stderr);
-            }
-            if !cli.json
-                && r.code == 0
-                && matches!(
-                    &cli.command,
-                    Command::Service {
-                        action: crate::cli::ServiceAction::ChangeVersion { service, .. }
-                    } if service == "meilisearch"
-                )
-            {
-                eprintln!(
-                    "warning: Meilisearch indexes do not transfer between versions; \
-                     rebuild them with Laravel Scout (scout:sync-index-settings and scout:import). \
-                     The previous version's data is retained until uninstall --purge."
-                );
-            }
-            if !cli.json && r.code == 0 {
-                if let Command::Service {
-                    action:
-                        crate::cli::ServiceAction::Set { service, .. }
-                        | crate::cli::ServiceAction::Unset { service, .. },
-                } = &cli.command
-                {
-                    println!("saved - restart to apply: yerd service restart {service}");
-                }
-            }
-            if !cli.json && r.code == 0 && matches!(cli.command, Command::Use { version: None, .. })
-            {
-                print_php_path_hint();
-            }
-            if !cli.json && r.code == 0 {
-                if let Command::Update {
-                    target: None,
-                    yes: false,
-                    edge,
-                    stable,
-                    ..
-                } = &cli.command
-                {
-                    if *edge || *stable {
-                        let ch = if *edge { "edge" } else { "stable" };
-                        println!(
-                            "\nyerd: showing the {ch} channel; your saved preference is \
-                             unchanged - add --yes to switch"
-                        );
-                    }
-                }
-            }
-            if r.code == 0
-                && matches!(
-                    cli.command,
-                    Command::Install {
-                        target: crate::cli::InstallTarget::Tool { .. }
-                    }
-                )
-            {
-                path_cmd::ensure_installed_after_tool(cli.json);
-            }
             ExitCode::from(r.code)
         }
-        Err(e) if e.is_daemon_down() => {
-            if matches!(cli.command, Command::Doctor { .. }) {
-                let resp = daemon_down_response();
-                let r = map::render(&resp, cli.json);
-                if !r.stdout.is_empty() {
-                    println!("{}", r.stdout);
-                }
-                return ExitCode::from(r.code);
-            }
-            eprintln!("yerd: {e}");
-            ExitCode::from(69)
+        Err(e) => transport_failure(&e),
+    }
+}
+
+/// After a successful link or park, point at settings another tool left in
+/// the folder.
+async fn print_import_hint(req: &yerd_ipc::Request) {
+    match req {
+        yerd_ipc::Request::Link { path, .. } => migrate_cmd::print_link_hint(path).await,
+        yerd_ipc::Request::Park { path } => migrate_cmd::print_park_hint(path).await,
+        _ => {}
+    }
+}
+
+fn single_request(command: &Command) -> Result<yerd_ipc::Request, ClientError> {
+    match command {
+        Command::Link { name_or_path, path } => {
+            resolve_link(name_or_path.as_deref(), path.as_deref())
         }
-        Err(e) => {
-            eprintln!("yerd: {e}");
+        Command::Tunnel { action } if map::stdin_secret_prompt(action).is_some() => {
+            secret::read_secret_line(&map::stdin_secret_prompt(action).unwrap_or_default())
+                .and_then(|token| map::tunnel_secret_request(action, token))
+        }
+        _ => map::to_request(command)
+            .map(canonicalize_unpark)
+            .and_then(absolutise_db_paths)
+            .and_then(canonicalize_park_path),
+    }
+}
+
+/// The service's current version before a `yerd service change-version`, for
+/// the follow-up note; `None` for every other command.
+async fn previous_service_version(cli: &Cli) -> Option<String> {
+    match &cli.command {
+        Command::Service {
+            action: crate::cli::ServiceAction::ChangeVersion { service, .. },
+        } if !cli.json && map::change_version_needs_previous(service) => {
+            transport::exchange(&yerd_ipc::Request::ListServices)
+                .await
+                .ok()
+                .and_then(|resp| map::current_service_version(&resp, service))
+        }
+        _ => None,
+    }
+}
+
+fn render_reply(cli: &Cli, resp: &yerd_ipc::Response, previous_version: Option<&str>) -> ExitCode {
+    let r = render_for(&cli.command, resp, cli.json);
+    print_rendered(&r);
+    if !cli.json && r.code == 0 {
+        print_success_notes(&cli.command, previous_version);
+    }
+    if r.code == 0
+        && matches!(
+            &cli.command,
+            Command::Install {
+                target: crate::cli::InstallTarget::Tool { id, .. }
+            } if tool_updates_path_block(id)
+        )
+    {
+        path_cmd::ensure_installed_after_tool(cli.json);
+    }
+    ExitCode::from(r.code)
+}
+
+/// The human-mode follow-up lines some commands print after a successful reply.
+fn print_success_notes(command: &Command, previous_version: Option<&str>) {
+    match command {
+        Command::Service {
+            action: crate::cli::ServiceAction::ChangeVersion { service, version },
+        } => {
+            if let Some(note) = map::change_version_note(service, previous_version, version) {
+                eprintln!("{note}");
+            }
+        }
+        Command::Service {
+            action: crate::cli::ServiceAction::Update { service },
+        } => {
+            println!("{}", map::service_updated_note(service));
+        }
+        Command::Service {
+            action:
+                crate::cli::ServiceAction::Set { service, .. }
+                | crate::cli::ServiceAction::Unset { service, .. },
+        } => {
+            println!(
+                "{}",
+                crate::t!("cli-lib-service-saved", service = service.as_str())
+            );
+        }
+        Command::Db {
+            action:
+                crate::cli::DbAction::Snapshot {
+                    action: crate::cli::DbSnapshotAction::Keep { count },
+                },
+        } => {
+            println!(
+                "{}",
+                crate::t!("cli-lib-db-snapshot-keep-saved", count = *count)
+            );
+        }
+        Command::Use {
+            version: None,
+            default: false,
+            ..
+        } => print_php_path_hint(),
+        Command::Update {
+            target: None,
+            yes: false,
+            edge,
+            stable,
+            ..
+        } if *edge || *stable => {
+            let ch = if *edge { "edge" } else { "stable" };
+            println!(
+                "\nyerd: {}",
+                crate::t!("cli-lib-update-channel-preview", channel = ch)
+            );
+        }
+        _ => {}
+    }
+}
+
+fn print_rendered(r: &map::Rendered) {
+    if !r.stdout.is_empty() {
+        println!("{}", r.stdout);
+    }
+    if !r.stderr.is_empty() {
+        eprintln!("{}", r.stderr);
+    }
+}
+
+/// Report a failed exchange: exit `69` when the daemon is down, `74` otherwise.
+fn transport_failure(e: &ClientError) -> ExitCode {
+    eprintln!("yerd: {}", e.user_message());
+    ExitCode::from(if e.is_daemon_down() { 69 } else { 74 })
+}
+
+/// Report a reply other than the expected one: a daemon error exits `1`, any
+/// other reply prints `unexpected` and exits `74`, and a failed exchange is
+/// [`transport_failure`].
+fn reply_failure(reply: Result<yerd_ipc::Response, ClientError>, unexpected: &str) -> ExitCode {
+    match reply {
+        Ok(yerd_ipc::Response::Error { message, .. }) => {
+            eprintln!("yerd: {message}");
+            ExitCode::from(1)
+        }
+        Ok(_) => {
+            eprintln!("yerd: {unexpected}");
             ExitCode::from(74)
         }
+        Err(e) => transport_failure(&e),
     }
+}
+
+/// Run a database job command (snapshot create or restore, import) to the end:
+/// absolutise its paths, confirm a destructive restore, then follow the job.
+async fn run_db_job(command: &Command, json: bool, noun: &str) -> ExitCode {
+    let req = match map::to_request(command).and_then(absolutise_db_paths) {
+        Ok(r) => r,
+        Err(e) => return init_cmd::fail(json, &[], &e.user_message(), 2),
+    };
+    if let Some(confirmation) = map::confirmation(command) {
+        if let Err(code) = confirm(&confirmation, json) {
+            return code;
+        }
+    }
+    init_cmd::follow(req, json, noun).await
+}
+
+/// Ask before a destructive command (db restore, db drop, db snapshot delete,
+/// s3 drop-bucket) runs.
+/// Without a terminal it is refused (exit 2) with a hint to pass `--yes`, also
+/// as a job failure object on stdout when `json_failure` is set (the job
+/// commands); a declined prompt exits 1. The prompt goes to stderr so `--json`
+/// output stays clean.
+fn confirm(confirmation: &map::Confirmation<'_>, json_failure: bool) -> Result<(), ExitCode> {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return Err(init_cmd::fail(
+            json_failure,
+            &[],
+            &confirmation.refusal(),
+            2,
+        ));
+    }
+    eprint!("{} ", confirmation.prompt());
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_ok()
+        && crate::i18n::is_affirmative(crate::i18n::lang(), &line)
+    {
+        return Ok(());
+    }
+    Err(ExitCode::from(1))
 }
 
 /// Render a reply for `command`: `yerd xdebug` shows its `PhpVersions` reply
@@ -273,8 +477,81 @@ pub async fn run(cli: Cli) -> ExitCode {
 fn render_for(command: &Command, resp: &yerd_ipc::Response, json: bool) -> map::Rendered {
     match command {
         Command::Xdebug { .. } => map::render_xdebug_status(resp, json),
+        Command::Tunnel {
+            action: crate::cli::TunnelAction::Status { qr: true },
+        } => map::render_tunnels_with_qr(resp, json),
         _ => map::render(resp, json),
     }
+}
+
+/// `yerd language [<lang>]`: without an argument, print the current language
+/// (read locally, so it works with the daemon down); with one, set it through
+/// the daemon and confirm in the new language.
+async fn run_language(arg: Option<crate::cli::LanguageArg>, json: bool) -> ExitCode {
+    use yerd_ipc::Response;
+
+    let Some(arg) = arg else {
+        let current = i18n::lang();
+        if json {
+            println!("{{\"language\":\"{}\"}}", current.as_str());
+        } else {
+            println!("{}", language_current_message());
+        }
+        return ExitCode::SUCCESS;
+    };
+    let language = arg.language();
+    let req = yerd_ipc::Request::SetLanguage { language };
+    match transport::exchange(&req).await {
+        Ok(Response::Ok) => {
+            i18n::init(language);
+            if json {
+                println!("{{\"language\":\"{}\"}}", language.as_str());
+            } else {
+                println!("{}", language_set_message(language));
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(resp) => {
+            let r = map::render(&resp, json);
+            if !r.stdout.is_empty() {
+                println!("{}", r.stdout);
+            }
+            if !r.stderr.is_empty() {
+                eprintln!("{}", r.stderr);
+            }
+            ExitCode::from(r.code.max(1))
+        }
+        Err(e) if e.is_daemon_down() => {
+            eprintln!("yerd: {}", e.user_message());
+            ExitCode::from(69)
+        }
+        Err(e) => {
+            eprintln!("yerd: {}", e.user_message());
+            ExitCode::from(74)
+        }
+    }
+}
+
+/// The `yerd language` report of the current language, in that language.
+#[must_use]
+pub fn language_current_message() -> String {
+    let current = i18n::lang();
+    crate::t!(
+        "cli-language-current",
+        name = current.native_name(),
+        code = current.as_str()
+    )
+}
+
+/// The `yerd language <lang>` confirmation, rendered in the new language.
+#[must_use]
+pub fn language_set_message(language: yerd_core::Language) -> String {
+    yerd_i18n::tr!(
+        language,
+        "cli-language-set",
+        name = language.native_name(),
+        code = language.as_str()
+    )
 }
 
 /// `yerd lan enable|disable`: a two-request flow that persists the flag then
@@ -288,7 +565,7 @@ async fn run_lan_toggle(enabled: bool, json: bool) -> ExitCode {
     let before = match fetch_boot_id().await {
         Ok(id) => id,
         Err(e) => {
-            eprintln!("yerd: {e}");
+            eprintln!("yerd: {}", e.user_message());
             return ExitCode::from(69);
         }
     };
@@ -300,21 +577,35 @@ async fn run_lan_toggle(enabled: bool, json: bool) -> ExitCode {
             return ExitCode::from(1);
         }
         Ok(other) => {
-            eprintln!("yerd: unexpected response: {other:?}");
+            eprintln!(
+                "yerd: {}",
+                crate::t!(
+                    "cli-lib-unexpected-response",
+                    response = format!("{other:?}")
+                )
+            );
             return ExitCode::from(1);
         }
         Err(e) => {
-            eprintln!("yerd: {e}");
+            eprintln!("yerd: {}", e.user_message());
             return ExitCode::from(69);
         }
     }
 
     if let Err(e) = restart_and_await_boot_change(before).await {
-        eprintln!(
-            "yerd: LAN {} was saved, but the daemon restart could not be confirmed: {e}",
-            if enabled { "enable" } else { "disable" }
-        );
-        eprintln!("      restart it manually so the change takes effect.");
+        let message = if enabled {
+            crate::t!(
+                "cli-lib-lan-enable-restart-unconfirmed",
+                cause = e.user_message()
+            )
+        } else {
+            crate::t!(
+                "cli-lib-lan-disable-restart-unconfirmed",
+                cause = e.user_message()
+            )
+        };
+        eprintln!("yerd: {message}");
+        eprintln!("      {}", crate::t!("cli-lib-lan-restart-manually"));
         return ExitCode::from(74);
     }
 
@@ -324,30 +615,25 @@ async fn run_lan_toggle(enabled: bool, json: bool) -> ExitCode {
     }
 
     if enabled {
-        println!("LAN exposure enabled and the daemon restarted.");
+        println!("{}", crate::t!("cli-lib-lan-enabled"));
         println!();
         if cfg!(target_os = "macos") {
-            println!("Next: install the LAN redirect (one-time, needs root):");
+            println!("{}", crate::t!("cli-lib-lan-next-macos"));
             println!("    sudo yerd elevate lan");
-            println!(
-                "(this also requires `sudo yerd elevate ports` — run it first if you haven't)."
-            );
+            println!("{}", crate::t!("cli-lib-lan-next-macos-ports"));
         } else {
-            println!("Ensure `sudo yerd elevate ports` has been run so 80/443 bind, and open");
-            println!("80/443/1053 to your LAN in the host firewall (see `yerd lan status`).");
+            println!("{}", crate::t!("cli-lib-lan-next-linux"));
         }
         println!();
-        println!("Then provision a device with:  yerd remote-setup");
-        println!("Check exposure at any time with:  yerd lan status");
+        println!("{}", crate::t!("cli-lib-lan-provision"));
+        println!("{}", crate::t!("cli-lib-lan-check"));
     } else {
-        println!(
-            "LAN exposure disabled and the daemon restarted (listeners are back on loopback)."
-        );
+        println!("{}", crate::t!("cli-lib-lan-disabled"));
         if cfg!(target_os = "macos") {
             println!();
-            println!("The macOS LAN port forwarder is separate privileged state — remove it with:");
+            println!("{}", crate::t!("cli-lib-lan-forwarder-remove"));
             println!("    sudo yerd unelevate lan");
-            println!("Until you do, `yerd lan status` will flag it as residual.");
+            println!("{}", crate::t!("cli-lib-lan-forwarder-residual"));
         }
     }
     ExitCode::SUCCESS
@@ -355,20 +641,30 @@ async fn run_lan_toggle(enabled: bool, json: bool) -> ExitCode {
 
 /// `yerd lan status`: a LAN-focused view of the daemon's `Status`, showing
 /// configured-vs-effective state so "enabled but not exposed" (and, on macOS,
-/// "disabled but the LAN forwarder still installed") are both visible.
+/// "disabled but the LAN forwarder still installed") are both visible. The
+/// open-site list is optional: when `ListLanSites` fails (an older daemon) the
+/// rest still prints and `--json` carries `"sites":null`.
 async fn run_lan_status(json: bool) -> ExitCode {
     use yerd_ipc::{Request, Response};
     let report = match transport::exchange(&Request::Status).await {
         Ok(Response::Status { report }) => report,
         Ok(other) => {
-            eprintln!("yerd: unexpected response: {other:?}");
+            eprintln!(
+                "yerd: {}",
+                crate::t!(
+                    "cli-lib-unexpected-response",
+                    response = format!("{other:?}")
+                )
+            );
             return ExitCode::from(1);
         }
         Err(e) => {
-            eprintln!("yerd: {e}");
+            eprintln!("yerd: {}", e.user_message());
             return ExitCode::from(69);
         }
     };
+
+    let sites = lan_cmd::fetch_sites().await;
 
     if json {
         let ip = report
@@ -377,48 +673,47 @@ async fn run_lan_status(json: bool) -> ExitCode {
         let bound = report
             .lan_setup_bound
             .map_or_else(|| "null".to_owned(), |b| b.to_string());
+        let sites = serde_json::to_string(&sites).unwrap_or_else(|_| "null".to_owned());
         println!(
-            "{{\"lan_enabled\":{},\"lan_ip\":{ip},\"lan_setup_bound\":{bound}}}",
+            "{{\"lan_enabled\":{},\"lan_ip\":{ip},\"lan_setup_bound\":{bound},\"sites\":{sites}}}",
             report.lan_enabled
         );
         return ExitCode::SUCCESS;
     }
 
     if !report.lan_enabled {
-        println!("LAN exposure: OFF (sites are served on loopback only).");
-        println!("Enable it with:  yerd lan enable");
+        println!("{}", crate::t!("cli-lib-lan-status-off"));
+        println!("{}", crate::t!("cli-lib-lan-status-enable-hint"));
         #[cfg(target_os = "macos")]
-        println!(
-            "Note: if you previously ran `sudo yerd elevate lan`, remove the residual LAN forwarder \
-             with `sudo yerd unelevate lan`."
-        );
+        println!("{}", crate::t!("cli-lib-lan-status-residual-note"));
+        if let Some(sites) = sites.as_deref().filter(|s| !s.is_empty()) {
+            print!("{}", lan_cmd::format_status_sites(sites, &report.tld));
+        }
         return ExitCode::SUCCESS;
     }
 
-    println!("LAN exposure: ON (configured).");
+    println!("{}", crate::t!("cli-lib-lan-status-on"));
     match report.lan_ip {
-        Some(ip) => println!("  LAN address:      {ip}"),
-        None => println!("  LAN address:      <discovery failed — answers fall back to loopback>"),
+        Some(ip) => println!(
+            "{}",
+            crate::t!("cli-lib-lan-status-address", ip = ip.to_string())
+        ),
+        None => println!("{}", crate::t!("cli-lib-lan-status-address-unknown")),
     }
     match report.lan_setup_bound {
-        Some(true) => println!(
-            "  Bootstrap:        listening (run `yerd remote-setup` to provision a device)"
-        ),
+        Some(true) => println!("{}", crate::t!("cli-lib-lan-status-bootstrap-listening")),
         Some(false) => {
-            println!("  Bootstrap:        NOT bound (port busy? check `lan_setup_port`)");
+            println!("{}", crate::t!("cli-lib-lan-status-bootstrap-unbound"));
         }
         None => {}
     }
     if cfg!(target_os = "macos") {
-        println!(
-            "  macOS redirect:   run `sudo yerd elevate lan` (and `elevate ports`) if 80/443 \
-             aren't reachable from the LAN yet."
-        );
+        println!("{}", crate::t!("cli-lib-lan-status-macos-redirect"));
     } else {
-        println!(
-            "  Linux:            ensure `sudo yerd elevate ports` is applied and the host \
-             firewall allows 80/443/1053 from your LAN."
-        );
+        println!("{}", crate::t!("cli-lib-lan-status-linux-firewall"));
+    }
+    if let Some(sites) = &sites {
+        print!("{}", lan_cmd::format_status_sites(sites, &report.tld));
     }
     ExitCode::SUCCESS
 }
@@ -429,8 +724,9 @@ pub(crate) async fn fetch_boot_id() -> Result<Option<u64>, ClientError> {
     use yerd_ipc::{Request, Response};
     match transport::exchange(&Request::Status).await? {
         Response::Status { report } => Ok(report.boot_id),
-        other => Err(ClientError::Usage(format!(
-            "unexpected response to Status: {other:?}"
+        other => Err(ClientError::Usage(crate::t!(
+            "cli-lib-unexpected-status-response",
+            response = format!("{other:?}")
         ))),
     }
 }
@@ -438,28 +734,50 @@ pub(crate) async fn fetch_boot_id() -> Result<Option<u64>, ClientError> {
 /// Send `RestartDaemon`, then poll `Status` (tolerating the transient
 /// connection failure while the daemon re-execs) until `boot_id` differs from
 /// `before` or a bounded timeout elapses.
+#[cfg(unix)]
 pub(crate) async fn restart_and_await_boot_change(before: Option<u64>) -> Result<(), ClientError> {
     use yerd_ipc::Request;
     // The daemon writes `Ok` and flushes *before* it re-execs, so this returns
     // normally; a transient error is tolerated too (the socket may already be
     // tearing down).
     let _ = transport::exchange(&Request::RestartDaemon).await;
+    await_boot_change_at(&transport::socket_path()?, before).await
+}
 
-    let deadline = std::time::Duration::from_secs(15);
+/// Restarting the daemon needs the Unix socket client.
+#[cfg(not(unix))]
+pub(crate) async fn restart_and_await_boot_change(_before: Option<u64>) -> Result<(), ClientError> {
+    transport::exchange(&yerd_ipc::Request::RestartDaemon)
+        .await
+        .map(|_| ())
+}
+
+/// Poll `Status` on the daemon socket at `sock` (tolerating the transient
+/// connection failure while the daemon re-execs) until `boot_id` differs from
+/// `before` or an absolute 15 s deadline passes; each `Status` exchange is
+/// bounded by the time left, so a hung socket cannot stretch the wait. Takes
+/// the socket explicitly so the elevated `yerd tld set` can watch the
+/// invoking user's daemon, not root's.
+#[cfg(unix)]
+pub(crate) async fn await_boot_change_at(
+    sock: &std::path::Path,
+    before: Option<u64>,
+) -> Result<(), ClientError> {
+    use tokio::time::{sleep_until, timeout_at, Instant};
+    use yerd_ipc::{Request, Response};
+    let deadline = Instant::now() + std::time::Duration::from_secs(15);
     let step = std::time::Duration::from_millis(200);
-    let mut waited = std::time::Duration::ZERO;
     loop {
-        tokio::time::sleep(step).await;
-        waited += step;
-        if let Ok(now) = fetch_boot_id().await {
-            if now != before && now.is_some() {
+        sleep_until(std::cmp::min(Instant::now() + step, deadline)).await;
+        if let Ok(Ok(Response::Status { report })) =
+            timeout_at(deadline, transport::exchange_at(sock, &Request::Status)).await
+        {
+            if report.boot_id != before && report.boot_id.is_some() {
                 return Ok(());
             }
         }
-        if waited >= deadline {
-            return Err(ClientError::Usage(
-                "timed out waiting for the daemon to come back up".to_owned(),
-            ));
+        if Instant::now() >= deadline {
+            return Err(ClientError::Usage(crate::t!("cli-lib-restart-timeout")));
         }
     }
 }
@@ -490,11 +808,11 @@ async fn run_route_list(site: &str, json: bool) -> ExitCode {
             ExitCode::from(r.code)
         }
         Err(e) if e.is_daemon_down() => {
-            eprintln!("yerd: {e}");
+            eprintln!("yerd: {}", e.user_message());
             ExitCode::from(69)
         }
         Err(e) => {
-            eprintln!("yerd: {e}");
+            eprintln!("yerd: {}", e.user_message());
             ExitCode::from(74)
         }
     }
@@ -527,11 +845,11 @@ async fn run_header_list(site: &str, json: bool) -> ExitCode {
             ExitCode::from(r.code)
         }
         Err(e) if e.is_daemon_down() => {
-            eprintln!("yerd: {e}");
+            eprintln!("yerd: {}", e.user_message());
             ExitCode::from(69)
         }
         Err(e) => {
-            eprintln!("yerd: {e}");
+            eprintln!("yerd: {}", e.user_message());
             ExitCode::from(74)
         }
     }
@@ -545,15 +863,15 @@ async fn run_domain_list(site: Option<&str>, json: bool) -> ExitCode {
     let tld = match transport::exchange(&Request::DaemonInfo).await {
         Ok(Response::Info { tld, .. }) => tld,
         Ok(_) => {
-            eprintln!("yerd: unexpected daemon response");
+            eprintln!("yerd: {}", crate::t!("cli-lib-unexpected-daemon-response"));
             return ExitCode::from(74);
         }
         Err(e) if e.is_daemon_down() => {
-            eprintln!("yerd: {e}");
+            eprintln!("yerd: {}", e.user_message());
             return ExitCode::from(69);
         }
         Err(e) => {
-            eprintln!("yerd: {e}");
+            eprintln!("yerd: {}", e.user_message());
             return ExitCode::from(74);
         }
     };
@@ -580,11 +898,11 @@ async fn run_domain_list(site: Option<&str>, json: bool) -> ExitCode {
             ExitCode::from(r.code)
         }
         Err(e) if e.is_daemon_down() => {
-            eprintln!("yerd: {e}");
+            eprintln!("yerd: {}", e.user_message());
             ExitCode::from(69)
         }
         Err(e) => {
-            eprintln!("yerd: {e}");
+            eprintln!("yerd: {}", e.user_message());
             ExitCode::from(74)
         }
     }
@@ -598,105 +916,68 @@ async fn run_domain_list(site: Option<&str>, json: bool) -> ExitCode {
 /// (the CLI is a short-lived terminal process: it swaps the bundle it runs from,
 /// off its old inode, then exits). The detached-subprocess applier is only for
 /// the GUI, which must quit during the swap.
-#[allow(clippy::too_many_lines, clippy::fn_params_excessive_bools)]
+///
+/// An unverified check stops early with exit 1: staging re-verifies the same
+/// manifest, so neither "up to date" nor a download would be true.
+#[allow(clippy::fn_params_excessive_bools)]
 async fn run_self_update_apply(json: bool, edge: bool, stable: bool, force: bool) -> ExitCode {
     use yerd_ipc::{Request, Response};
 
     if json {
-        eprintln!("yerd: --json is not supported with `update --yes` (apply); use it for the check-only `yerd update`");
+        eprintln!("yerd: {}", crate::t!("cli-lib-update-json-unsupported"));
         return ExitCode::from(2);
     }
 
     let channel_override = map::channel_from_flags(edge, stable);
 
-    if channel_override.is_some() {
-        let name = if edge { "edge" } else { "stable" };
-        match transport::exchange(&Request::SetUpdateChannel {
-            channel: channel_override.unwrap_or(yerd_ipc::Channel::Stable),
+    if let Some(channel) = channel_override {
+        if let Err(code) = set_update_channel(channel, edge).await {
+            return code;
+        }
+    }
+
+    let (current, latest_stable, available, target, ahead_of_stable, source) =
+        match transport::exchange(&Request::CheckUpdate {
+            channel: channel_override,
         })
         .await
         {
-            Ok(Response::Ok) => {
-                if !json {
-                    println!("yerd: update channel set to {name}");
-                }
+            Ok(Response::UpdateStatus {
+                current,
+                latest_stable,
+                available,
+                target,
+                ahead_of_stable,
+                source,
+                ..
+            }) => (
+                current,
+                latest_stable,
+                available,
+                target,
+                ahead_of_stable,
+                source,
+            ),
+            other => {
+                return reply_failure(other, &crate::t!("cli-lib-unexpected-checking-updates"))
             }
-            Ok(Response::Error { message, .. }) => {
-                eprintln!("yerd: {message}");
-                return ExitCode::from(1);
-            }
-            Ok(_) => {
-                eprintln!("yerd: unexpected response setting update channel");
-                return ExitCode::from(74);
-            }
-            Err(e) if e.is_daemon_down() => {
-                eprintln!("yerd: {e}");
-                return ExitCode::from(69);
-            }
-            Err(e) => {
-                eprintln!("yerd: {e}");
-                return ExitCode::from(74);
-            }
-        }
+        };
+
+    if source == yerd_ipc::UpdateSource::Unverified {
+        eprintln!("yerd: {}", crate::t!("cli-lib-update-unverified"));
+        return ExitCode::from(1);
     }
 
-    let status = match transport::exchange(&Request::CheckUpdate {
-        channel: channel_override,
-    })
-    .await
-    {
-        Ok(Response::UpdateStatus {
-            current,
-            latest_stable,
-            available,
-            target,
-            ahead_of_stable,
-            ..
-        }) => (current, latest_stable, available, target, ahead_of_stable),
-        Ok(Response::Error { message, .. }) => {
-            eprintln!("yerd: {message}");
-            return ExitCode::from(1);
-        }
-        Ok(_) => {
-            eprintln!("yerd: unexpected response checking for updates");
-            return ExitCode::from(74);
-        }
-        Err(e) if e.is_daemon_down() => {
-            eprintln!("yerd: {e}");
-            return ExitCode::from(69);
-        }
-        Err(e) => {
-            eprintln!("yerd: {e}");
-            return ExitCode::from(74);
-        }
-    };
-    let (current, latest_stable, available, target, ahead_of_stable) = status;
-
     if !available {
-        if ahead_of_stable && force {
-            println!(
-                "yerd: you're on pre-release {current} (ahead of stable {}); automated \
-                 downgrade isn't supported yet - reinstall the stable build manually",
-                latest_stable.as_deref().unwrap_or("unknown")
-            );
-        } else if ahead_of_stable {
-            println!(
-                "yerd: on pre-release {current}, ahead of stable {} - staying put (use --force \
-                 to force a downgrade once supported)",
-                latest_stable.as_deref().unwrap_or("unknown")
-            );
-        } else {
-            println!("yerd: already up to date ({current})");
-        }
+        print_no_update(&current, latest_stable.as_deref(), ahead_of_stable, force);
         return ExitCode::SUCCESS;
     }
 
-    if !json {
-        println!(
-            "yerd: downloading and verifying {}…",
-            target.as_deref().unwrap_or("the update")
-        );
-    }
+    let target = target.unwrap_or_else(|| crate::t!("cli-lib-update-the-update"));
+    println!(
+        "yerd: {}",
+        crate::t!("cli-lib-update-downloading", target = target)
+    );
     let (path, kind, daemon_dir) = match transport::exchange(&Request::StageUpdate {
         channel: channel_override,
     })
@@ -708,22 +989,7 @@ async fn run_self_update_apply(json: bool, edge: bool, stable: bool, force: bool
             install_dir,
             ..
         }) => (path, kind, install_dir),
-        Ok(Response::Error { message, .. }) => {
-            eprintln!("yerd: {message}");
-            return ExitCode::from(1);
-        }
-        Ok(_) => {
-            eprintln!("yerd: unexpected response staging the update");
-            return ExitCode::from(74);
-        }
-        Err(e) if e.is_daemon_down() => {
-            eprintln!("yerd: {e}");
-            return ExitCode::from(69);
-        }
-        Err(e) => {
-            eprintln!("yerd: {e}");
-            return ExitCode::from(74);
-        }
+        other => return reply_failure(other, &crate::t!("cli-lib-unexpected-staging-update")),
     };
 
     if kind == yerd_ipc::StagedArtifact::HeadlessTarGz {
@@ -736,42 +1002,88 @@ async fn run_self_update_apply(json: bool, edge: bool, stable: bool, force: bool
     tokio::task::spawn_blocking(move || apply::run(std::path::Path::new(&path), kind, false, false))
         .await
         .unwrap_or_else(|e| {
-            eprintln!("yerd: applier task failed: {e}");
+            eprintln!(
+                "yerd: {}",
+                crate::t!("cli-lib-update-applier-failed", cause = e.to_string())
+            );
             ExitCode::from(74)
         })
+}
+
+/// Persist the update channel picked by `--edge`/`--stable`, confirming it.
+async fn set_update_channel(channel: yerd_ipc::Channel, edge: bool) -> Result<(), ExitCode> {
+    use yerd_ipc::{Request, Response};
+    let name = if edge { "edge" } else { "stable" };
+    match transport::exchange(&Request::SetUpdateChannel { channel }).await {
+        Ok(Response::Ok) => {
+            println!(
+                "yerd: {}",
+                crate::t!("cli-lib-update-channel-set", channel = name)
+            );
+            Ok(())
+        }
+        other => Err(reply_failure(
+            other,
+            &crate::t!("cli-lib-unexpected-setting-channel"),
+        )),
+    }
+}
+
+/// What `yerd update --yes` prints when no newer version is available.
+fn print_no_update(current: &str, latest_stable: Option<&str>, ahead_of_stable: bool, force: bool) {
+    let message = if ahead_of_stable && force {
+        crate::t!(
+            "cli-lib-update-prerelease-force",
+            current = current,
+            stable = stable_label(latest_stable)
+        )
+    } else if ahead_of_stable {
+        crate::t!(
+            "cli-lib-update-prerelease",
+            current = current,
+            stable = stable_label(latest_stable)
+        )
+    } else {
+        crate::t!("cli-lib-update-up-to-date", current = current)
+    };
+    println!("yerd: {message}");
+}
+
+/// Whether a successful streamed install should write Yerd's PATH block.
+/// Not for rustup, which installs into `~/.cargo` rather than `{data}/bin`,
+/// nor for the Laravel CLI, which is never put on `PATH`, nor for Adminer,
+/// which has no commands.
+fn updates_path_block(start: &yerd_ipc::Request) -> bool {
+    match start {
+        yerd_ipc::Request::InstallToolStreamed { tool } => tool_updates_path_block(tool),
+        _ => true,
+    }
+}
+
+/// Whether installing tool `id` should write Yerd's PATH block: not for
+/// rustup (it edits the profile itself), the Laravel CLI (kept off PATH) or
+/// Adminer (no commands).
+fn tool_updates_path_block(id: &str) -> bool {
+    id != "rustup" && id != "laravel-cli" && id != "adminer"
 }
 
 /// Install a dev tool or a Node release as a streamed job (`start` is an
 /// `InstallToolStreamed` or `InstallNodeStreamed` request), printing its output
 /// line by line until the job reaches a terminal state. Mirrors the GUI's
-/// streamed install.
+/// streamed install. Yerd's PATH block is written on success when
+/// [`updates_path_block`] says so.
 async fn stream_install_tool(start: yerd_ipc::Request, json: bool) -> ExitCode {
-    use std::time::Duration;
-    use yerd_ipc::{JobState, Request, Response};
+    use yerd_ipc::{Request, Response};
 
+    let updates_path_block = updates_path_block(&start);
     let job_id = match transport::exchange(&start).await {
         Ok(Response::JobStarted { job_id }) => job_id,
-        Ok(Response::Error { message, .. }) => {
-            eprintln!("yerd: {message}");
-            return ExitCode::from(1);
-        }
-        Ok(_) => {
-            eprintln!("yerd: unexpected response starting install");
-            return ExitCode::from(74);
-        }
-        Err(e) if e.is_daemon_down() => {
-            eprintln!("yerd: {e}");
-            return ExitCode::from(69);
-        }
-        Err(e) => {
-            eprintln!("yerd: {e}");
-            return ExitCode::from(74);
-        }
+        other => return reply_failure(other, &crate::t!("cli-lib-unexpected-starting-install")),
     };
 
     let mut cursor = 0u64;
     loop {
-        match transport::exchange(&Request::JobStatus {
+        let (state, log, next_cursor, error) = match transport::exchange(&Request::JobStatus {
             job_id: job_id.clone(),
             cursor,
         })
@@ -783,45 +1095,49 @@ async fn stream_install_tool(start: yerd_ipc::Request, json: bool) -> ExitCode {
                 next_cursor,
                 error,
                 ..
-            }) => {
-                for line in &log {
-                    println!("{line}");
-                }
-                cursor = next_cursor;
-                match state {
-                    JobState::Running => tokio::time::sleep(Duration::from_millis(400)).await,
-                    JobState::Succeeded => {
-                        path_cmd::ensure_installed_after_tool(json);
-                        return ExitCode::SUCCESS;
-                    }
-                    JobState::Failed => {
-                        if let Some(e) = error {
-                            eprintln!("yerd: {e}");
-                        }
-                        return ExitCode::from(1);
-                    }
-                    JobState::Cancelled => {
-                        eprintln!("yerd: install cancelled");
-                        return ExitCode::from(1);
-                    }
-                }
+            }) => (state, log, next_cursor, error),
+            other => return reply_failure(other, &crate::t!("cli-lib-unexpected-polling-install")),
+        };
+        for line in &log {
+            println!("{line}");
+        }
+        cursor = next_cursor;
+        if let Some(code) = install_state_exit(state, error, updates_path_block, json).await {
+            return code;
+        }
+    }
+}
+
+/// The exit code once a streamed install reaches a terminal `state`, writing
+/// Yerd's PATH block on success when asked. A running job pauses before the
+/// next poll and yields `None`.
+async fn install_state_exit(
+    state: yerd_ipc::JobState,
+    error: Option<String>,
+    updates_path_block: bool,
+    json: bool,
+) -> Option<ExitCode> {
+    use yerd_ipc::JobState;
+    match state {
+        JobState::Running => {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            None
+        }
+        JobState::Succeeded => {
+            if updates_path_block {
+                path_cmd::ensure_installed_after_tool(json);
             }
-            Ok(Response::Error { message, .. }) => {
-                eprintln!("yerd: {message}");
-                return ExitCode::from(1);
-            }
-            Ok(_) => {
-                eprintln!("yerd: unexpected response polling install");
-                return ExitCode::from(74);
-            }
-            Err(e) if e.is_daemon_down() => {
+            Some(ExitCode::SUCCESS)
+        }
+        JobState::Failed => {
+            if let Some(e) = error {
                 eprintln!("yerd: {e}");
-                return ExitCode::from(69);
             }
-            Err(e) => {
-                eprintln!("yerd: {e}");
-                return ExitCode::from(74);
-            }
+            Some(ExitCode::from(1))
+        }
+        JobState::Cancelled => {
+            eprintln!("yerd: {}", crate::t!("cli-lib-install-cancelled"));
+            Some(ExitCode::from(1))
         }
     }
 }
@@ -840,15 +1156,15 @@ async fn stream_tunnel_job(req: yerd_ipc::Request) -> ExitCode {
             return ExitCode::from(1);
         }
         Ok(_) => {
-            eprintln!("yerd: unexpected response starting login");
+            eprintln!("yerd: {}", crate::t!("cli-lib-unexpected-starting-login"));
             return ExitCode::from(74);
         }
         Err(e) if e.is_daemon_down() => {
-            eprintln!("yerd: {e}");
+            eprintln!("yerd: {}", e.user_message());
             return ExitCode::from(69);
         }
         Err(e) => {
-            eprintln!("yerd: {e}");
+            eprintln!("yerd: {}", e.user_message());
             return ExitCode::from(74);
         }
     };
@@ -882,7 +1198,7 @@ async fn stream_tunnel_job(req: yerd_ipc::Request) -> ExitCode {
                         return ExitCode::from(1);
                     }
                     JobState::Cancelled => {
-                        eprintln!("yerd: login cancelled");
+                        eprintln!("yerd: {}", crate::t!("cli-lib-login-cancelled"));
                         return ExitCode::from(1);
                     }
                 }
@@ -892,15 +1208,15 @@ async fn stream_tunnel_job(req: yerd_ipc::Request) -> ExitCode {
                 return ExitCode::from(1);
             }
             Ok(_) => {
-                eprintln!("yerd: unexpected response polling login");
+                eprintln!("yerd: {}", crate::t!("cli-lib-unexpected-polling-login"));
                 return ExitCode::from(74);
             }
             Err(e) if e.is_daemon_down() => {
-                eprintln!("yerd: {e}");
+                eprintln!("yerd: {}", e.user_message());
                 return ExitCode::from(69);
             }
             Err(e) => {
-                eprintln!("yerd: {e}");
+                eprintln!("yerd: {}", e.user_message());
                 return ExitCode::from(74);
             }
         }
@@ -925,50 +1241,48 @@ async fn run_provider_share(
     let req = match map::to_request(command) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("yerd: {e}");
+            eprintln!("yerd: {}", e.user_message());
             return ExitCode::from(2);
         }
     };
     let resp = match transport::exchange(&req).await {
         Ok(resp) => resp,
-        Err(e) if e.is_daemon_down() => {
-            eprintln!("yerd: {e}");
-            return ExitCode::from(69);
-        }
-        Err(e) => {
-            eprintln!("yerd: {e}");
-            return ExitCode::from(74);
-        }
+        Err(e) => return transport_failure(&e),
     };
     if let Response::Tunnels { tunnels, .. } = &resp {
         let check = map::check_provider_start(provider, before.as_deref(), tunnels);
         if check.unsupported {
-            if let Some(name) = check.stop_cloudflare {
-                let stop = Request::StopTunnel {
-                    site: name.clone(),
-                    provider: Some(yerd_core::tunnel_provider::TunnelProvider::Cloudflare),
-                };
-                if matches!(
-                    transport::exchange(&stop).await,
-                    Err(_) | Ok(Response::Error { .. })
-                ) {
-                    eprintln!("yerd: warning: {}", map::cleanup_failed_message(&name));
-                }
-            } else if check.cleanup_unknown {
-                eprintln!("yerd: warning: {}", map::cleanup_unknown_message());
-            }
-            eprintln!("yerd: {}", map::unsupported_provider_message(provider));
-            return ExitCode::from(1);
+            return report_unsupported_provider(check, provider).await;
         }
     }
     let r = render_for(command, &resp, json);
-    if !r.stdout.is_empty() {
-        println!("{}", r.stdout);
-    }
-    if !r.stderr.is_empty() {
-        eprintln!("{}", r.stderr);
-    }
+    print_rendered(&r);
     ExitCode::from(r.code)
+}
+
+/// Clean up after a daemon that ignored the requested provider: stop the
+/// Cloudflare share it started (or warn when that can't be known) and exit `1`.
+async fn report_unsupported_provider(
+    check: map::ProviderStartCheck,
+    provider: yerd_core::tunnel_provider::TunnelProvider,
+) -> ExitCode {
+    use yerd_ipc::{Request, Response};
+    if let Some(name) = check.stop_cloudflare {
+        let stop = Request::StopTunnel {
+            site: name.clone(),
+            provider: Some(yerd_core::tunnel_provider::TunnelProvider::Cloudflare),
+        };
+        if matches!(
+            transport::exchange(&stop).await,
+            Err(_) | Ok(Response::Error { .. })
+        ) {
+            eprintln!("yerd: warning: {}", map::cleanup_failed_message(&name));
+        }
+    } else if check.cleanup_unknown {
+        eprintln!("yerd: warning: {}", map::cleanup_unknown_message());
+    }
+    eprintln!("yerd: {}", map::unsupported_provider_message(provider));
+    ExitCode::from(1)
 }
 
 /// Best-effort: rewrite an `Unpark` request's path to its canonical form so a
@@ -989,30 +1303,38 @@ fn canonicalize_unpark(req: yerd_ipc::Request) -> yerd_ipc::Request {
     req
 }
 
-/// Absolutise the file path of a `BackupDatabase`/`RestoreDatabase` request against
-/// the user's current directory before it reaches the daemon - the daemon's own cwd
-/// differs from the user's shell, so a relative path would otherwise resolve in the
-/// wrong place. Done here, at the I/O boundary, to keep `map::to_request` pure.
+/// Absolutise the file path of a `BackupDatabase`, `RestoreDatabase` or
+/// `ImportDatabase` request against the user's current directory before it reaches
+/// the daemon - the daemon's own cwd differs from the user's shell, so a relative
+/// path would otherwise resolve in the wrong place. Done here, at the I/O boundary, to keep `map::to_request` pure.
 ///
-/// Restore requires the source file to exist (canonicalise, fail loudly if missing);
+/// Restore and import require the source file to exist (fail loudly if missing);
 /// backup's destination does not exist yet, so it is merely made absolute.
-fn canonicalize_db_paths(req: yerd_ipc::Request) -> Result<yerd_ipc::Request, ClientError> {
+fn absolutise_db_paths(req: yerd_ipc::Request) -> Result<yerd_ipc::Request, ClientError> {
     use yerd_ipc::Request;
     match req {
         Request::RestoreDatabase {
             service,
             name,
             path,
-        } => {
-            let path = std::fs::canonicalize(&path).map_err(|e| {
-                ClientError::Usage(format!("cannot read backup file {}: {e}", path.display()))
-            })?;
-            Ok(Request::RestoreDatabase {
-                service,
-                name,
-                path,
-            })
-        }
+            replace,
+            skip_snapshot,
+        } => Ok(Request::RestoreDatabase {
+            service,
+            name,
+            path: absolute_source(&path)?,
+            replace,
+            skip_snapshot,
+        }),
+        Request::ImportDatabase {
+            service,
+            name,
+            path,
+        } => Ok(Request::ImportDatabase {
+            service,
+            name,
+            path: absolute_source(&path)?,
+        }),
         Request::BackupDatabase {
             service,
             name,
@@ -1026,6 +1348,29 @@ fn canonicalize_db_paths(req: yerd_ipc::Request) -> Result<yerd_ipc::Request, Cl
     }
 }
 
+/// Absolutise a dump file the daemon will read against the user's cwd, keeping
+/// the final component as typed so the daemon picks the format (`.sql` or
+/// `.sql.gz`) from the name the user gave, not a symlink's target. The path must
+/// exist and be a file, following any symlink for that check.
+fn absolute_source(path: &std::path::Path) -> Result<std::path::PathBuf, ClientError> {
+    let abs = absolutise(path)?;
+    let shown = path.display().to_string();
+    let meta = std::fs::metadata(&abs).map_err(|e| {
+        ClientError::Usage(crate::t!(
+            "cli-lib-backup-unreadable",
+            path = shown.clone(),
+            cause = e.to_string()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(ClientError::Usage(crate::t!(
+            "cli-lib-backup-not-file",
+            path = shown
+        )));
+    }
+    Ok(abs)
+}
+
 /// Absolutise and canonicalise a `Park` request against the user's current
 /// directory before it reaches the daemon. The daemon's cwd differs from the
 /// user's shell, so a relative path like `.` would otherwise resolve there.
@@ -1035,7 +1380,11 @@ fn canonicalize_park_path(req: yerd_ipc::Request) -> Result<yerd_ipc::Request, C
         Request::Park { path } => {
             let abs = absolutise(&path)?;
             let canon = std::fs::canonicalize(&abs).map_err(|e| {
-                ClientError::Usage(format!("cannot resolve {}: {e}", path.display()))
+                ClientError::Usage(crate::t!(
+                    "cli-lib-path-unresolvable",
+                    path = path.display().to_string(),
+                    cause = e.to_string()
+                ))
             })?;
             Ok(Request::Park { path: canon })
         }
@@ -1049,9 +1398,54 @@ fn absolutise(path: &std::path::Path) -> Result<std::path::PathBuf, ClientError>
     if path.is_absolute() {
         return Ok(path.to_path_buf());
     }
-    let cwd = std::env::current_dir()
-        .map_err(|e| ClientError::Usage(format!("cannot resolve current directory: {e}")))?;
+    let cwd = std::env::current_dir().map_err(cwd_error)?;
     Ok(cwd.join(path))
+}
+
+/// `yerd laravel-rust new` and `yerd laravel-go new`: refuse a bad name
+/// (`name_error`, exit 2), then send `request` for the site inside `path`
+/// (default: the current directory) and follow the daemon job's log to the
+/// end.
+async fn run_laravel_app_new(
+    name: &str,
+    path: Option<&std::path::Path>,
+    json: bool,
+    name_error: Option<String>,
+    request: impl FnOnce(std::path::PathBuf) -> yerd_ipc::Request,
+) -> ExitCode {
+    if let Some(message) = name_error {
+        return init_cmd::fail(json, &[], &message, 2);
+    }
+    let parent = match path {
+        Some(p) => absolutise(p),
+        None => std::env::current_dir().map_err(cwd_error),
+    };
+    let parent = match parent {
+        Ok(parent) => parent,
+        Err(e) => return init_cmd::fail(json, &[], &e.user_message(), 2),
+    };
+    if !json {
+        println!(
+            "{}",
+            crate::t!(
+                "cli-lib-creating-app",
+                name = name.to_ascii_lowercase(),
+                path = parent.display().to_string()
+            )
+        );
+    }
+    init_cmd::follow(request(parent), json, "create").await
+}
+
+/// The usage error for an unreadable current directory.
+fn cwd_error(e: std::io::Error) -> ClientError {
+    ClientError::Usage(crate::t!("cli-lib-cwd-unresolvable", cause = e.to_string()))
+}
+
+/// The latest stable version for an update message, or a localised
+/// "unknown" when the daemon did not report one.
+fn stable_label(latest_stable: Option<&str>) -> String {
+    latest_stable.map_or_else(|| crate::t!("cli-lib-update-stable-unknown"), str::to_owned)
 }
 
 /// Whether a single positional argument to `yerd link` should be treated as
@@ -1065,7 +1459,7 @@ fn looks_like_path(s: &str) -> bool {
 /// Resolve `yerd link`'s optional name/path into a concrete `Request::Link`.
 /// Cwd-dependent (reads `std::env::current_dir()` when path is omitted) and
 /// therefore not part of the pure `map::to_request` pipeline - kept here at
-/// the I/O boundary, mirroring `absolutise`/`canonicalize_db_paths`.
+/// the I/O boundary, mirroring `absolutise`/`absolutise_db_paths`.
 ///
 /// Public so `tests/cli_e2e.rs` can drive the same CLI-side resolution this
 /// crate's `run()` uses, then exchange the result with a real daemon.
@@ -1086,8 +1480,7 @@ pub fn resolve_link(
 
     let resolved_path = match explicit_path {
         Some(p) => absolutise(p)?,
-        None => std::env::current_dir()
-            .map_err(|e| ClientError::Usage(format!("cannot resolve current directory: {e}")))?,
+        None => std::env::current_dir().map_err(cwd_error)?,
     };
 
     let resolved_name = if let Some(n) = explicit_name {
@@ -1100,10 +1493,9 @@ pub fn resolve_link(
             .map(|s| s.to_string_lossy())
             .unwrap_or_default();
         yerd_core::folder_site_name(&folder).ok_or_else(|| {
-            ClientError::Usage(format!(
-                "cannot derive a site name from '{}'; run `yerd link <name> {}` to set one explicitly",
-                resolved_path.display(),
-                resolved_path.display(),
+            ClientError::Usage(crate::t!(
+                "cli-lib-link-no-name",
+                path = resolved_path.display().to_string()
             ))
         })?
     };
@@ -1148,9 +1540,9 @@ fn daemon_down_response() -> yerd_ipc::Response {
         items: vec![yerd_ipc::Diagnosis {
             code: yerd_ipc::DiagnosisCode::DaemonDown,
             severity: yerd_ipc::Severity::Fail,
-            title: "Daemon not running".to_owned(),
-            detail: "Could not reach the yerd daemon over its IPC socket.".to_owned(),
-            remedy: Some("start the daemon: yerdd".to_owned()),
+            title: crate::t!("cli-lib-doctor-daemon-down-title"),
+            detail: crate::t!("cli-lib-doctor-daemon-down-detail"),
+            remedy: Some(crate::t!("cli-lib-doctor-daemon-down-remedy")),
         }],
     }
 }
@@ -1165,16 +1557,19 @@ fn print_php_path_hint() {
     };
     let bin = dirs.data.join("bin");
     println!(
-        "→ ensure {} is on your PATH for the `php` command",
-        bin.display()
+        "{}",
+        crate::t!("cli-lib-php-path-hint", path = bin.display().to_string())
     );
-    println!("  (also provides `php<ver>` and `phpcover`/`php<ver>cover` for pcov coverage)");
+    println!("{}", crate::t!("cli-lib-php-path-provides"));
     if let Some(existing) = first_php_on_path() {
         if existing != bin.join("php") {
             println!(
-                "  note: `php` currently resolves to {} - put {} earlier on PATH to override",
-                existing.display(),
-                bin.display()
+                "{}",
+                crate::t!(
+                    "cli-lib-php-path-shadowed",
+                    existing = existing.display().to_string(),
+                    path = bin.display().to_string()
+                )
             );
         }
     }
@@ -1260,6 +1655,23 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
     use yerd_ipc::Request;
+
+    #[test]
+    fn updates_path_block_skips_tools_kept_off_path() {
+        let cases = [
+            ("go", true),
+            ("node", true),
+            ("rustup", false),
+            ("laravel-cli", false),
+            ("adminer", false),
+        ];
+        for (tool, want) in cases {
+            let start = Request::InstallToolStreamed {
+                tool: tool.to_owned(),
+            };
+            assert_eq!(updates_path_block(&start), want, "{tool}");
+        }
+    }
 
     #[test]
     fn render_for_uses_the_xdebug_table_only_for_xdebug_commands() {
@@ -1383,10 +1795,10 @@ mod tests {
         );
     }
 
-    // ─── canonicalize_db_paths ──────────────────────────────────────
+    // ─── absolutise_db_paths ──────────────────────────────────────
 
     #[test]
-    fn canonicalize_db_paths_restore_existing_file_is_canonicalised() {
+    fn absolutise_db_paths_restore_existing_file_is_kept_absolute() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("dump.sql");
         std::fs::write(&file, b"-- sql").unwrap();
@@ -1394,41 +1806,104 @@ mod tests {
             service: "mysql".into(),
             name: "app".into(),
             path: file.clone(),
+            replace: true,
+            skip_snapshot: true,
         };
-        let out = canonicalize_db_paths(req).unwrap();
+        let out = absolutise_db_paths(req).unwrap();
         let Request::RestoreDatabase {
             path,
             service,
             name,
+            replace,
+            skip_snapshot,
         } = out
         else {
             panic!("expected RestoreDatabase");
         };
         assert_eq!(service, "mysql");
         assert_eq!(name, "app");
-        assert_eq!(path, std::fs::canonicalize(&file).unwrap());
+        assert!(replace);
+        assert!(skip_snapshot);
+        assert_eq!(path, file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolutise_db_paths_keeps_the_symlink_name_the_user_typed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("latest-dump");
+        std::fs::write(&target, b"gz").unwrap();
+        let link = tmp.path().join("dump.sql.gz");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for req in [
+            Request::RestoreDatabase {
+                service: "mysql".into(),
+                name: "app".into(),
+                path: link.clone(),
+                replace: true,
+                skip_snapshot: false,
+            },
+            Request::ImportDatabase {
+                service: "mysql".into(),
+                name: "app".into(),
+                path: link.clone(),
+            },
+        ] {
+            let path = match absolutise_db_paths(req).unwrap() {
+                Request::RestoreDatabase { path, .. } | Request::ImportDatabase { path, .. } => {
+                    path
+                }
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(path, link);
+        }
     }
 
     #[test]
-    fn canonicalize_db_paths_restore_missing_file_is_usage_error() {
+    fn absolutise_db_paths_refuses_a_directory_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        for req in [
+            Request::RestoreDatabase {
+                service: "mysql".into(),
+                name: "app".into(),
+                path: tmp.path().to_path_buf(),
+                replace: true,
+                skip_snapshot: false,
+            },
+            Request::ImportDatabase {
+                service: "mysql".into(),
+                name: "app".into(),
+                path: tmp.path().to_path_buf(),
+            },
+        ] {
+            let err = absolutise_db_paths(req).unwrap_err();
+            assert!(matches!(err, ClientError::Usage(_)), "got: {err:?}");
+            assert!(err.to_string().contains("not a file"), "{err}");
+        }
+    }
+
+    #[test]
+    fn absolutise_db_paths_restore_missing_file_is_usage_error() {
         let req = Request::RestoreDatabase {
             service: "mysql".into(),
             name: "app".into(),
             path: PathBuf::from("/no/such/backup-file-xyz.sql"),
+            replace: true,
+            skip_snapshot: false,
         };
-        let err = canonicalize_db_paths(req).unwrap_err();
+        let err = absolutise_db_paths(req).unwrap_err();
         assert!(matches!(err, ClientError::Usage(_)), "got: {err:?}");
         assert!(err.to_string().contains("cannot read backup file"));
     }
 
     #[test]
-    fn canonicalize_db_paths_backup_relative_is_absolutised() {
+    fn absolutise_db_paths_backup_relative_is_absolutised() {
         let req = Request::BackupDatabase {
             service: "mysql".into(),
             name: "app".into(),
             path: PathBuf::from("rel/app.sql"),
         };
-        let out = canonicalize_db_paths(req).unwrap();
+        let out = absolutise_db_paths(req).unwrap();
         let Request::BackupDatabase { path, .. } = out else {
             panic!("expected BackupDatabase");
         };
@@ -1440,14 +1915,14 @@ mod tests {
     }
 
     #[test]
-    fn canonicalize_db_paths_backup_absolute_is_unchanged() {
+    fn absolutise_db_paths_backup_absolute_is_unchanged() {
         let abs = PathBuf::from("/var/tmp/app.sql");
         let req = Request::BackupDatabase {
             service: "mysql".into(),
             name: "app".into(),
             path: abs.clone(),
         };
-        let out = canonicalize_db_paths(req).unwrap();
+        let out = absolutise_db_paths(req).unwrap();
         match out {
             Request::BackupDatabase { path, .. } => assert_eq!(path, abs),
             _ => panic!("expected BackupDatabase"),
@@ -1455,8 +1930,42 @@ mod tests {
     }
 
     #[test]
-    fn canonicalize_db_paths_other_request_passes_through() {
-        let out = canonicalize_db_paths(Request::Ping).unwrap();
+    fn absolutise_db_paths_import_existing_file_is_kept_absolute() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("dump.sql.gz");
+        std::fs::write(&file, b"gz").unwrap();
+        let req = Request::ImportDatabase {
+            service: "mysql".into(),
+            name: "app".into(),
+            path: file.clone(),
+        };
+        let Request::ImportDatabase {
+            path,
+            service,
+            name,
+        } = absolutise_db_paths(req).unwrap()
+        else {
+            panic!("expected ImportDatabase");
+        };
+        assert_eq!(service, "mysql");
+        assert_eq!(name, "app");
+        assert_eq!(path, file);
+    }
+
+    #[test]
+    fn absolutise_db_paths_import_missing_file_is_usage_error() {
+        let req = Request::ImportDatabase {
+            service: "mysql".into(),
+            name: "app".into(),
+            path: PathBuf::from("/no/such/import-file-xyz.sql"),
+        };
+        let err = absolutise_db_paths(req).unwrap_err();
+        assert!(matches!(err, ClientError::Usage(_)), "got: {err:?}");
+    }
+
+    #[test]
+    fn absolutise_db_paths_other_request_passes_through() {
+        let out = absolutise_db_paths(Request::Ping).unwrap();
         assert_eq!(out, Request::Ping);
     }
 

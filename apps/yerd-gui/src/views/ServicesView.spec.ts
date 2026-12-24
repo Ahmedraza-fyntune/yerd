@@ -14,8 +14,8 @@ import { useDaemon } from "@/composables/useDaemon";
 import { resetResourceCache, useResource } from "@/composables/useResource";
 import { useToast } from "@/composables/useToast";
 import { listServices } from "@/ipc/client";
-import type { AddableServiceType, ServiceStatus, StatusReport } from "@/ipc/types";
-import { servicesIntent } from "@/lib/shortcuts/servicesIntent";
+import type { AddableServiceType, ServiceAvailability, ServiceStatus, StatusReport } from "@/ipc/types";
+import { servicesIntent, servicesSelectIntent } from "@/lib/shortcuts/servicesIntent";
 import { getViewActions } from "@/lib/shortcuts/useViewActions";
 
 function svc(overrides: Partial<ServiceStatus> = {}): ServiceStatus {
@@ -110,7 +110,7 @@ interface StubOpts {
   buckets?: string[];
   addService?: () => Promise<unknown>;
   listServices?: () => Promise<unknown>;
-  available?: { service: string; available: string[]; installed: string[] }[];
+  available?: ServiceAvailability[];
   /** Replaces the reply to one command, e.g. a pending `stop_service`. */
   commands?: Record<string, (args?: Record<string, unknown>) => Promise<unknown>>;
 }
@@ -151,6 +151,8 @@ function stubIpc(opts: StubOpts = {}) {
         return Promise.resolve({ type: "service_overrides", overrides: {} });
       case "service_logs":
         return Promise.resolve({ type: "service_logs", lines: ["ready"] });
+      case "list_tools":
+        return Promise.resolve({ type: "tools", tools: [] });
       case "status":
         return Promise.resolve({ type: "status", report: useDaemon().report.value });
       case "list_buckets":
@@ -176,6 +178,7 @@ function stubIpc(opts: StubOpts = {}) {
       case "set_service_autostart":
       case "set_service_port":
       case "change_service_version":
+      case "update_service":
       case "uninstall_service":
       case "remove_service":
       case "create_database":
@@ -368,6 +371,58 @@ describe("ServicesView layouts", () => {
     expect(inspector(w).get('[data-testid="service-header"]').text()).toContain("Redis (Valkey)");
   });
 
+  it("selects the service a select intent names once the list loads, and clears it", async () => {
+    stubIpc();
+    servicesSelectIntent.value = "redis";
+    const w = await mountView();
+    expect(row(w, "redis").attributes("aria-current")).toBe("true");
+    expect(servicesSelectIntent.value).toBeNull();
+  });
+
+  it("opens the drawer for a select intent in the compact table", async () => {
+    setWide(false);
+    stubIpc();
+    servicesSelectIntent.value = "postgres";
+    const w = await mountView();
+    expect(inspector(w).attributes("role")).toBe("dialog");
+    expect(inspector(w).text()).toContain("PostgreSQL");
+    expect(servicesSelectIntent.value).toBeNull();
+  });
+
+  it("waits for the mount's refetch when the cached list lacks the service", async () => {
+    stubIpc({ services: [MYSQL] });
+    await useResource("services", listServices, { immediate: false }).refresh();
+    stubIpc();
+    servicesSelectIntent.value = "redis";
+    const w = await mountView();
+    expect(row(w, "redis").attributes("aria-current")).toBe("true");
+    expect(servicesSelectIntent.value).toBeNull();
+  });
+
+  it("keeps the intent through a failed refetch and selects once a fetch lists it", async () => {
+    stubIpc({ services: [MYSQL] });
+    await useResource("services", listServices, { immediate: false }).refresh();
+    stubIpc({ listServices: () => Promise.reject(new Error("daemon busy")) });
+    servicesSelectIntent.value = "redis";
+    const w = await mountView();
+    expect(servicesSelectIntent.value).toBe("redis");
+    expect(row(w, "mysql").attributes("aria-current")).toBe("true");
+
+    stubIpc();
+    await useResource("services", listServices, { immediate: false }).refresh({ force: true });
+    await flushPromises();
+    expect(row(w, "redis").attributes("aria-current")).toBe("true");
+    expect(servicesSelectIntent.value).toBeNull();
+  });
+
+  it("drops a select intent naming a service that is not listed", async () => {
+    stubIpc();
+    servicesSelectIntent.value = "mongodb";
+    const w = await mountView();
+    expect(row(w, "mysql").attributes("aria-current")).toBe("true");
+    expect(servicesSelectIntent.value).toBeNull();
+  });
+
   it("opens the drawer from the compact table and closes it", async () => {
     setWide(null);
     stubIpc();
@@ -457,23 +512,88 @@ describe("ServicesView actions", () => {
     expect(invokeMock).toHaveBeenCalledWith("change_service_version", { service: "mysql", version: "9.8.0" });
   });
 
-  it("preselects nothing and blocks Switch when only older MySQL versions exist", async () => {
+  it("updates to the newer patch from the inspector with a toast", async () => {
+    stubIpc({ services: [svc({ ...REDIS, update_available: "9.1.1" })] });
+    const w = await mountView();
+    await inspector(w).get('button[data-action="update"]').trigger("click");
+    await flushPromises();
+    expect(invokeMock).toHaveBeenCalledWith("update_service", { service: "redis" });
+    expect(toastTitles()).toContain("Redis (Valkey) updated to the newest patch");
+  });
+
+  it("toasts the failure when an update is refused", async () => {
+    stubIpc({
+      services: [svc({ ...REDIS, update_available: "9.1.1" })],
+      commands: { update_service: () => Promise.reject(new Error("download failed")) },
+    });
+    const w = await mountView();
+    await inspector(w).get('button[data-action="update"]').trigger("click");
+    await flushPromises();
+    expect(toastTitles()).toContain("Couldn't update Redis (Valkey)");
+  });
+
+  it("shows the update pill and banner only when a newer patch is known", async () => {
+    stubIpc({ services: [svc({ ...REDIS, update_available: "9.1.1" }), MYSQL] });
+    const w = await mountView();
+    expect(row(w, "redis").find('[data-testid="service-update"]').exists()).toBe(true);
+    expect(row(w, "redis").get('[data-testid="service-update"]').attributes("title")).toBe(
+      "Update available: 9.1.1",
+    );
+    expect(row(w, "mysql").find('[data-testid="service-update"]').exists()).toBe(false);
+    expect(inspector(w).find('[data-testid="service-update-banner"]').exists()).toBe(false);
+    expect(inspector(w).find('button[data-action="update"]').exists()).toBe(false);
+
+    await select(w, "redis");
+    const banner = inspector(w).get('[data-testid="service-update-banner"]');
+    expect(banner.text()).toContain("Version 9.1.1 is available");
+    expect(banner.get('button[data-action="update"]').text()).toBe("Update");
+    expect(inspector(w).get('[data-testid="fact-version"]').text()).not.toContain("9.1.1");
+  });
+
+  it("offers no older MySQL versions and blocks Switch when only older ones exist", async () => {
     stubIpc({ available: [{ service: "mysql", available: ["8.0.40", "8.4.9", "9.7.1"], installed: ["9.7.1"] }] });
     const w = await mountView();
     await button(w, "Change").trigger("click");
     await flushPromises();
-    const picker = w.get('select[aria-label="version"]');
-    expect((picker.element as HTMLSelectElement).value).toBe("");
-    expect(w.get('[data-testid="version-note"]').text()).toContain("can't move to an older version");
-    expect(button(w, "Switch").attributes("disabled")).toBeDefined();
-
-    await picker.setValue("8.4.9");
-    await flushPromises();
-    expect(w.get('[data-testid="version-note"]').text()).toContain("data written by v9.7.1 can't be read by v8.4.9");
+    expect(w.find('select[aria-label="version"]').exists()).toBe(false);
+    expect(w.get('[data-testid="version-none"]').text()).toContain("can't move to an older version");
     expect(button(w, "Switch").attributes("disabled")).toBeDefined();
     await button(w, "Switch").trigger("click");
     await flushPromises();
     expect(calls("change_service_version")).toHaveLength(0);
+  });
+
+  it("offers only the newest patch of each newer PostgreSQL line, base before -full", async () => {
+    stubIpc({
+      available: [
+        {
+          service: "postgres",
+          available: ["17.10", "17.10-full", "17.12", "17.12-full", "18.4", "18.4-full", "18.7", "18.7-full"],
+          installed: ["18.4"],
+          latest: ["17.12-full", "17.12", "18.7-full", "18.7"],
+        },
+      ],
+    });
+    const w = await mountView();
+    await select(w, "postgres");
+    await button(w, "Change").trigger("click");
+    await flushPromises();
+    const picker = w.get('select[aria-label="version"]');
+    const values = picker.findAll("option").map((o) => (o.element as HTMLOptionElement).value);
+    expect(values).toEqual(["18.7", "18.7-full"]);
+    expect((picker.element as HTMLSelectElement).value).toBe("18.7");
+  });
+
+  it("falls back to every available version from a daemon without latest", async () => {
+    stubIpc({ available: [{ service: "redis", available: ["9.0.0", "9.1.0", "9.1.1"], installed: ["9.1.0"] }] });
+    const w = await mountView();
+    await select(w, "redis");
+    await button(w, "Change").trigger("click");
+    await flushPromises();
+    const picker = w.get('select[aria-label="version"]');
+    const values = picker.findAll("option").map((o) => (o.element as HTMLOptionElement).value);
+    expect(values).toEqual(["9.0.0", "9.1.1"]);
+    expect((picker.element as HTMLSelectElement).value).toBe("9.1.1");
   });
 
   it("warns that a PostgreSQL major change starts an empty cluster", async () => {

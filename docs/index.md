@@ -5,15 +5,15 @@ pageClass: home-page
 # A descriptive <title> for the homepage (the default would just be "Yerd").
 title: Yerd - Local PHP development environment for macOS & Linux
 titleTemplate: false
-description: Serve every project in a folder on its own .test domain over HTTPS, run a different PHP version per site, and manage databases, mail and tooling from one ~16 MB Rust daemon. Free, MIT-licensed, rootless, and Docker-free.
+description: Serve every project in a folder on its own .test domain over HTTPS, run a different PHP version per site, and manage databases, mail and tooling from one Rust daemon under 32 MB. Free, MIT-licensed, rootless, and Docker-free.
 
 hero:
   pill: OPEN SOURCE · ROOTLESS · MIT
   # Shown in place of the pill while set; remove to bring the pill back.
   announce:
     badge: NEW
-    text: YERD 2.1 · SEE WHAT'S NEW
-    link: /releases/v2-1-0
+    text: YERD 2.1.2 · SEE WHAT'S NEW
+    link: /releases/v2-1-2
   lines:
     - LOCAL PHP,
     - WITHOUT THE
@@ -28,12 +28,12 @@ hero:
       link: https://github.com/forjedio/yerd
   platforms: macOS (Apple Silicon) · Debian · Ubuntu · Arch · Fedora
   shot:
-    light: /images/sites-light.png
-    dark: /images/sites-dark.png
+    light: /images/sites-light.webp
+    dark: /images/sites-dark.webp
     alt: The Sites page in the Yerd desktop app, with a site's details open beside the list
 
 stats:
-  - value: 16 MB
+  - value: < 32 MB
     label: ONE RUST DAEMON
   - value: '0'
     label: CONTAINERS OR VMS
@@ -49,8 +49,8 @@ footprint:
   scaleMax: 1600
   ticks: ['0', 400 MB, 800 MB, 1.2 GB, 1.6 GB]
   yerd:
-    label: YERD · ~16 MB
-    mb: 16
+    label: YERD · < 32 MB
+    mb: 32
   middle:
     label: ELECTRON APP · ~180 MB
     mb: 180
@@ -79,7 +79,7 @@ capabilities:
       link: /guide/php-versions
     - icon: database
       title: Databases & caches
-      details: MySQL, MariaDB, PostgreSQL, Redis and Meilisearch, supervised as native processes and started with the daemon.
+      details: MySQL, MariaDB, PostgreSQL, MongoDB, Redis and Meilisearch, supervised as native processes and started with the daemon.
       command: yerd db create app
       link: /guide/services
     - icon: mail
@@ -109,15 +109,15 @@ app:
   heading: ONE WINDOW OVER THE WHOLE TOOLCHAIN.
   sub: Sites, PHP versions, services, mail and Laravel telemetry - the desktop app is a thin window over the same daemon the CLI drives.
   primary:
-    light: /images/overview-light.png
-    dark: /images/overview-dark.png
+    light: /images/overview-light.webp
+    dark: /images/overview-dark.webp
     alt: The Yerd desktop app Overview dashboard
   secondary:
-    - light: /images/mail-light.png
-      dark: /images/mail-dark.png
+    - light: /images/mail-light.webp
+      dark: /images/mail-dark.webp
       alt: The Mail page in the Yerd desktop app, with a captured email open
-    - light: /images/services-light.png
-      dark: /images/services-dark.png
+    - light: /images/services-light.webp
+      dark: /images/services-dark.webp
       alt: The Services page in the Yerd desktop app
   captions:
     - OVERVIEW · every project and service at a glance
@@ -127,6 +127,7 @@ app:
     - MySQL
     - MariaDB
     - PostgreSQL
+    - MongoDB
     - Redis
     - Meilisearch
     - SMTP mail
@@ -136,6 +137,12 @@ app:
     - pnpm
     - Laravel dumps
     - LAN sharing
+
+compare:
+  eyebrow: COMPARE
+  heading: HOW YERD STACKS UP.
+  sub: Honest, side-by-side comparisons with the other local PHP tools, including where they are the better pick.
+  more: See every alternative in one table
 
 closing:
   lines:

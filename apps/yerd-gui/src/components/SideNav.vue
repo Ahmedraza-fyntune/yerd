@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import type { Component } from "vue";
 import { computed, onMounted, ref, watch } from "vue";
+import { useI18n } from "vue-i18n";
 import {
-  Activity,
   ArrowLeftRight,
   CodeXml,
   Database,
+  Gauge,
   Globe,
   Hexagon,
   Inbox,
@@ -13,6 +14,7 @@ import {
   Settings,
   Share2,
   Stethoscope,
+  Wifi,
   Wrench,
 } from "lucide-vue-next";
 
@@ -22,7 +24,7 @@ import TitleBar from "@/components/TitleBar.vue";
 import { useDaemon } from "@/composables/useDaemon";
 import { loadPlatform, usePlatform } from "@/composables/usePlatform";
 import { useResource } from "@/composables/useResource";
-import { cachedUpdateStatus, dumpsStatus, listPhp, showMailsWindow } from "@/ipc/client";
+import { cachedUpdateStatus, insightsStatus, showMailsWindow } from "@/ipc/client";
 import { needsElevation } from "@/lib/elevation";
 import logoUrl from "@/assets/logo.svg";
 
@@ -32,9 +34,10 @@ import logoUrl from "@/assets/logo.svg";
 // in its slot. Then one flat list of views with no section headings, and
 // Doctor + Settings pinned at the bottom. Icons are monochrome - see NavLink.
 //
-// Badges: Sites shows the parked + linked count; PHP and Node their update
-// counts; Mail its unread count (clicking the pill opens the viewer); Share the
-// shared-site count; Dumps an on/off pill; Doctor an amber dot when an OS
+// Badges: Sites shows the parked + linked count; PHP, Node and Tooling their
+// update counts; Mail its unread count (clicking the pill opens the viewer); LAN an "on"
+// pill while LAN mode is on; Share the shared-site count; Insights its
+// open-issue count; Doctor an amber dot when an OS
 // privilege is unelevated; Settings a 1 when a Yerd update is available.
 type Item = {
   to: string;
@@ -43,12 +46,14 @@ type Item = {
   badge?: number;
   onBadgeClick?: () => void;
   badgeTitle?: string;
+  updateBadge?: boolean;
   state?: "on" | "off";
   warn?: boolean;
   warnTitle?: string;
 };
 
-const { connected, report } = useDaemon();
+const { t } = useI18n();
+const { connected, unreachable, report } = useDaemon();
 const { isMac } = usePlatform();
 const siteCount = computed(() =>
   report.value ? report.value.sites.parked + report.value.sites.linked : 0,
@@ -56,29 +61,33 @@ const siteCount = computed(() =>
 const unread = computed(() => report.value?.mail?.unread ?? 0);
 const sharedSites = computed(() => report.value?.shared_sites ?? 0);
 const nodeUpdates = computed(() => report.value?.node_updates ?? 0);
+const toolUpdates = computed(() => report.value?.tool_updates ?? 0);
+const serviceUpdates = computed(() => report.value?.service_updates ?? 0);
+const phpUpdates = computed(
+  () => report.value?.php?.filter((p) => p.update_available).length ?? 0,
+);
 const daemonVersion = computed(() => report.value?.daemon_version ?? "");
+// The daemon reports `lan_ip` only while LAN mode is saved on and a LAN address
+// was found at startup, so the badge means "reachable on the LAN". It can differ
+// from the LAN page's switch, which follows the running daemon, after a failed
+// restart or when no address was found.
+const lanOn = computed(() => report.value?.lan_ip != null);
 
-// Same shared "php" cache the PHP view uses, so the badge count matches what
-// that page shows. `updates` is populated on the list_php response.
-const { data: phpData } = useResource("php", listPhp);
-const phpUpdates = computed(() => phpData.value?.updates?.length ?? 0);
-
-// Dumps interception has no field on the status report, so it is re-read on
-// every status tick (the Dumps page invalidates this key when it toggles).
-const { data: dumps, refresh: refreshDumps } = useResource("dumps-status", dumpsStatus, {
-  immediate: false,
-});
+// Insights' open-issue count has no field on the status report, so it is
+// re-read on every status tick from the daemon's running per-site sets.
+const { data: insights, refresh: refreshInsights } = useResource(
+  "insights-status",
+  insightsStatus,
+  { immediate: false },
+);
 watch(
   report,
   (r) => {
-    if (r) void refreshDumps();
+    if (r) void refreshInsights();
   },
   { immediate: true },
 );
-const dumpsEnabled = computed<"on" | "off" | undefined>(() => {
-  if (!report.value || !dumps.value) return undefined;
-  return dumps.value.enabled ? "on" : "off";
-});
+const openIssues = computed(() => (report.value ? (insights.value?.open_issues ?? 0) : 0));
 
 // Yerd self-update: the daemon's last stored check (no network). Shows a 1 when
 // an update is available on the current track, nothing when up to date.
@@ -96,39 +105,59 @@ onMounted(() => {
 });
 
 const items = computed<Item[]>(() => [
-  { to: "/overview", label: "Overview", icon: LayoutDashboard },
-  { to: "/sites", label: "Sites", icon: Globe, badge: siteCount.value },
-  { to: "/proxies", label: "Proxies", icon: ArrowLeftRight },
-  { to: "/php", label: "PHP", icon: CodeXml, badge: phpUpdates.value },
-  { to: "/node", label: "Node", icon: Hexagon, badge: nodeUpdates.value },
-  { to: "/tooling", label: "Tooling", icon: Wrench },
-  { to: "/services", label: "Services", icon: Database },
+  { to: "/overview", label: t("nav.overview"), icon: LayoutDashboard },
+  { to: "/sites", label: t("nav.sites"), icon: Globe, badge: siteCount.value },
+  { to: "/proxies", label: t("nav.proxies"), icon: ArrowLeftRight },
+  { to: "/php", label: t("nav.php"), icon: CodeXml, badge: phpUpdates.value, updateBadge: true },
+  {
+    to: "/node",
+    label: t("nav.node"),
+    icon: Hexagon,
+    badge: nodeUpdates.value,
+    updateBadge: true,
+  },
+  {
+    to: "/tooling",
+    label: t("nav.tooling"),
+    icon: Wrench,
+    badge: toolUpdates.value,
+    updateBadge: true,
+  },
+  {
+    to: "/services",
+    label: t("nav.services"),
+    icon: Database,
+    badge: serviceUpdates.value,
+    updateBadge: true,
+  },
   {
     to: "/mail",
-    label: "Mail",
+    label: t("nav.mail"),
     icon: Inbox,
     badge: unread.value,
     onBadgeClick: () => void showMailsWindow(),
-    badgeTitle: "Open mail viewer",
+    badgeTitle: t("sideNav.openMailViewer"),
   },
-  { to: "/dumps", label: "Dumps", icon: Activity, state: dumpsEnabled.value },
-  { to: "/integrations", label: "Share", icon: Share2, badge: sharedSites.value },
+  { to: "/insights", label: t("nav.insights"), icon: Gauge, badge: openIssues.value },
+  { to: "/lan", label: t("nav.lan"), icon: Wifi, state: lanOn.value ? "on" : undefined },
+  { to: "/integrations", label: t("nav.share"), icon: Share2, badge: sharedSites.value },
 ]);
 
 const pinned = computed<Item[]>(() => [
   {
     to: "/doctor",
-    label: "Doctor",
+    label: t("nav.doctor"),
     icon: Stethoscope,
     warn: unelevated.value,
-    warnTitle: "Something needs elevated permissions",
+    warnTitle: t("sideNav.needsElevation"),
   },
   {
     to: "/general",
-    label: "Settings",
+    label: t("nav.settings"),
     icon: Settings,
     badge: yerdUpdate.value,
-    badgeTitle: "Update available",
+    badgeTitle: t("sideNav.updateAvailable"),
+    updateBadge: true,
   },
 ]);
 </script>
@@ -150,7 +179,7 @@ const pinned = computed<Item[]>(() => [
           </div>
           <p
             class="flex min-w-0 items-center gap-1.5 text-xs leading-none"
-            :class="connected === false ? 'text-destructive' : 'text-muted-foreground'"
+            :class="unreachable ? 'text-destructive' : 'text-muted-foreground'"
             data-testid="daemon-status"
           >
             <span
@@ -158,15 +187,15 @@ const pinned = computed<Item[]>(() => [
               :class="
                 connected === true
                   ? 'bg-success'
-                  : connected === false
+                  : unreachable
                     ? 'bg-destructive'
                     : 'bg-muted-foreground'
               "
               aria-hidden="true"
             />
-            <span v-if="connected === true" class="truncate">Running</span>
-            <span v-else-if="connected === false" class="truncate">Unreachable</span>
-            <span v-else class="truncate">Connecting…</span>
+            <span v-if="connected === true" class="truncate">{{ $t("common.running") }}</span>
+            <span v-else-if="unreachable" class="truncate">{{ $t("sideNav.unreachable") }}</span>
+            <span v-else class="truncate">{{ $t("sideNav.connecting") }}</span>
           </p>
         </div>
       </div>

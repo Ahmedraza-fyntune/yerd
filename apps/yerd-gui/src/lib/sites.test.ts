@@ -7,6 +7,7 @@ import {
   frameworkLabel,
   groupNameAvailable,
   httpsDetail,
+  isAppSite,
   matchesChip,
   memberGroup,
   normalizeDomain,
@@ -196,6 +197,67 @@ describe("buildSections", () => {
       [],
     );
   });
+
+  it.each([
+    ["no favourites", [site("gamma"), site("alpha"), site("beta")], ["alpha", "beta", "gamma"]],
+    [
+      "one late favourite",
+      [site("alpha"), site("gamma", { favourite: true }), site("beta")],
+      ["gamma", "alpha", "beta"],
+    ],
+    [
+      "several favourites",
+      [
+        site("zeta", { favourite: true }),
+        site("alpha"),
+        site("gamma"),
+        site("beta", { favourite: true }),
+      ],
+      ["beta", "zeta", "alpha", "gamma"],
+    ],
+    [
+      "favourite false",
+      [site("gamma", { favourite: false }), site("alpha"), site("beta", { favourite: false })],
+      ["alpha", "beta", "gamma"],
+    ],
+  ])("lists favourites first in a folder: %s", (_label, sites, want) => {
+    const sections = buildSections({ sites, groups: NO_GROUPS, parked: [herd], filtering: false });
+    expect(names(sections.find((s) => s.key === `dir:${herd}`))).toEqual(want);
+  });
+
+  it("lists favourites first in group and Linked sections", () => {
+    const sections = buildSections({
+      sites: [
+        site("aaa"),
+        site("mmm"),
+        site("zzz", { favourite: true }),
+        site("l-a", { kind: "linked", document_root: "/elsewhere/l-a" }),
+        site("l-z", { kind: "linked", document_root: "/elsewhere/l-z", favourite: true }),
+      ],
+      groups: { order: ["Work"], members: { aaa: "Work", mmm: "Work", zzz: "Work" } },
+      parked: [herd],
+      filtering: false,
+    });
+    expect(names(sections.find((s) => s.key === "Work"))).toEqual(["zzz", "aaa", "mmm"]);
+    expect(names(sections.find((s) => s.key === ":linked"))).toEqual(["l-z", "l-a"]);
+  });
+
+  it("keeps a late favourite above the overflow line", () => {
+    const folderSites = Array.from({ length: OVERFLOW_LIMIT + 3 }, (_, i) =>
+      site(`s${String(i).padStart(2, "0")}`, { favourite: i === OVERFLOW_LIMIT + 2 }),
+    );
+    const sections = buildSections({
+      sites: folderSites,
+      groups: NO_GROUPS,
+      parked: [herd],
+      filtering: false,
+    });
+    const folder = sections.find((s) => s.key === `dir:${herd}`);
+    expect(folder).toBeDefined();
+    const { rows, hidden } = visibleRows(folder as SiteSection, false, false);
+    expect(rows[0]?.name).toBe(`s${OVERFLOW_LIMIT + 2}`);
+    expect(hidden).toBe(3);
+  });
 });
 
 describe("visibleRows", () => {
@@ -290,6 +352,7 @@ describe("siteWarnings", () => {
 describe("labels", () => {
   it.each([
     [{ framework: "symfony" }, "Symfony"],
+    [{ framework: "laravel_go" }, "Laravel Go"],
     [{ framework: "other", is_laravel: true }, "Laravel"],
     [{ is_wordpress: true }, "WordPress"],
     [{}, "PHP site"],
@@ -301,11 +364,22 @@ describe("labels", () => {
     [{ framework: "laravel", uses_front_controller: true, web_subpath: "public" }, "Detected · front controller at /public"],
     [{ framework: "laravel", uses_front_controller: false }, "Detected · runs .php files directly"],
     [{ framework: "laravel" }, "Detected"],
+    [{ framework: "laravel_rust", uses_front_controller: true, web_subpath: "public" }, "Detected · served by its own server"],
+    [{ framework: "laravel_go", uses_front_controller: true, web_subpath: "public" }, "Detected · served by its own server"],
     [{ uses_front_controller: true }, "Front controller at /"],
     [{ uses_front_controller: false }, "Runs .php files directly"],
     [{}, ""],
   ] as const)("frameworkDetail(%o) is %s", (overrides, expected) => {
     expect(frameworkDetail(site("x", overrides as Partial<SiteEntry>))).toBe(expected);
+  });
+
+  it.each([
+    ["laravel_rust", true],
+    ["laravel_go", true],
+    ["laravel", false],
+    [undefined, false],
+  ] as const)("isAppSite for %s is %s", (framework, expected) => {
+    expect(isAppSite(site("x", { framework }))).toBe(expected);
   });
 
   it("counts aliases beyond the primary", () => {

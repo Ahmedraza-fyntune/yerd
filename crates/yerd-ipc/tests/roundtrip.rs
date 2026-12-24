@@ -79,6 +79,13 @@ fn set_xdebug_request_roundtrips() {
 }
 
 #[test]
+fn set_language_request_roundtrips_for_every_language() {
+    for language in yerd_core::Language::ALL {
+        assert_request_roundtrips(Request::SetLanguage { language });
+    }
+}
+
+#[test]
 fn encode_then_decode_request_roundtrip() {
     assert_request_roundtrips(Request::Ping);
     assert_request_roundtrips(Request::ListSites);
@@ -116,6 +123,7 @@ fn encode_then_decode_request_roundtrip() {
     });
     assert_request_roundtrips(Request::UpdatePhp { version: None });
     assert_request_roundtrips(Request::CheckPhpUpdates);
+    assert_request_roundtrips(Request::CheckToolUpdates);
     assert_request_roundtrips(Request::Status);
     assert_request_roundtrips(Request::Diagnose);
     assert_request_roundtrips(Request::DoctorFix);
@@ -186,6 +194,22 @@ fn encode_then_decode_request_roundtrip() {
 fn encode_then_decode_response_roundtrip() {
     assert_response_roundtrips(Response::Pong);
     assert_response_roundtrips(Response::Ok);
+    assert_response_roundtrips(Response::Tools {
+        tools: vec![yerd_ipc::ToolStatus {
+            id: "rustup".into(),
+            display_name: "rustup".into(),
+            installed: true,
+            version: Some("1.29.0".into()),
+            binaries: vec!["rustup".into(), "cargo".into(), "rustc".into()],
+            external: false,
+            external_path: None,
+            update_available: None,
+            components: Vec::new(),
+            external_version: None,
+            web_tool: None,
+            default_toolchain: Some("1.85.0-aarch64-apple-darwin".into()),
+        }],
+    });
     assert_response_roundtrips(Response::Info {
         dns_addr: "127.0.0.1:1053".parse().unwrap(),
         tld: "test".into(),
@@ -245,6 +269,7 @@ fn encode_then_decode_response_roundtrip() {
     let site = Site::parked("foo", "/srv/foo", PhpVersion::new(8, 3)).unwrap();
     assert_response_roundtrips(Response::Sites {
         sites: vec![yerd_ipc::SiteEntry {
+            php_pinned: false,
             site: site.clone(),
             is_wordpress: false,
             primary_domain: None,
@@ -255,10 +280,12 @@ fn encode_then_decode_response_roundtrip() {
             favourite: false,
             framework: None,
             added_at: None,
+            lan_port: None,
         }],
     });
     assert_response_roundtrips(Response::Sites {
         sites: vec![yerd_ipc::SiteEntry {
+            php_pinned: false,
             site,
             is_wordpress: true,
             primary_domain: Some("corp.test".into()),
@@ -269,8 +296,33 @@ fn encode_then_decode_response_roundtrip() {
             favourite: false,
             framework: None,
             added_at: None,
+            lan_port: None,
         }],
     });
+    let mut pinned_parked = Site::parked("bar", "/srv/bar", PhpVersion::new(8, 4)).unwrap();
+    pinned_parked.set_php_pinned(true);
+    let mut unpinned_linked = Site::linked("app", "/srv/app", PhpVersion::new(8, 3)).unwrap();
+    unpinned_linked.set_php_pinned(false);
+    for site in [pinned_parked, unpinned_linked] {
+        let entry = yerd_ipc::SiteEntry {
+            php_pinned: site.php_pinned(),
+            site,
+            is_wordpress: false,
+            primary_domain: None,
+            domains: vec![],
+            apex_shadowed_by: None,
+            uses_front_controller: false,
+            is_laravel: false,
+            favourite: false,
+            framework: None,
+            added_at: None,
+            lan_port: None,
+        };
+        let json = serde_json::to_string(&entry).unwrap();
+        let back: yerd_ipc::SiteEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.site.php_pinned(), entry.php_pinned, "{json}");
+        assert_response_roundtrips(Response::Sites { sites: vec![entry] });
+    }
     for code in [
         ErrorCode::NotFound,
         ErrorCode::AlreadyExists,
@@ -307,6 +359,7 @@ fn encode_then_decode_response_roundtrip() {
                 browser_trust: Some(yerd_ipc::BrowserTrust::Untrusted),
             },
             resolver_installed: Some(false),
+            resolver_points_to: None,
             port_redirect: Some(true),
             foreign_web_listener: Some(true),
             resolver_backup: None,
@@ -349,6 +402,10 @@ fn encode_then_decode_response_roundtrip() {
             lan_redirect_targets: None,
             legacy_pf_redirect: None,
             node_updates: 0,
+            tool_updates: 0,
+            service_updates: 0,
+            tools_checked_at: None,
+            language: Some(yerd_core::Language::En),
         }),
     });
     assert_response_roundtrips(Response::Diagnoses {
@@ -504,10 +561,12 @@ fn project_config_variants_roundtrip() {
     assert_request_roundtrips(Request::ApplyProjectConfig {
         path: PathBuf::from("/p/acme"),
         contents: None,
+        trust_processes: None,
     });
     assert_request_roundtrips(Request::ApplyProjectConfig {
         path: PathBuf::from("/p/acme"),
         contents: Some("secure = true\n".into()),
+        trust_processes: Some("sha256:abc".into()),
     });
     assert_request_roundtrips(Request::ExportProjectConfig {
         site: "acme".into(),
@@ -518,9 +577,315 @@ fn project_config_variants_roundtrip() {
         site: None,
         name: Some("acme".into()),
         contents: "name = \"acme\"\n".into(),
+        project_processes: Box::new(yerd_ipc::ProjectProcesses {
+            processes: vec![],
+            processes_digest: Some("sha256:abc".into()),
+            processes_trusted: false,
+        }),
     });
     assert_response_roundtrips(Response::Error {
         code: ErrorCode::ProjectFileInvalid,
         message: "invalid `php` in .yerd.toml".into(),
+    });
+}
+
+#[test]
+fn site_process_variants_roundtrip() {
+    use yerd_ipc::types::{ProcessKind, ProcessMode, Readiness, StopSignal};
+    let spec = yerd_ipc::SiteProcessSpec {
+        name: "vite".into(),
+        command: "npm run dev".into(),
+        cwd: Some("frontend".into()),
+        kind: ProcessKind::Daemon,
+        mode: ProcessMode::OnRequest,
+        readiness: Some(Readiness::File("storage/ready".into())),
+        stop_signal: StopSignal::Int,
+        stop_grace_secs: Some(4),
+    };
+    assert_response_roundtrips(Response::SiteProcesses {
+        sites: vec![yerd_ipc::SiteProcessesEntry {
+            site: "app".into(),
+            idle_timeout_minutes: 30,
+            idle_timeout_override: None,
+            wake_on_shared: false,
+            wake_on_shared_override: Some(false),
+            phase: yerd_ipc::SiteProcessPhase::WarmingUp,
+            last_error: None,
+            processes: vec![
+                yerd_ipc::SiteProcessStatus {
+                    spec: spec.clone(),
+                    state: yerd_ipc::ProcessRunState::Starting,
+                    pid: Some(77),
+                    exit_code: None,
+                    restarts: 1,
+                    last_error: None,
+                    stop_grace_secs: 4,
+                },
+                yerd_ipc::SiteProcessStatus {
+                    spec: yerd_ipc::SiteProcessSpec {
+                        name: "migrate".into(),
+                        kind: ProcessKind::Run,
+                        readiness: None,
+                        stop_grace_secs: None,
+                        ..spec.clone()
+                    },
+                    state: yerd_ipc::ProcessRunState::Exited,
+                    pid: None,
+                    exit_code: Some(0),
+                    restarts: 0,
+                    last_error: None,
+                    stop_grace_secs: 10,
+                },
+            ],
+        }],
+    });
+    assert_request_roundtrips(Request::RestartSiteProcess {
+        site: "app".into(),
+        name: "horizon".into(),
+    });
+    assert_request_roundtrips(Request::AgentStartSiteProcesses {
+        site: "app".into(),
+        name: Some("vite".into()),
+    });
+    assert_request_roundtrips(Request::AgentRestartSiteProcess {
+        site: "app".into(),
+        name: "horizon".into(),
+    });
+    assert_request_roundtrips(Request::UpdateSiteProcess {
+        site: "app".into(),
+        name: "web".into(),
+        process: spec,
+    });
+    assert_request_roundtrips(Request::SetSiteProcessDefaults {
+        idle_minutes: Some(1),
+        hold_secs: None,
+        failure_cooldown_secs: None,
+        run_timeout_secs: None,
+        alive_secs: None,
+        stop_grace_secs: None,
+        wake_on_shared: Some(true),
+        log_max_mb: None,
+        reset: vec![yerd_ipc::SiteProcessDefaultField::HoldSecs],
+    });
+    assert_response_roundtrips(Response::Error {
+        code: ErrorCode::ProcessStartFailed,
+        message: "migrate exited with 1".into(),
+    });
+}
+
+#[test]
+fn laravel_rust_variants_roundtrip() {
+    assert_request_roundtrips(Request::SetLaravelRustServer {
+        site: "app".into(),
+        enabled: false,
+    });
+    assert_request_roundtrips(Request::LaravelRustStatus { site: "app".into() });
+    for hint in [None, Some("middleware.trust_proxies([]);".to_owned())] {
+        assert_response_roundtrips(Response::LaravelRustStatus {
+            status: yerd_ipc::LaravelRustStatus {
+                site: "app".into(),
+                port: 8123,
+                managed: hint.is_none(),
+                manual_command: "SERVER_HOST=127.0.0.1 SERVER_PORT=8123 npm run dev".into(),
+                trust_proxies_hint: hint,
+            },
+        });
+    }
+}
+
+#[test]
+fn laravel_go_variants_roundtrip() {
+    assert_request_roundtrips(Request::SetLaravelGoServer {
+        site: "shop".into(),
+        enabled: false,
+    });
+    assert_request_roundtrips(Request::LaravelGoStatus {
+        site: "shop".into(),
+    });
+    for (hint, problem) in [
+        (None, None),
+        (
+            Some("m.Proxies = []string{\"127.0.0.1\", \"::1\"}".to_owned()),
+            Some("Go isn't installed.".to_owned()),
+        ),
+    ] {
+        assert_response_roundtrips(Response::LaravelGoStatus {
+            status: yerd_ipc::LaravelGoStatus {
+                site: "shop".into(),
+                port: 8123,
+                managed: hint.is_none(),
+                manual_command: "SERVER_HOST=127.0.0.1 SERVER_PORT=8123 npm run dev".into(),
+                trust_proxies_hint: hint,
+                go_problem: problem,
+            },
+        });
+    }
+}
+
+#[test]
+fn insights_variants_roundtrip() {
+    assert_request_roundtrips(Request::InsightsStatus);
+    assert_request_roundtrips(Request::SetInsightsEnabled {
+        site: "blog".into(),
+        enabled: false,
+    });
+    assert_request_roundtrips(Request::SetInsightsThresholds {
+        thresholds: yerd_ipc::InsightsThresholds::default(),
+    });
+    assert_request_roundtrips(Request::InsightsOverview {
+        site: "blog".into(),
+        range: yerd_ipc::InsightsRange::OneDay,
+    });
+    assert_request_roundtrips(Request::ListInsightsRequests {
+        site: "blog".into(),
+        range: yerd_ipc::InsightsRange::OneHour,
+        query: Some("GET".into()),
+        sort: yerd_ipc::InsightsSort::Slowest,
+        limit: 500,
+    });
+    assert_request_roundtrips(Request::GetInsightsRequest {
+        site: "blog".into(),
+        request_id: "ab".repeat(16),
+        ts_ms: 1_700_000_000_000,
+    });
+    assert_request_roundtrips(Request::DismissInsightsIssue {
+        site: "blog".into(),
+        key: "00000000000000ff".into(),
+        dismissed: false,
+    });
+    assert_request_roundtrips(Request::ClearInsights {
+        site: "blog".into(),
+    });
+    assert_response_roundtrips(Response::InsightsStatus {
+        sites: vec![],
+        thresholds: yerd_ipc::InsightsThresholds::default(),
+        capture_enabled: false,
+        open_issues: 0,
+    });
+    assert_response_roundtrips(Response::InsightsOverview {
+        overview: Box::new(yerd_ipc::InsightsOverview::empty(
+            yerd_ipc::InsightsRange::OneHour,
+        )),
+    });
+    assert_response_roundtrips(Response::InsightsRequests { requests: vec![] });
+}
+
+#[test]
+fn create_site_laravel_go_roundtrips() {
+    for database in [
+        yerd_ipc::LaravelRustDatabase::Sqlite,
+        yerd_ipc::LaravelRustDatabase::Postgres,
+        yerd_ipc::LaravelRustDatabase::Mysql,
+    ] {
+        assert_request_roundtrips(Request::CreateSite {
+            spec: yerd_ipc::CreateSiteSpec {
+                name: "blog".into(),
+                parent_dir: PathBuf::from("/srv"),
+                php: PhpVersion::new(8, 4),
+                secure: true,
+                framework: yerd_ipc::Framework::LaravelGo {
+                    options: yerd_ipc::LaravelGoOptions { database },
+                },
+            },
+        });
+    }
+}
+
+#[test]
+fn create_site_laravel_rust_roundtrips() {
+    for database in [
+        yerd_ipc::LaravelRustDatabase::Sqlite,
+        yerd_ipc::LaravelRustDatabase::Postgres,
+        yerd_ipc::LaravelRustDatabase::Mysql,
+    ] {
+        assert_request_roundtrips(Request::CreateSite {
+            spec: yerd_ipc::CreateSiteSpec {
+                name: "blog".into(),
+                parent_dir: PathBuf::from("/srv"),
+                php: PhpVersion::new(8, 4),
+                secure: true,
+                framework: yerd_ipc::Framework::LaravelRust {
+                    options: yerd_ipc::LaravelRustOptions { database },
+                },
+            },
+        });
+    }
+}
+
+fn migration_plan_fixture() -> yerd_ipc::MigrationPlan {
+    yerd_ipc::MigrationPlan {
+        tool: yerd_ipc::MigrationTool::Herd,
+        source_found: true,
+        parked: vec![yerd_ipc::MigrationParkedDir {
+            path: PathBuf::from("/u/Herd"),
+            already_parked: false,
+        }],
+        sites: vec![yerd_ipc::MigrationPlanSite {
+            name: "shop".into(),
+            path: PathBuf::from("/u/Herd/shop"),
+            action: yerd_ipc::MigrationSiteAction::Skip,
+            conflict: None,
+            project_file_exists: false,
+            contents: Some("php = \"8.3\"\n".into()),
+            unmapped: vec![yerd_ipc::MigrationNote {
+                setting: "integrations".into(),
+                value: String::new(),
+                reason: "not in .yerd.toml".into(),
+            }],
+            processes: vec![],
+            processes_digest: None,
+        }],
+        proxies: vec![yerd_ipc::MigrationPlanProxy {
+            name: "vite".into(),
+            url: "http://127.0.0.1:5173".into(),
+            secure: false,
+            conflict: Some("taken".into()),
+            unmapped: vec![],
+        }],
+        unmapped: vec![],
+    }
+}
+
+#[test]
+fn migration_requests_and_responses_roundtrip() {
+    for tool in yerd_ipc::MigrationTool::ALL {
+        assert_request_roundtrips(Request::MigrationPreview {
+            path: PathBuf::from("/p/acme"),
+            tool: Some(tool),
+        });
+        assert_request_roundtrips(Request::MigrationPlan { tool });
+    }
+    assert_request_roundtrips(Request::MigrationPreview {
+        path: PathBuf::from("/p/acme"),
+        tool: None,
+    });
+    assert_request_roundtrips(Request::MigrationCandidates { root: None });
+    assert_request_roundtrips(Request::MigrationCandidates {
+        root: Some(PathBuf::from("/u/Sites")),
+    });
+    let mut trust = BTreeMap::new();
+    trust.insert(PathBuf::from("/p/acme"), "sha256:00".to_owned());
+    assert_request_roundtrips(Request::ApplyMigration {
+        tool: yerd_ipc::MigrationTool::Lerd,
+        trust_processes: trust,
+    });
+    assert_response_roundtrips(Response::MigrationPreview {
+        file: PathBuf::from("/p/acme/.yerd.toml"),
+        project_file_exists: false,
+        site: Some("acme".into()),
+        detected: vec![yerd_ipc::MigrationTool::Herd, yerd_ipc::MigrationTool::Lerd],
+        tool: None,
+        translation: Box::default(),
+    });
+    assert_response_roundtrips(Response::MigrationCandidates {
+        candidates: vec![yerd_ipc::MigrationCandidate {
+            site: "acme".into(),
+            path: PathBuf::from("/p/acme"),
+            tools: vec![yerd_ipc::MigrationTool::Envkit],
+        }],
+        bulk_available: vec![yerd_ipc::MigrationTool::Flock],
+    });
+    assert_response_roundtrips(Response::MigrationPlan {
+        plan: Box::new(migration_plan_fixture()),
     });
 }

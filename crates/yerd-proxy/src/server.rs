@@ -1,5 +1,10 @@
-//! `ProxyServer::serve` - accept loops + per-connection hyper service - and
-//! `ProxyServer::serve_tunnel`, the loopback-only tunnel origin listener.
+//! `ProxyServer::serve` - accept loops + per-connection hyper service -
+//! `ProxyServer::serve_tunnel`, the loopback-only tunnel origin listener, and
+//! `ProxyServer::serve_lan_site` (in [`lan`]), one site on its own LAN port.
+
+mod lan;
+
+pub use lan::LanSiteBinding;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -7,12 +12,15 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use http::header::{
-    ACCEPT, ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, LOCATION, SERVER,
+    ACCEPT, ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY,
+    CONTENT_SECURITY_POLICY_REPORT_ONLY, CONTENT_TYPE, COOKIE, HOST, LOCATION, RETRY_AFTER, SERVER,
     SET_COOKIE, WWW_AUTHENTICATE,
 };
 use http::{HeaderValue, Method, StatusCode};
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
@@ -20,10 +28,15 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
+use yerd_core::site_process::{
+    has_forwarding_header, request_origin, RequestOrigin, LOADING_RETRY_AFTER,
+};
 use yerd_core::{
-    match_rule, ResponseHeader, Route, RouteRule, Site, SiteKind, SiteRouter, UpstreamTarget,
+    match_rule, PhpVersion, ResponseHeader, Route, RouteRule, Site, SiteKind, SiteRouter,
+    UpstreamTarget, WebTool, WebToolBackend,
 };
 
+use crate::admission::{hold_lease, Admission, AdmitRequest};
 use crate::backend::Backend;
 use crate::client_tls::ProxyClientTls;
 use crate::error::ProxyError;
@@ -31,22 +44,33 @@ use crate::forward::{
     bytes_body, empty_body, fcgi, http as http_fwd, owned_bytes_body, proxy as proxy_fwd,
     script_file, static_file, upgrade, BoxBody,
 };
+use crate::insights::{RequestClock, RequestInfo, RequestTap, Ticket};
 use crate::pure::cgi_params;
+use crate::pure::insights_ignore::is_insights_ignored;
 use crate::pure::query;
 use crate::pure::redirect::{build_redirect_uri, directory_redirect_location};
 use crate::pure::response_headers;
 use crate::pure::route_rules::match_route;
-use crate::pure::try_files::is_php_source;
+use crate::pure::try_files::{has_hidden_component, is_hidden_request, is_php_source};
 use crate::pure::tunnel::{
     basic_auth_password, keep_out_of_shared_caches, normalize_host, password_matches,
 };
 use crate::pure::unbound::{self, PickerSite};
+use crate::pure::warmup;
 use crate::tls::build_server_config;
 use crate::traits::{BackendResolver, CertStore, LoginTokenConsumer};
 
-/// Query param carrying the one-click `WordPress` login token (see
-/// `dispatch`'s interception branch below).
+/// Query param carrying a one-click login token: a `WordPress` site's (see
+/// [`consume_login_token_if_present`]) or a web tool's (see
+/// [`serve_web_tool`]).
 const LOGIN_TOKEN_PARAM: &str = "yerd_login_token";
+
+/// Body of the `403` a web tool answers to anything but a local browser.
+const WEB_TOOL_FORBIDDEN: &[u8] =
+    b"Yerd's web tools are only available from a browser on this computer.\n";
+
+/// Body of the `503` for a web tool backend this proxy cannot serve.
+const WEB_TOOL_UNAVAILABLE: &[u8] = b"This Yerd web tool is not available right now.\n";
 
 /// Router shared between the proxy's request path (read) and the daemon's
 /// mutation path (write-replace). Reads are brief and uncontended - each
@@ -463,6 +487,7 @@ async fn serve_shared_site<R: BackendResolver>(
             host,
             server_addr: SocketAddr::new(server_addr.ip(), 443),
             peer_addr,
+            origin: RequestOrigin::Tunnel,
             https: true,
             symlink_protection: ctx.symlink_protection.load(Ordering::Relaxed),
             prepend,
@@ -635,6 +660,11 @@ async fn dispatch<R: BackendResolver, L: LoginTokenConsumer>(
     };
 
     let https = matches!(listener, Listener::Https);
+    let origin = request_origin(
+        peer_addr.ip(),
+        false,
+        has_forwarding_header(req.headers().keys().map(http::HeaderName::as_str)),
+    );
 
     let (site, unbound, matched, route, headers) =
         match resolve_request(&router, &req, &host).await? {
@@ -671,6 +701,21 @@ async fn dispatch<R: BackendResolver, L: LoginTokenConsumer>(
                 .await;
                 return Ok(finish_site_response(result, headers.as_deref()));
             }
+            Routed::WebTool(tool) => {
+                return serve_web_tool(
+                    req,
+                    &tool,
+                    WebToolCtx {
+                        origin,
+                        resolver: resolver.as_ref(),
+                        login_tokens: login_tokens.as_ref(),
+                        server_addr,
+                        peer_addr,
+                        https,
+                    },
+                )
+                .await;
+            }
             Routed::Respond(resp) => return Ok(resp),
         };
 
@@ -694,6 +739,7 @@ async fn dispatch<R: BackendResolver, L: LoginTokenConsumer>(
             host: &host,
             server_addr,
             peer_addr,
+            origin,
             https,
             symlink_protection: symlink_protection.load(Ordering::Relaxed),
             prepend: PrependSource::LoginToken {
@@ -704,6 +750,113 @@ async fn dispatch<R: BackendResolver, L: LoginTokenConsumer>(
         },
     )
     .await
+}
+
+/// Per-request context for [`serve_web_tool`].
+struct WebToolCtx<'a, R, L: ?Sized> {
+    origin: RequestOrigin,
+    resolver: &'a R,
+    login_tokens: &'a L,
+    server_addr: SocketAddr,
+    peer_addr: SocketAddr,
+    https: bool,
+}
+
+/// Serve a request routed to a daemon-owned web tool. Main listeners only: the
+/// tunnel listener looks sites up by name and never reaches a web tool.
+///
+/// Anything but a [`RequestOrigin::Local`] request (a LAN peer, or a loopback
+/// peer carrying tunnel forwarding headers) gets a `403`. Every other request
+/// runs the tool's entry script on the FPM pool of its PHP version: there are
+/// no static files, no script resolution, no HTTP→HTTPS redirect, no Insights
+/// recording, no site-process gate and no custom response headers. A `GET`
+/// carrying a valid login token for the tool's scope has the token stripped and
+/// its payload passed to the entry script as
+/// [`cgi_params::WEB_TOOL_LOGIN_PARAM`].
+async fn serve_web_tool<R: BackendResolver, L: LoginTokenConsumer + ?Sized>(
+    mut req: Request<Incoming>,
+    tool: &WebTool,
+    ctx: WebToolCtx<'_, R, L>,
+) -> Result<Response<BoxBody>, ProxyError> {
+    if ctx.origin != RequestOrigin::Local {
+        return Ok(web_tool_response(
+            StatusCode::FORBIDDEN,
+            WEB_TOOL_FORBIDDEN.to_vec(),
+        ));
+    }
+    if upgrade::is_upgrade(req.headers()) {
+        return Ok(fcgi::upgrade_not_supported());
+    }
+    let (entry, php) = match tool.backend() {
+        WebToolBackend::Php { entry, php } => (entry, *php),
+        _ => return Ok(web_tool_unavailable_response()),
+    };
+    let (Some(root), Some(script)) = (entry.parent(), entry.file_name()) else {
+        return Ok(web_tool_unavailable_response());
+    };
+    let backend = match ctx.resolver.web_tool_backend(php).await {
+        Ok(bk @ (Backend::PhpFpm { .. } | Backend::PhpFpmTcp { .. })) => bk,
+        Ok(Backend::FrankenPhp { .. }) => return Ok(web_tool_unavailable_response()),
+        Err(e) => {
+            tracing::warn!(
+                target: "yerd_proxy::request",
+                tool = tool.kind().id(),
+                %php,
+                error = %e,
+                "web tool backend unavailable",
+            );
+            return Ok(web_tool_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                web_tool_needs_php_body(php).into_bytes(),
+            ));
+        }
+    };
+    let payload = if *req.method() == Method::GET {
+        take_login_token(&mut req, tool.kind().token_scope(), ctx.login_tokens)
+    } else {
+        None
+    };
+    let params = payload
+        .as_deref()
+        .map(|payload| cgi_params::PrependParams::WebToolLogin { payload });
+    fcgi::forward(
+        req,
+        backend,
+        root.to_path_buf(),
+        Some(PathBuf::from(script)),
+        None,
+        ctx.server_addr,
+        ctx.peer_addr,
+        ctx.https,
+        params,
+        None,
+    )
+    .await
+}
+
+/// The `503` body when a web tool's PHP version can't be started.
+fn web_tool_needs_php_body(php: PhpVersion) -> String {
+    format!(
+        "This tool runs on Yerd's default PHP version ({php}), which could not be started. \
+         Install it with `yerd install php {php}`.\n"
+    )
+}
+
+fn web_tool_unavailable_response() -> Response<BoxBody> {
+    web_tool_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        WEB_TOOL_UNAVAILABLE.to_vec(),
+    )
+}
+
+fn web_tool_response(status: StatusCode, body: Vec<u8>) -> Response<BoxBody> {
+    Response::builder()
+        .status(status)
+        .header(SERVER, server_header())
+        .header(CACHE_CONTROL, "no-store")
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(owned_bytes_body(body))
+        .unwrap_or_else(|_| Response::new(empty_body()))
 }
 
 /// Where a FastCGI request's `auto_prepend_file` override comes from.
@@ -735,6 +888,8 @@ struct RoutedCtx<'a, R> {
     /// The address presented to PHP as `SERVER_ADDR`/`SERVER_PORT`.
     server_addr: SocketAddr,
     peer_addr: SocketAddr,
+    /// Where the request came from, for the site-process gate.
+    origin: RequestOrigin,
     https: bool,
     symlink_protection: bool,
     prepend: PrependSource<'a>,
@@ -742,19 +897,79 @@ struct RoutedCtx<'a, R> {
     headers: Option<Arc<[ResponseHeader]>>,
 }
 
-/// The post-routing tail of a request: a path-prefix proxy rule forward, or
+/// The post-routing tail of a request: the site-process gate
+/// ([`BackendResolver::admit`]), then a path-prefix proxy rule forward, or
 /// [`serve_site`] with the site's custom response headers applied to whatever
 /// it produces, including the `500` for a failed backend. Shared by
 /// [`dispatch`] and [`dispatch_tunnel`] so both listeners serve a site
 /// identically once it is routed. A proxy rule's upstream response is returned
-/// untouched.
+/// untouched; a gate response gets the site's headers and then
+/// `Cache-Control: no-store`.
 async fn serve_routed<R: BackendResolver>(
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     site: &Site,
     matched: Option<ProxyTarget>,
     route: Option<RouteRule>,
     ctx: RoutedCtx<'_, R>,
 ) -> Result<Response<BoxBody>, ProxyError> {
+    let local = ctx.origin == RequestOrigin::Local;
+    if local && warmup::is_gate_log(req.headers()) {
+        let lines = ctx.resolver.gate_log(site).await;
+        return Ok(gate_response(
+            gate_log_response(lines.as_deref()),
+            ctx.headers.as_deref(),
+        ));
+    }
+    let navigation = warmup::is_navigation(req.method(), req.headers());
+    let admission = ctx
+        .resolver
+        .admit(
+            site,
+            AdmitRequest {
+                origin: ctx.origin,
+                navigation,
+            },
+        )
+        .await;
+    let app_port = ctx.resolver.app_port(site).await;
+    let mut held = None;
+    match admission {
+        Admission::Ready(_) if warmup::is_gate_poll(req.headers()) => {
+            let resp = match app_port {
+                Some(port) if !proxy_fwd::loopback_listening(port).await => {
+                    warming_response(ctx.host, false, local, LOADING_RETRY_AFTER)
+                }
+                _ => gate_ready_response(),
+            };
+            return Ok(gate_response(resp, ctx.headers.as_deref()));
+        }
+        Admission::Ready(Some(lease)) => {
+            req.extensions_mut().insert(lease.clone());
+            held = Some(lease);
+        }
+        Admission::Ready(None) => {}
+        Admission::WarmingUp { retry_after } => {
+            let resp = warming_response(ctx.host, navigation, local, retry_after);
+            return Ok(gate_response(resp, ctx.headers.as_deref()));
+        }
+        Admission::Failed {
+            process,
+            message,
+            log_tail,
+            retry_after,
+        } => {
+            let failure = GateFailure {
+                site: site.name(),
+                process: &process,
+                message: &message,
+                log_tail: &log_tail,
+                retry_after,
+            };
+            let resp = failed_response(ctx.origin, ctx.host, navigation, &failure);
+            return Ok(gate_response(resp, ctx.headers.as_deref()));
+        }
+    }
+
     if let Some(forward) = matched {
         return proxy_fwd::forward(
             req,
@@ -765,12 +980,167 @@ async fn serve_routed<R: BackendResolver>(
             ctx.https,
             ctx.host,
         )
-        .await;
+        .await
+        .map(|resp| hold_lease(resp, held));
     }
 
     let headers = ctx.headers.clone();
+    if let Some(port) = app_port {
+        let forwarded =
+            proxy_fwd::forward_loopback(req, port, ctx.peer_addr.ip(), ctx.https, ctx.host).await?;
+        return Ok(match forwarded {
+            proxy_fwd::Forwarded::Response(resp) => {
+                hold_lease(finish_site_response(Ok(resp), headers.as_deref()), held)
+            }
+            proxy_fwd::Forwarded::Refused => gate_response(
+                warming_response(ctx.host, navigation, local, LOADING_RETRY_AFTER),
+                headers.as_deref(),
+            ),
+        });
+    }
     let result = serve_site(req, site, route, ctx).await;
-    Ok(finish_site_response(result, headers.as_deref()))
+    Ok(hold_lease(
+        finish_site_response(result, headers.as_deref()),
+        held,
+    ))
+}
+
+/// A site-process gate response with the site's custom headers applied, then
+/// its own `Content-Type` restored and `Cache-Control: no-store` inserted last,
+/// so no configured header can retype or cache a loading or failure page. A site's Content-Security-Policy is
+/// dropped: the page is Yerd's own, and its inline style and script would
+/// otherwise be blocked.
+fn gate_response(resp: Response<BoxBody>, headers: Option<&[ResponseHeader]>) -> Response<BoxBody> {
+    let content_type = resp.headers().get(CONTENT_TYPE).cloned();
+    let mut resp = finish_site_response(Ok(resp), headers);
+    let out = resp.headers_mut();
+    if let Some(content_type) = content_type {
+        out.insert(CONTENT_TYPE, content_type);
+    }
+    out.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    out.remove(CONTENT_SECURITY_POLICY);
+    out.remove(CONTENT_SECURITY_POLICY_REPORT_ONLY);
+    resp
+}
+
+/// The `503` for a site whose processes are warming up: the self-refreshing
+/// loading page for a navigation (with the output panel for a `local` one), a
+/// short text body otherwise.
+fn warming_response(
+    host: &str,
+    navigation: bool,
+    local: bool,
+    retry_after: Duration,
+) -> Response<BoxBody> {
+    let secs = retry_after.as_secs().max(1);
+    if navigation {
+        unavailable_response(
+            secs,
+            warmup::GATE_STARTING,
+            "text/html; charset=utf-8",
+            warmup::loading_page(host, secs, local),
+        )
+    } else {
+        unavailable_response(
+            secs,
+            warmup::GATE_STARTING,
+            "text/plain; charset=utf-8",
+            warmup::loading_text().to_owned(),
+        )
+    }
+}
+
+/// The proxy's own answer to the loading page's output fetch: `200` with the
+/// lines as text, or `204` when the site has no processes.
+fn gate_log_response(lines: Option<&[String]>) -> Response<BoxBody> {
+    let (status, body) = match lines {
+        Some(lines) => (
+            StatusCode::OK,
+            owned_bytes_body(warmup::gate_log_text(lines).into_bytes()),
+        ),
+        None => (StatusCode::NO_CONTENT, empty_body()),
+    };
+    Response::builder()
+        .status(status)
+        .header(SERVER, server_header())
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(body)
+        .unwrap_or_else(|_| Response::new(empty_body()))
+}
+
+/// The proxy's own `204` to the loading page's poll once the site is ready,
+/// so the poll is never forwarded to the app.
+fn gate_ready_response() -> Response<BoxBody> {
+    Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header(SERVER, server_header())
+        .header(warmup::GATE_HEADER, warmup::GATE_READY)
+        .body(empty_body())
+        .unwrap_or_else(|_| Response::new(empty_body()))
+}
+
+/// The details of a failed warm-up, as carried by [`Admission::Failed`].
+struct GateFailure<'a> {
+    site: &'a str,
+    process: &'a str,
+    message: &'a str,
+    log_tail: &'a [String],
+    retry_after: Duration,
+}
+
+/// The `503` for a site whose processes failed to start. Only a local request
+/// sees the process name, message and log tail; LAN and tunnel requests get a
+/// generic page or text, so local details never leave the machine.
+fn failed_response(
+    origin: RequestOrigin,
+    host: &str,
+    navigation: bool,
+    failure: &GateFailure<'_>,
+) -> Response<BoxBody> {
+    let secs = failure.retry_after.as_secs().max(1);
+    let local = origin == RequestOrigin::Local;
+    let (content_type, body) = match (local, navigation) {
+        (true, true) => (
+            "text/html; charset=utf-8",
+            warmup::failure_page(
+                host,
+                failure.site,
+                failure.process,
+                failure.message,
+                failure.log_tail,
+                secs,
+            ),
+        ),
+        (true, false) => (
+            "text/plain; charset=utf-8",
+            warmup::failure_text(failure.process, failure.message, failure.log_tail),
+        ),
+        (false, true) => (
+            "text/html; charset=utf-8",
+            warmup::shared_failure_page(host, secs),
+        ),
+        (false, false) => (
+            "text/plain; charset=utf-8",
+            warmup::shared_failure_text().to_owned(),
+        ),
+    };
+    unavailable_response(secs, warmup::GATE_FAILED, content_type, body)
+}
+
+fn unavailable_response(
+    retry_after_secs: u64,
+    gate: &'static str,
+    content_type: &'static str,
+    body: String,
+) -> Response<BoxBody> {
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(SERVER, server_header())
+        .header(RETRY_AFTER, retry_after_secs)
+        .header(warmup::GATE_HEADER, gate)
+        .header(CONTENT_TYPE, content_type)
+        .body(owned_bytes_body(body.into_bytes()))
+        .unwrap_or_else(|_| Response::new(empty_body()))
 }
 
 /// Turn a site or whole-host proxy response, or the error that replaced it,
@@ -786,12 +1156,32 @@ fn finish_site_response(
 
 /// Backend resolution, a WebSocket upgrade, `FrankenPHP`, or the PHP-FPM path
 /// (static files, scripts, routing rules) for a routed site.
+///
+/// For an Insights-enabled site the clock starts before `backend_for`, so
+/// pool spawn time counts as wait. Only the PHP-FPM path records anything; a
+/// failed resolve, an upgrade and `FrankenPHP` discard the clock.
+///
+/// A request path with a hidden (dot-prefixed) segment is refused with `403`
+/// first, before backend resolution, on every listener, and records nothing.
+/// A path Insights ignores ([`is_insights_ignored`]) is served normally but
+/// records nothing.
 async fn serve_site<R: BackendResolver>(
     req: Request<Incoming>,
     site: &Site,
     route: Option<RouteRule>,
     ctx: RoutedCtx<'_, R>,
 ) -> Result<Response<BoxBody>, ProxyError> {
+    if is_hidden_request(req.uri().path()) {
+        return Ok(static_file::hidden_path_response(req.uri().path()));
+    }
+    let tap = ctx
+        .resolver
+        .request_tap()
+        .filter(|tap| tap.is_enabled(site.name()) && !is_insights_ignored(req.uri().path()))
+        .map(|tap| TapCtx {
+            tap,
+            clock: RequestClock::start(),
+        });
     let served_root = site.served_root();
     let allowed_root = site.document_root().to_path_buf();
 
@@ -828,10 +1218,17 @@ async fn serve_site<R: BackendResolver>(
                 ctx.peer_addr,
                 ctx.https,
                 ctx.symlink_protection,
+                tap,
             )
             .await
         }
     }
+}
+
+/// The Insights tap for a request to an enabled site, with its start clock.
+struct TapCtx<'a> {
+    tap: &'a RequestTap,
+    clock: RequestClock,
 }
 
 /// The `Backend::PhpFpm`/`PhpFpmTcp` half of [`serve_site`]: static files,
@@ -851,7 +1248,16 @@ async fn serve_site<R: BackendResolver>(
 /// one request only. On the tunnel listener `prepend` is
 /// [`PrependSource::PublicUrl`] or [`PrependSource::None`], so no token is
 /// ever consumed there.
-#[allow(clippy::too_many_arguments)]
+///
+/// With `tap` set, a served static file is noted, and a forwarded request is
+/// recorded: its body is wrapped in a [`crate::insights::RecordingBody`], or a
+/// forward error sends a `proxy_error` sample at once. Redirects, `403`s and
+/// routing-rule answers record nothing.
+///
+/// A resolved direct script whose path has a hidden (dot-prefixed) component
+/// is refused with `403`, so `/assets.php/.hidden/x.php` cannot reach a script
+/// under a dot directory when `assets.php` is itself a directory.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn serve_php_fpm<R: BackendResolver>(
     mut req: Request<Incoming>,
     backend: Backend,
@@ -865,6 +1271,7 @@ async fn serve_php_fpm<R: BackendResolver>(
     peer_addr: SocketAddr,
     https: bool,
     symlink_protection: bool,
+    tap: Option<TapCtx<'_>>,
 ) -> Result<Response<BoxBody>, ProxyError> {
     let outcome = static_file::try_serve(
         req.method(),
@@ -874,6 +1281,7 @@ async fn serve_php_fpm<R: BackendResolver>(
         symlink_protection,
     )
     .await;
+    note_static_served(tap.as_ref(), site, &outcome);
     if let Some(resp) = resolve_static_outcome(outcome) {
         return Ok(resp);
     }
@@ -885,6 +1293,7 @@ async fn serve_php_fpm<R: BackendResolver>(
         symlink_protection,
     )
     .await;
+    note_static_served(tap.as_ref(), site, &outcome);
     if let Some(resp) = resolve_static_outcome(outcome) {
         return Ok(resp);
     }
@@ -898,6 +1307,12 @@ async fn serve_php_fpm<R: BackendResolver>(
     )
     .await;
     let (script_rel, path_info) = match resolution {
+        script_file::ScriptResolution::Script(script)
+        | script_file::ScriptResolution::ScriptWithPathInfo(script, _)
+            if has_hidden_component(&script) =>
+        {
+            return Ok(static_file::hidden_path_response(req.uri().path()));
+        }
         script_file::ScriptResolution::Script(script) => (Some(script), None),
         script_file::ScriptResolution::ScriptWithPathInfo(script, extra) => {
             (Some(script), Some(extra))
@@ -941,7 +1356,11 @@ async fn serve_php_fpm<R: BackendResolver>(
         }
         _ => None,
     };
-    fcgi::forward(
+    let recording = tap.map(|tap| begin_recording(tap, site, &req, script_rel.as_deref()));
+    let trace = recording
+        .as_ref()
+        .and_then(|(ticket, _, _)| ticket.trace_params());
+    let result = fcgi::forward(
         req,
         backend,
         served_root.to_path_buf(),
@@ -951,8 +1370,66 @@ async fn serve_php_fpm<R: BackendResolver>(
         peer_addr,
         https,
         params,
+        trace,
     )
-    .await
+    .await;
+    match recording {
+        Some((ticket, clock, info)) => finish_recording(result, ticket, clock, info),
+        None => result,
+    }
+}
+
+/// Note a static file answered for an Insights-enabled site. A symlink or
+/// hidden-path `403` and a miss are not noted.
+fn note_static_served(tap: Option<&TapCtx<'_>>, site: &Site, outcome: &static_file::StaticOutcome) {
+    if let (Some(tap), static_file::StaticOutcome::Served(_)) = (tap, outcome) {
+        tap.tap.note_static(site.name());
+    }
+}
+
+/// Mint the Insights ticket and capture the request facts for a request about
+/// to be forwarded to PHP-FPM.
+fn begin_recording(
+    tap: TapCtx<'_>,
+    site: &Site,
+    req: &Request<Incoming>,
+    script_rel: Option<&std::path::Path>,
+) -> (Ticket, RequestClock, RequestInfo) {
+    let ticket = tap.tap.begin(site.name(), site.php().is_legacy());
+    let info = RequestInfo {
+        php: site.php().to_string(),
+        method: req.method().as_str().to_owned(),
+        path: path_and_query_or_root(req.uri()).to_owned(),
+        script: script_rel.map(|rel| rel.to_string_lossy().replace('\\', "/")),
+    };
+    (ticket, tap.clock, info)
+}
+
+/// Hand the forward result to the ticket: a response gets a recording body,
+/// an error sends a `proxy_error` sample. The result itself is unchanged.
+fn finish_recording(
+    result: Result<Response<BoxBody>, ProxyError>,
+    ticket: Ticket,
+    clock: RequestClock,
+    info: RequestInfo,
+) -> Result<Response<BoxBody>, ProxyError> {
+    match result {
+        Ok(resp) => {
+            let (parts, body) = resp.into_parts();
+            let content_type = parts
+                .headers
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok());
+            let body = ticket
+                .record(clock, info, parts.status.as_u16(), content_type, body)
+                .boxed();
+            Ok(Response::from_parts(parts, body))
+        }
+        Err(e) => {
+            ticket.proxy_error(clock, info);
+            Err(e)
+        }
+    }
 }
 
 fn path_and_query_or_root(uri: &http::Uri) -> &str {
@@ -1112,17 +1589,30 @@ fn consume_login_token_if_present<B, L: LoginTokenConsumer + ?Sized>(
     if !req.uri().path().starts_with("/wp-admin") {
         return None;
     }
+    take_login_token(req, site_name, login_tokens)
+}
+
+/// Consume the [`LOGIN_TOKEN_PARAM`] token on `req` for `scope`, if present
+/// and valid. On success the token is stripped from `req`'s URI, so it never
+/// reaches PHP or request logging, and the payload chosen at mint time is
+/// returned.
+fn take_login_token<B, L: LoginTokenConsumer + ?Sized>(
+    req: &mut Request<B>,
+    scope: &str,
+    login_tokens: &L,
+) -> Option<String> {
     let token = query::get_param(req.uri().query(), LOGIN_TOKEN_PARAM).map(str::to_owned)?;
-    let target_user = login_tokens.consume(site_name, &token)?;
+    let payload = login_tokens.consume(scope, &token)?;
     let stripped = query::strip_param(path_and_query_or_root(req.uri()), LOGIN_TOKEN_PARAM);
     if let Ok(new_uri) = stripped.parse::<http::Uri>() {
         *req.uri_mut() = new_uri;
     }
-    Some(target_user)
+    Some(payload)
 }
 
 /// Turn a [`static_file::StaticOutcome`] into a response to return
-/// immediately, or `None` to fall through to the front controller.
+/// immediately, or `None` to fall through to the front controller. A symlink
+/// escape and a hidden path both become a `403`.
 fn resolve_static_outcome(outcome: static_file::StaticOutcome) -> Option<Response<BoxBody>> {
     match outcome {
         static_file::StaticOutcome::Served(resp) => Some(resp),
@@ -1135,6 +1625,9 @@ fn resolve_static_outcome(outcome: static_file::StaticOutcome) -> Option<Respons
             &resolved,
             &allowed_root,
         )),
+        static_file::StaticOutcome::Hidden { requested_path } => {
+            Some(static_file::hidden_path_response(&requested_path))
+        }
         static_file::StaticOutcome::NotFound => None,
     }
 }
@@ -1227,6 +1720,8 @@ enum Routed {
         /// The proxy's configured response headers, applied in [`dispatch`].
         headers: Option<Arc<[ResponseHeader]>>,
     },
+    /// A daemon-owned web tool, served by [`serve_web_tool`].
+    WebTool(WebTool),
     /// A synthetic response to return directly.
     Respond(Response<BoxBody>),
 }
@@ -1281,6 +1776,7 @@ async fn resolve_request(
                 headers: guard.shared_response_headers(proxy.name()),
             });
         }
+        Some(Route::WebTool(tool)) => return Ok(Routed::WebTool(tool.clone())),
         None => {}
     }
     if !unbound::is_loopback_host(host) {
@@ -1557,6 +2053,18 @@ fn not_found_response() -> Response<BoxBody> {
         .header(SERVER, server_header())
         .header(CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(bytes_body(b"No site matches this Host.\n"))
+        .unwrap_or_else(|_| Response::new(empty_body()))
+}
+
+/// `421 Misdirected Request` for a LAN-port request whose `Host` is neither an
+/// IP literal nor one of the site's own names, so a DNS-rebinding page can't
+/// read the site.
+fn misdirected_response() -> Response<BoxBody> {
+    Response::builder()
+        .status(StatusCode::MISDIRECTED_REQUEST)
+        .header(SERVER, server_header())
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(bytes_body(b"This port only answers to its IP address.\n"))
         .unwrap_or_else(|_| Response::new(empty_body()))
 }
 
@@ -2247,5 +2755,132 @@ mod classify_fallthrough_tests {
             };
             f.write_str(label)
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod gate_response_tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    async fn body_text(resp: Response<BoxBody>) -> String {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn failure() -> GateFailure<'static> {
+        static TAIL: [String; 0] = [];
+        GateFailure {
+            site: "app",
+            process: "secret-worker",
+            message: "token=hunter2",
+            log_tail: &TAIL,
+            retry_after: Duration::from_secs(10),
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_origins_never_see_failure_details() {
+        let tail = vec!["DB_PASSWORD=hunter2".to_owned()];
+        let detailed = GateFailure {
+            log_tail: &tail,
+            ..failure()
+        };
+        for origin in [RequestOrigin::Lan, RequestOrigin::Tunnel] {
+            for navigation in [true, false] {
+                let resp = failed_response(origin, "app.test", navigation, &detailed);
+                assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(resp.headers()[RETRY_AFTER], "10");
+                assert_eq!(resp.headers()[warmup::GATE_HEADER], warmup::GATE_FAILED);
+                let body = body_text(resp).await;
+                let markup = body
+                    .rsplit_once("</style>")
+                    .map_or(body.as_str(), |(_, rest)| rest);
+                for secret in ["secret-worker", "hunter2", "DB_PASSWORD"] {
+                    assert!(
+                        !markup.contains(secret),
+                        "{origin:?} nav={navigation}: {body}"
+                    );
+                }
+                assert!(body.contains("failed to start"), "{body}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn local_origin_sees_failure_details() {
+        let tail = vec!["line one".to_owned()];
+        let detailed = GateFailure {
+            log_tail: &tail,
+            ..failure()
+        };
+        for navigation in [true, false] {
+            let resp = failed_response(RequestOrigin::Local, "app.test", navigation, &detailed);
+            let body = body_text(resp).await;
+            assert!(body.contains("secret-worker"), "{body}");
+            assert!(body.contains("line one"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn warming_response_shapes() {
+        let nav = warming_response("app.test", true, true, Duration::from_secs(2));
+        assert_eq!(nav.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(nav.headers()[RETRY_AFTER], "2");
+        assert_eq!(nav.headers()[CONTENT_TYPE], "text/html; charset=utf-8");
+        assert_eq!(nav.headers()[warmup::GATE_HEADER], warmup::GATE_STARTING);
+        assert!(body_text(nav).await.contains("http-equiv=\"refresh\""));
+        let api = warming_response("app.test", false, true, Duration::from_millis(10));
+        assert_eq!(api.headers()[RETRY_AFTER], "1");
+        assert_eq!(api.headers()[CONTENT_TYPE], "text/plain; charset=utf-8");
+        assert_eq!(api.headers()[warmup::GATE_HEADER], warmup::GATE_STARTING);
+    }
+
+    #[tokio::test]
+    async fn warming_page_offers_output_only_locally() {
+        let local = warming_response("app.test", true, true, Duration::from_secs(2));
+        assert!(body_text(local).await.contains("id=\"output\""));
+        let shared = warming_response("app.test", true, false, Duration::from_secs(2));
+        assert!(!body_text(shared).await.contains("id=\"output\""));
+    }
+
+    #[tokio::test]
+    async fn gate_log_response_shapes() {
+        let lines = vec!["\u{1b}[1mbuilding\u{1b}[0m".to_owned()];
+        let resp = gate_log_response(Some(&lines));
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[CONTENT_TYPE], "text/plain; charset=utf-8");
+        assert_eq!(body_text(resp).await, "building\n");
+        assert_eq!(gate_log_response(None).status(), StatusCode::NO_CONTENT);
+    }
+
+    #[test]
+    fn gate_response_forces_no_store_over_site_headers() {
+        let headers = [
+            ResponseHeader::new("Cache-Control", "public, max-age=600").unwrap(),
+            ResponseHeader::new("X-Site", "yes").unwrap(),
+            ResponseHeader::new("Content-Security-Policy", "default-src 'self'").unwrap(),
+            ResponseHeader::new("Content-Security-Policy-Report-Only", "script-src 'none'")
+                .unwrap(),
+            ResponseHeader::new("Content-Type", "application/json").unwrap(),
+        ];
+        let resp = gate_response(
+            warming_response("app.test", true, true, Duration::from_secs(2)),
+            Some(&headers),
+        );
+        let values: Vec<_> = resp.headers().get_all(CACHE_CONTROL).iter().collect();
+        assert_eq!(values, ["no-store"]);
+        assert_eq!(resp.headers()["x-site"], "yes");
+        assert_eq!(resp.headers()[CONTENT_TYPE], "text/html; charset=utf-8");
+        assert!(!resp.headers().contains_key(CONTENT_SECURITY_POLICY));
+        assert!(!resp
+            .headers()
+            .contains_key(CONTENT_SECURITY_POLICY_REPORT_ONLY));
     }
 }

@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { Antenna, Layers, Play, Radio, Trash2 } from "lucide-vue-next";
-import { computed } from "vue";
+import { computed, ref } from "vue";
+import { useI18n } from "vue-i18n";
 
 import Button from "@/components/ui/Button.vue";
+import ConfirmDialog from "@/components/ui/ConfirmDialog.vue";
 import Spinner from "@/components/ui/Spinner.vue";
 import type { DumpsBusy } from "@/composables/useDumps";
+import { useTld } from "@/composables/useTld";
 import type { DumpsStatusResponse } from "@/ipc/types";
 import {
   type ChipKey,
@@ -21,7 +24,7 @@ import { CHIP_TONE, cn } from "@/lib/utils";
 
 /**
  * The captured requests: a "Requests" header with Keep history and Clear, then
- * the rows. `list` is the column beside the detail (wide windows and the Dumps
+ * the rows. The daemon's clear is global, so Clear says so and asks first. `list` is the column beside the detail (wide windows and the Dumps
  * window); `table` spans the window (compact) with METHOD to AT columns, where
  * a click opens the detail drawer and no row stays highlighted. With nothing
  * captured it shows the paused state (with Resume) or the waiting state.
@@ -47,14 +50,19 @@ const emit = defineEmits<{
   clearFilter: [];
 }>();
 
+const { t } = useI18n();
+const tld = useTld();
+const confirmClear = ref(false);
 const persist = computed(() => props.status?.persist ?? false);
 const paused = computed(() => !!props.status && !props.status.enabled);
 const noMatch = computed(() =>
-  props.query.trim() ? `No requests match “${props.query.trim()}”` : `No requests with ${chipLabel(props.category).toLowerCase()}`,
+  props.query.trim()
+    ? t("dumps.requests.noMatch", { query: props.query.trim() })
+    : t("dumps.requests.noCategory", { category: chipLabel(props.category).toLowerCase() }),
 );
 
 function sub(r: DumpRequest): string {
-  if (!r.summary) return `No request summary · ${eventsLabel(r.events.length)}`;
+  if (!r.summary) return `${t("dumps.noSummary")} · ${eventsLabel(r.events.length)}`;
   const parts = [r.site, eventsLabel(r.events.length)];
   if (r.summary.durationMs != null) parts.push(listDuration(r.summary.durationMs));
   return parts.filter(Boolean).join(" · ");
@@ -66,7 +74,7 @@ const TABLE_COLS = "grid grid-cols-[70px_64px_minmax(0,1fr)_140px_70px_80px_80px
 <template>
   <div class="flex min-h-0 flex-col" data-testid="dumps-requests" :data-layout="layout">
     <div class="flex h-[46px] shrink-0 items-center gap-2 pr-4">
-      <h3 class="text-[15px] font-semibold">Requests</h3>
+      <h3 class="text-[15px] font-semibold">{{ $t("dumps.requests.title") }}</h3>
       <span
         class="inline-flex h-5 min-w-[25px] items-center justify-center rounded-full bg-muted px-2 text-[11px] font-semibold text-muted-foreground"
         data-testid="requests-count"
@@ -84,21 +92,21 @@ const TABLE_COLS = "grid grid-cols-[70px_64px_minmax(0,1fr)_140px_70px_80px_80px
           "
           :disabled="!status || busy === 'persist'"
           :aria-pressed="persist"
-          title="Keep requests when new ones arrive"
+          :title="$t('dumps.requests.keepHistoryTitle')"
           @click="emit('togglePersist', !persist)"
         >
           <Spinner v-if="busy === 'persist'" class="size-3.5 text-current" />
           <Layers v-else :class="cn('size-3.5', persist && 'text-brand')" />
-          Keep history
+          {{ $t("dumps.requests.keepHistory") }}
         </button>
         <Button
           variant="outline"
           size="icon"
           class="size-[30px]"
           :disabled="total === 0 || busy === 'clear'"
-          aria-label="Clear dumps"
-          title="Clear dumps"
-          @click="emit('clear')"
+          :aria-label="$t('dumps.requests.clearAll')"
+          :title="$t('dumps.requests.clearAll')"
+          @click="confirmClear = true"
         >
           <Spinner v-if="busy === 'clear'" class="size-3.5" />
           <Trash2 v-else class="!size-3.5" />
@@ -117,20 +125,20 @@ const TABLE_COLS = "grid grid-cols-[70px_64px_minmax(0,1fr)_140px_70px_80px_80px
           <Radio v-else class="size-5" aria-hidden="true" />
         </span>
         <template v-if="paused">
-          <p class="mt-4 text-[15px] font-semibold">Interception is paused</p>
+          <p class="mt-4 text-[15px] font-semibold">{{ $t("dumps.requests.pausedTitle") }}</p>
           <p class="mt-1.5 max-w-sm text-[13px] text-muted-foreground">
-            Nothing is captured while paused. Resume to stream dumps again.
+            {{ $t("dumps.requests.pausedBody") }}
           </p>
           <Button size="sm" class="mt-5" :disabled="busy === 'enabled'" @click="emit('resume')">
             <Spinner v-if="busy === 'enabled'" class="text-current" />
             <Play v-else />
-            Resume
+            {{ $t("dumps.requests.resume") }}
           </Button>
         </template>
         <template v-else>
-          <p class="mt-4 text-[15px] font-semibold">Waiting for dumps…</p>
+          <p class="mt-4 text-[15px] font-semibold">{{ $t("dumps.requests.waitingTitle") }}</p>
           <p class="mt-1.5 max-w-sm text-[13px] text-muted-foreground">
-            Load any page on a .test site. Only web requests are captured, not artisan or queue workers.
+            {{ $t("dumps.requests.waitingBody", { tld }) }}
           </p>
         </template>
       </div>
@@ -146,7 +154,7 @@ const TABLE_COLS = "grid grid-cols-[70px_64px_minmax(0,1fr)_140px_70px_80px_80px
           class="mt-1.5 text-[13px] font-semibold text-brand hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           @click="emit('clearFilter')"
         >
-          Clear filter
+          {{ $t("dumps.clearFilter") }}
         </button>
       </div>
 
@@ -184,7 +192,10 @@ const TABLE_COLS = "grid grid-cols-[70px_64px_minmax(0,1fr)_140px_70px_80px_80px
           :class="cn(TABLE_COLS, 'px-2.5 pb-1.5 pt-1 text-[11px] font-medium uppercase tracking-[0.6px] text-faint')"
           aria-hidden="true"
         >
-          <span>Method</span><span>Status</span><span>Path</span><span>Site</span><span>Events</span><span>Time</span><span>At</span>
+          <span>{{ $t("dumps.requests.colMethod") }}</span><span>{{ $t("dumps.requests.colStatus") }}</span
+          ><span>{{ $t("dumps.requests.colPath") }}</span><span>{{ $t("dumps.requests.colSite") }}</span
+          ><span>{{ $t("dumps.requests.colEvents") }}</span><span>{{ $t("dumps.requests.colTime") }}</span
+          ><span>{{ $t("dumps.requests.colAt") }}</span>
         </div>
         <button
           v-for="r in requests"
@@ -208,7 +219,7 @@ const TABLE_COLS = "grid grid-cols-[70px_64px_minmax(0,1fr)_140px_70px_80px_80px
             </span>
           </span>
           <span v-if="r.summary" class="truncate font-mono text-[13px] font-semibold">{{ r.summary.uri }}</span>
-          <span v-else class="truncate text-[13px] text-muted-foreground">No request summary</span>
+          <span v-else class="truncate text-[13px] text-muted-foreground">{{ $t("dumps.noSummary") }}</span>
           <span class="truncate font-mono text-xs text-muted-foreground">{{ r.site }}</span>
           <span class="text-xs text-muted-foreground">{{ r.events.length }}</span>
           <span class="truncate font-mono text-xs text-muted-foreground">
@@ -223,8 +234,19 @@ const TABLE_COLS = "grid grid-cols-[70px_64px_minmax(0,1fr)_140px_70px_80px_80px
         class="mt-3 px-3.5 text-xs text-faint"
         data-testid="history-footnote"
       >
-        History off keeps the 25 most recent requests. On keeps everything, up to 2,000 events.
+        {{ $t("dumps.requests.historyFootnote") }}
       </p>
     </div>
+
+    <ConfirmDialog
+      v-model:open="confirmClear"
+      :title="$t('dumps.requests.confirmTitle')"
+      :confirm-label="$t('dumps.requests.confirmLabel')"
+      tone="danger"
+      :icon="Trash2"
+      @confirm="emit('clear')"
+    >
+      {{ $t("dumps.requests.confirmBody") }}
+    </ConfirmDialog>
   </div>
 </template>

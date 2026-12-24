@@ -20,6 +20,10 @@ tauri-build = { version = "2", features = [] }
 yerd-core     = { path = "../../../crates/yerd-core" }
 yerd-ipc      = { path = "../../../crates/yerd-ipc", features = ["transport"] }
 yerd-platform = { path = "../../../crates/yerd-platform" }
+# The persisted `language` is the bridge's fallback while the daemon is down,
+# matching the CLI; `yerd-i18n` holds the tray and native-menu catalogs.
+yerd-config   = { path = "../../../crates/yerd-config" }
+yerd-i18n     = { path = "../../../crates/yerd-i18n" }
 # Pure `is_check_due` due-check for the launch-time auto-update trigger
 # (tray.rs) - reuses the same decision crate the daemon uses rather than
 # reimplementing the cadence in the GUI.
@@ -51,6 +55,10 @@ semver       = { workspace = true }
 # is bundled (Tauri externalBin), so there's no runtime download — the former
 # reqwest/flate2/tar/hex install stack is gone.
 sha2 = { workspace = true }
+
+# SVG QR codes for LAN and share URLs (the `qr_svg` command), the same crate
+# the CLI renders its terminal codes with.
+qrcode = { workspace = true }
 
 # Linux only: pin the GTK program name so the Wayland app_id matches our
 # .desktop entry (yerd-gui.desktop) for the taskbar/dock icon, and reach the
@@ -95,11 +103,14 @@ security-framework-sys = "2"
 core-foundation        = "0.9"
 core-foundation-sys    = "0.8"
 pem                    = { workspace = true }
+# Turns the tray quick panel (tray_panel.rs) into a non-activating NSPanel so
+# opening it neither activates Yerd nor raises the main window. Needs tauri's
+# macos-private-api (enabled above).
+tauri-nspanel          = "2.1"
 
 [dev-dependencies]
 tokio       = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 tempfile    = { workspace = true }
-yerd-config = { path = "../../../crates/yerd-config" }
 
 # This crate wraps a macro-heavy framework (Tauri). It deliberately does NOT opt
 # into the strict workspace lints (pedantic / missing_docs would fire on

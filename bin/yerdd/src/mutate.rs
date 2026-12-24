@@ -19,12 +19,16 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use yerd_config::{Config, DomainDelta};
+use yerd_config::{Config, DomainDelta, SiteProcessesConfigEntry};
+use yerd_core::laravel_app::AppFramework;
+use yerd_core::site_process::{SiteProcess, SiteProcessDefaultField, SiteProcessSet};
+use yerd_core::Language;
 use yerd_core::{
     Domain, PhpVersion, ProxyRule, ProxySite, ResponseHeader, RouteRule, Site, SiteKind,
     SiteRouter, UpstreamTarget,
 };
-use yerd_ipc::{ErrorCode, Request};
+use yerd_i18n::tr;
+use yerd_ipc::{ErrorCode, Request, SiteProcessSpec};
 
 /// A mutation that could not be applied. The inner string is a
 /// human-readable message; [`error_code`] maps the variant to the wire
@@ -40,13 +44,21 @@ pub enum MutateError {
     /// The request was structurally rejected (bad path or bad site name).
     #[error("{0}")]
     Invalid(String),
+    /// A setting value failed validation (a site-process definition, its
+    /// per-site overrides, or the global site-process defaults).
+    #[error("{0}")]
+    InvalidSetting(String),
+    /// No port is free for the change, such as every LAN port being taken.
+    #[error("{0}")]
+    NoFreePort(String),
 }
 
-/// A successfully applied mutation, carrying a one-line human summary for the
-/// CLI.
+/// A successfully applied mutation, carrying a one-line summary for the daemon
+/// log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
-    /// Short human-readable description of what changed.
+    /// Short description of what changed. Always English, like the rest of the
+    /// log, whatever language the user picked.
     pub summary: String,
 }
 
@@ -67,12 +79,11 @@ fn override_key(site: &Site) -> String {
 /// `name_lc` must already be lowercased, as every handler lowercases the request
 /// name before looking anything up.
 pub(crate) fn not_found_site(cfg: &Config, name_lc: &str) -> MutateError {
+    let lang = cfg.language.unwrap_or_default();
     if cfg.proxies.iter().any(|p| p.name() == name_lc) {
-        MutateError::NotFound(format!(
-            "no site named {name_lc} ({name_lc} is a proxy - this command applies only to sites)"
-        ))
+        MutateError::NotFound(tr!(lang, "daemon-mutate-no-site-is-proxy", name = name_lc))
     } else {
-        MutateError::NotFound(format!("no site named {name_lc}"))
+        MutateError::NotFound(tr!(lang, "daemon-mutate-no-site", name = name_lc))
     }
 }
 
@@ -81,13 +92,15 @@ pub(crate) fn not_found_site(cfg: &Config, name_lc: &str) -> MutateError {
 /// `router` is the **pre-mutation** live router - read here so a `SetPhp` on a
 /// parked site can recover that site's `document_root`. `canonical` is the
 /// already-canonicalised directory for `Park`/`Link`. `default_php` is the
-/// version assigned to newly linked sites.
+/// version a newly linked site gets; the site is unpinned and follows it.
 ///
 /// Pure: no filesystem, clock, or environment access. Only the site-, group- and
-/// favourite-mutation variants are handled; anything else is
-/// [`MutateError::Invalid`] (the I/O wrapper never routes `Ping`/`ListSites`
-/// here). The group and favourite variants ignore `router`/`canonical`/
-/// `default_php`, since both are config-only overlays.
+/// favourite-mutation variants and the global default-PHP switch are handled;
+/// anything else is [`MutateError::Invalid`] (the I/O wrapper never routes
+/// `Ping`/`ListSites` here). The group and favourite variants ignore
+/// `router`/`canonical`/`default_php`, since both are config-only overlays. The
+/// default-PHP switch ignores `router`/`canonical` and only sets
+/// `cfg.php.default`; its legacy and installed checks stay in the I/O wrapper.
 pub fn apply(
     cfg: &mut Config,
     router: &SiteRouter,
@@ -95,12 +108,14 @@ pub fn apply(
     canonical: Option<PathBuf>,
     default_php: PhpVersion,
 ) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     match req {
         Request::Park { .. } => apply_park(cfg, canonical),
         Request::Link { name, .. } => apply_link(cfg, name, canonical, default_php),
         Request::Unpark { path } => Ok(apply_unpark(cfg, path)),
         Request::Unlink { name } => apply_unlink(cfg, router, name),
         Request::SetPhp { name, version } => apply_set_php(cfg, router, name, *version),
+        Request::ClearPhp { name } => apply_clear_php(cfg, router, name),
         Request::SetSecure { name, secure } => apply_set_secure(cfg, router, name, *secure),
         Request::SetWordpressAutoLogin {
             name,
@@ -150,19 +165,51 @@ pub fn apply(
         Request::SetSiteFavourite { site, favourite } => {
             apply_set_site_favourite(cfg, site, *favourite)
         }
-        _ => Err(MutateError::Invalid("unsupported request".into())),
+        Request::AddSiteProcess { .. }
+        | Request::UpdateSiteProcess { .. }
+        | Request::RemoveSiteProcess { .. }
+        | Request::SetSiteProcessSettings { .. }
+        | Request::SetSiteProcessDefaults { .. } => apply_site_process(cfg, router, req),
+        Request::SetLaravelRustServer { site, enabled } => {
+            apply_set_app_server(cfg, router, site, *enabled, AppFramework::Rust)
+        }
+        Request::SetLaravelGoServer { site, enabled } => {
+            apply_set_app_server(cfg, router, site, *enabled, AppFramework::Go)
+        }
+        Request::SetDefaultPhp { version } => Ok(apply_set_default_php(cfg, *version)),
+        _ => Err(MutateError::Invalid(tr!(
+            lang,
+            "daemon-mutate-unsupported-request"
+        ))),
+    }
+}
+
+fn apply_set_default_php(cfg: &mut Config, version: PhpVersion) -> Applied {
+    cfg.php.default = version;
+    Applied {
+        summary: format!("default php={version}"),
     }
 }
 
 fn apply_park(cfg: &mut Config, canonical: Option<PathBuf>) -> Result<Applied, MutateError> {
-    let path = canonical.ok_or_else(|| MutateError::Invalid("park requires a path".into()))?;
+    let lang = cfg.language.unwrap_or_default();
+    let path = canonical
+        .ok_or_else(|| MutateError::Invalid(tr!(lang, "daemon-mutate-park-needs-path")))?;
     let stored = path.to_string_lossy().into_owned();
     let added = cfg.parked.paths.insert(stored.clone());
     Ok(Applied {
         summary: if added {
-            format!("parked {stored}")
+            tr!(
+                yerd_core::Language::En,
+                "daemon-mutate-parked",
+                path = stored
+            )
         } else {
-            format!("already parked {stored}")
+            tr!(
+                yerd_core::Language::En,
+                "daemon-mutate-already-parked",
+                path = stored
+            )
         },
     })
 }
@@ -176,13 +223,23 @@ fn apply_link(
     canonical: Option<PathBuf>,
     default_php: PhpVersion,
 ) -> Result<Applied, MutateError> {
-    let path = canonical.ok_or_else(|| MutateError::Invalid("link requires a path".into()))?;
-    let site = Site::linked(name, path, default_php)
-        .map_err(|e| MutateError::Invalid(format!("invalid site name: {e}")))?;
+    let lang = cfg.language.unwrap_or_default();
+    let path = canonical
+        .ok_or_else(|| MutateError::Invalid(tr!(lang, "daemon-mutate-link-needs-path")))?;
+    let mut site = Site::linked(name, path, default_php).map_err(|e| {
+        MutateError::Invalid(tr!(
+            lang,
+            "daemon-mutate-invalid-site-name",
+            error = e.to_string()
+        ))
+    })?;
+    site.set_php_pinned(false);
     let name_lc = site.name().to_owned();
     if cfg.linked.iter().any(|s| s.name() == name_lc) {
-        return Err(MutateError::AlreadyExists(format!(
-            "site already linked: {name_lc}"
+        return Err(MutateError::AlreadyExists(tr!(
+            lang,
+            "daemon-mutate-already-linked",
+            name = name_lc
         )));
     }
     let docroot_key = override_key(&site);
@@ -198,12 +255,28 @@ fn apply_link(
     if let Some(headers) = cfg.response_headers.parked.remove(&docroot_key) {
         cfg.response_headers.linked.insert(name_lc.clone(), headers);
     }
+    if let Some(entry) = cfg.site_processes.parked.remove(&docroot_key) {
+        cfg.site_processes.linked.insert(name_lc.clone(), entry);
+    }
+    if let Some(port) = cfg.laravel_rust.parked.remove(&docroot_key) {
+        cfg.laravel_rust.linked.insert(name_lc.clone(), port);
+    }
+    if let Some(port) = cfg.laravel_go.parked.remove(&docroot_key) {
+        cfg.laravel_go.linked.insert(name_lc.clone(), port);
+    }
+    if let Some(port) = cfg.lan_ports.parked.remove(&docroot_key) {
+        cfg.lan_ports.linked.insert(name_lc.clone(), port);
+    }
     if let Some(at) = cfg.added.parked.get(&docroot_key).copied() {
         cfg.added.linked.insert(name_lc.clone(), at);
     }
     cfg.linked.push(site);
     Ok(Applied {
-        summary: format!("linked {name_lc}"),
+        summary: tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-linked",
+            name = name_lc
+        ),
     })
 }
 
@@ -223,72 +296,97 @@ fn apply_unpark(cfg: &mut Config, path: &str) -> Applied {
     cfg.domains.parked.retain(|docroot, _| keep(docroot));
     cfg.proxy_rules.parked.retain(|docroot, _| keep(docroot));
     cfg.route_rules.parked.retain(|docroot, _| keep(docroot));
+    cfg.site_processes.parked.retain(|docroot, _| keep(docroot));
+    cfg.laravel_rust.parked.retain(|docroot, _| keep(docroot));
+    cfg.laravel_go.parked.retain(|docroot, _| keep(docroot));
+    cfg.lan_ports.parked.retain(|docroot, _| keep(docroot));
     cfg.response_headers
         .parked
         .retain(|docroot, _| keep(docroot));
     Applied {
         summary: if removed {
-            format!("un-parked {path}")
+            tr!(
+                yerd_core::Language::En,
+                "daemon-mutate-unparked",
+                path = path
+            )
         } else {
-            format!("{path} was not parked")
+            tr!(
+                yerd_core::Language::En,
+                "daemon-mutate-not-parked",
+                path = path
+            )
         },
     }
 }
 
-/// True when `docroot` is `root` itself or a path directly beneath it. Pure
-/// string containment (no filesystem): a parked site's document root is
-/// `<root>/<dir>`, so `docroot == root` or `docroot` starts with `root` plus a
-/// path separator.
+/// True when `docroot` is `root` itself or a path beneath it. Compares path
+/// components without touching the filesystem, so `/srv-backup/app` is not
+/// under `/srv` and everything is under `/`.
 fn is_under_root(docroot: &str, root: &str) -> bool {
-    if docroot == root {
-        return true;
-    }
-    let sep = std::path::MAIN_SEPARATOR;
-    docroot
-        .strip_prefix(root)
-        .is_some_and(|rest| rest.starts_with(sep))
+    docroot == root || std::path::Path::new(docroot).starts_with(root)
 }
 
 /// Unlinks `name`. Its linked-side domain delta is migrated back to the parked
 /// side (keyed by document-root) when the directory is still an immediate child
 /// of a parked root and will thus re-appear as a parked site - the reverse of
 /// `apply_link`'s promotion; otherwise the site vanishes and the delta is dropped.
+/// Site processes and the Laravel Rust and Laravel Go ports move back the same way, except
+/// that an entry the parked site already has (added while a link aliased its
+/// folder) is kept rather than overwritten.
 fn apply_unlink(cfg: &mut Config, router: &SiteRouter, name: &str) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let name_lc = name.to_ascii_lowercase();
     let Some(site) = cfg.linked.iter().find(|s| s.name() == name_lc) else {
-        return if router.get(&name_lc).is_some() {
-            Err(MutateError::NotFound(format!(
-                "{name_lc} is a parked site, not linked — unpark its directory instead"
-            )))
-        } else {
-            Err(not_found_site(cfg, &name_lc))
-        };
+        return Err(unlink_not_found(cfg, router, lang, &name_lc));
     };
     let docroot_key = override_key(site);
     let reparks = parent_is_parked_root(cfg, &docroot_key);
     cfg.linked.retain(|s| s.name() != name_lc);
-    if let Some(delta) = cfg.domains.linked.remove(&name_lc) {
-        if reparks {
-            cfg.domains.parked.insert(docroot_key.clone(), delta);
-        }
-    }
-    if let Some(rules) = cfg.proxy_rules.linked.remove(&name_lc) {
-        if reparks {
-            cfg.proxy_rules.parked.insert(docroot_key.clone(), rules);
-        }
-    }
-    if let Some(rules) = cfg.route_rules.linked.remove(&name_lc) {
-        if reparks {
-            cfg.route_rules.parked.insert(docroot_key.clone(), rules);
-        }
-    }
-    if let Some(headers) = cfg.response_headers.linked.remove(&name_lc) {
-        if reparks {
-            cfg.response_headers
-                .parked
-                .insert(docroot_key.clone(), headers);
-        }
-    }
+    let target = reparks.then_some(docroot_key.as_str());
+    repark_replacing(
+        &mut cfg.domains.linked,
+        &mut cfg.domains.parked,
+        &name_lc,
+        target,
+    );
+    repark_replacing(
+        &mut cfg.proxy_rules.linked,
+        &mut cfg.proxy_rules.parked,
+        &name_lc,
+        target,
+    );
+    repark_replacing(
+        &mut cfg.route_rules.linked,
+        &mut cfg.route_rules.parked,
+        &name_lc,
+        target,
+    );
+    repark_replacing(
+        &mut cfg.response_headers.linked,
+        &mut cfg.response_headers.parked,
+        &name_lc,
+        target,
+    );
+    repark_keeping(
+        &mut cfg.laravel_rust.linked,
+        &mut cfg.laravel_rust.parked,
+        &name_lc,
+        target,
+    );
+    repark_keeping(
+        &mut cfg.laravel_go.linked,
+        &mut cfg.laravel_go.parked,
+        &name_lc,
+        target,
+    );
+    repark_keeping(
+        &mut cfg.lan_ports.linked,
+        &mut cfg.lan_ports.parked,
+        &name_lc,
+        target,
+    );
+    repark_site_processes(cfg, lang, &name_lc, target)?;
     let added_at = cfg.added.linked.remove(&name_lc);
     if reparks {
         cfg.added
@@ -297,8 +395,114 @@ fn apply_unlink(cfg: &mut Config, router: &SiteRouter, name: &str) -> Result<App
             .or_insert(added_at.unwrap_or(0));
     }
     Ok(Applied {
-        summary: format!("unlinked {name_lc}"),
+        summary: tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-unlinked",
+            name = name_lc
+        ),
     })
+}
+
+fn unlink_not_found(
+    cfg: &Config,
+    router: &SiteRouter,
+    lang: Language,
+    name_lc: &str,
+) -> MutateError {
+    if router.get(name_lc).is_some() {
+        MutateError::NotFound(tr!(lang, "daemon-mutate-unlink-parked", name = name_lc))
+    } else {
+        not_found_site(cfg, name_lc)
+    }
+}
+
+/// Remove `name`'s linked entry and, when it reparks under `docroot_key`, move
+/// it to the parked side, overwriting any parked entry.
+fn repark_replacing<V>(
+    linked: &mut BTreeMap<String, V>,
+    parked: &mut BTreeMap<String, V>,
+    name: &str,
+    docroot_key: Option<&str>,
+) {
+    if let (Some(value), Some(key)) = (linked.remove(name), docroot_key) {
+        parked.insert(key.to_owned(), value);
+    }
+}
+
+/// Like [`repark_replacing`], but keeps a parked entry that already exists.
+fn repark_keeping<V>(
+    linked: &mut BTreeMap<String, V>,
+    parked: &mut BTreeMap<String, V>,
+    name: &str,
+    docroot_key: Option<&str>,
+) {
+    if let (Some(value), Some(key)) = (linked.remove(name), docroot_key) {
+        parked.entry(key.to_owned()).or_insert(value);
+    }
+}
+
+/// Move `name`'s site processes to the parked side unless the parked site
+/// already has some, retargeting its app servers at the parked twin's ports.
+fn repark_site_processes(
+    cfg: &mut Config,
+    lang: Language,
+    name: &str,
+    docroot_key: Option<&str>,
+) -> Result<(), MutateError> {
+    let Some(entry) = cfg.site_processes.linked.remove(name) else {
+        return Ok(());
+    };
+    let Some(key) = docroot_key else {
+        return Ok(());
+    };
+    if cfg.site_processes.parked.contains_key(key) {
+        return Ok(());
+    }
+    let rust_twin = cfg.laravel_rust.parked.get(key).copied();
+    let go_twin = cfg.laravel_go.parked.get(key).copied();
+    let entry = retarget_app_server(lang, entry, AppFramework::Rust, rust_twin)?;
+    let entry = retarget_app_server(lang, entry, AppFramework::Go, go_twin)?;
+    cfg.site_processes.parked.insert(key.to_owned(), entry);
+    Ok(())
+}
+
+/// Point `framework`'s managed server process carried over by an unlink at
+/// the parked twin's own port in that framework's table, so the moved process
+/// never waits on the released linked port. Left alone when the twin has no
+/// port or the process already matches.
+fn retarget_app_server(
+    lang: Language,
+    mut entry: SiteProcessesConfigEntry,
+    framework: AppFramework,
+    port: Option<u16>,
+) -> Result<SiteProcessesConfigEntry, MutateError> {
+    let Some(port) = port else {
+        return Ok(entry);
+    };
+    let tcp = yerd_core::site_process::Readiness::Tcp(port);
+    let stale = entry
+        .set
+        .get(framework.server_process_name())
+        .is_some_and(|p| p.readiness() != Some(&tcp));
+    if !stale {
+        return Ok(entry);
+    }
+    let wanted = yerd_core::laravel_app::server_process(framework, port)
+        .map_err(|e| invalid_process(lang, &e))?;
+    let processes = entry
+        .set
+        .processes()
+        .iter()
+        .map(|p| {
+            if p.name() == framework.server_process_name() {
+                wanted.clone()
+            } else {
+                p.clone()
+            }
+        })
+        .collect();
+    replace_processes(lang, &mut entry, processes)?;
+    Ok(entry)
 }
 
 /// True when `docroot`'s immediate parent is a parked root, so unlinking the
@@ -325,18 +529,55 @@ fn apply_set_php(
     let name_lc = name.to_ascii_lowercase();
     if let Some(site) = cfg.linked.iter_mut().find(|s| s.name() == name_lc) {
         site.set_php(version);
+        site.set_php_pinned(true);
         Ok(Applied {
-            summary: format!("{name_lc} now uses PHP {version}"),
+            summary: tr!(
+                yerd_core::Language::En,
+                "daemon-mutate-uses-php",
+                name = name_lc,
+                version = version.to_string()
+            ),
         })
     } else if let Some(parked) = router.get(&name_lc) {
         let key = override_key(parked);
         cfg.overrides.entry(key).or_default().php = Some(version);
         Ok(Applied {
-            summary: format!("{name_lc} now uses PHP {version}"),
+            summary: tr!(
+                yerd_core::Language::En,
+                "daemon-mutate-uses-php",
+                name = name_lc,
+                version = version.to_string()
+            ),
         })
     } else {
         Err(not_found_site(cfg, &name_lc))
     }
+}
+
+/// Unpins a linked site, or drops `php` from a parked site's override (and the
+/// override once it is empty).
+fn apply_clear_php(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    name: &str,
+) -> Result<Applied, MutateError> {
+    let name_lc = name.to_ascii_lowercase();
+    if let Some(site) = cfg.linked.iter_mut().find(|s| s.name() == name_lc) {
+        site.set_php_pinned(false);
+    } else if let Some(parked) = router.get(&name_lc) {
+        let key = override_key(parked);
+        if let Some(ov) = cfg.overrides.get_mut(&key) {
+            ov.php = None;
+            if *ov == yerd_config::SiteOverride::default() {
+                cfg.overrides.remove(&key);
+            }
+        }
+    } else {
+        return Err(not_found_site(cfg, &name_lc));
+    }
+    Ok(Applied {
+        summary: format!("{name_lc} php=default"),
+    })
 }
 
 fn apply_set_secure(
@@ -345,6 +586,7 @@ fn apply_set_secure(
     name: &str,
     secure: bool,
 ) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let name_lc = name.to_ascii_lowercase();
     if let Some(site) = cfg.linked.iter_mut().find(|s| s.name() == name_lc) {
         site.set_secure(secure);
@@ -363,7 +605,11 @@ fn apply_set_secure(
             summary: format!("proxy {name_lc} secure={secure}"),
         })
     } else {
-        Err(MutateError::NotFound(format!("no site named {name_lc}")))
+        Err(MutateError::NotFound(tr!(
+            lang,
+            "daemon-mutate-no-site",
+            name = name_lc
+        )))
     }
 }
 
@@ -373,12 +619,14 @@ fn apply_set_secure(
 /// checked separately in [`crate::ipc_server`], where the *actively bound* proxy
 /// port is known - a runtime fact this pure layer can't see.
 fn reject_loop_target(cfg: &Config, target: &UpstreamTarget) -> Result<(), MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let host = target.host();
     let dotted = format!(".{}", cfg.tld.as_str());
     if host == cfg.tld.as_str() || host.ends_with(&dotted) {
-        return Err(MutateError::Invalid(format!(
-            "proxy target must not be a .{} host (routing loop)",
-            cfg.tld.as_str()
+        return Err(MutateError::Invalid(tr!(
+            lang,
+            "daemon-mutate-proxy-loop",
+            tld = cfg.tld.as_str()
         )));
     }
     Ok(())
@@ -387,8 +635,14 @@ fn reject_loop_target(cfg: &Config, target: &UpstreamTarget) -> Result<(), Mutat
 /// Parse and loop-check a proxy upstream, shared by add and update so both
 /// accept exactly the same targets.
 fn parse_upstream(cfg: &Config, url: &str) -> Result<UpstreamTarget, MutateError> {
-    let target = UpstreamTarget::from_url_str(url)
-        .map_err(|e| MutateError::Invalid(format!("invalid proxy target: {e}")))?;
+    let lang = cfg.language.unwrap_or_default();
+    let target = UpstreamTarget::from_url_str(url).map_err(|e| {
+        MutateError::Invalid(tr!(
+            lang,
+            "daemon-mutate-invalid-proxy-target",
+            error = e.to_string()
+        ))
+    })?;
     reject_loop_target(cfg, &target)?;
     Ok(target)
 }
@@ -451,54 +705,83 @@ fn apply_add_proxy(
     name: &str,
     url: &str,
 ) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let target = parse_upstream(cfg, url)?;
     let proxy = ProxySite::new(name, target).map_err(|e| MutateError::Invalid(e.to_string()))?;
     let name_lc = proxy.name().to_owned();
     if router.get(&name_lc).is_some() || cfg.proxies.iter().any(|p| p.name() == name_lc) {
-        return Err(MutateError::AlreadyExists(format!(
-            "a site or proxy named {name_lc} already exists"
+        return Err(MutateError::AlreadyExists(tr!(
+            lang,
+            "daemon-mutate-name-taken",
+            name = name_lc
         )));
     }
     let apex = Domain::apex(&name_lc);
     if let Some(owner) = router.domain_owner(&apex) {
-        return Err(MutateError::AlreadyExists(format!(
-            "{} already routes to {owner}",
-            apex.to_fqdn(cfg.tld.as_str())
+        return Err(MutateError::AlreadyExists(tr!(
+            lang,
+            "daemon-mutate-domain-routed",
+            domain = apex.to_fqdn(cfg.tld.as_str()),
+            owner = owner.to_string()
         )));
     }
     cfg.proxies.push(proxy);
     Ok(Applied {
-        summary: format!("added proxy {name_lc} -> {url}"),
+        summary: tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-proxy-added",
+            name = name_lc,
+            url = url
+        ),
     })
 }
 
 /// Remove a whole-host proxy by name, pruning its domain delta and response
 /// headers so a re-added proxy of the same name starts from the defaults.
 fn apply_remove_proxy(cfg: &mut Config, name: &str) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let name_lc = name.to_ascii_lowercase();
     let before = cfg.proxies.len();
     cfg.proxies.retain(|p| p.name() != name_lc);
     if cfg.proxies.len() == before {
-        return Err(MutateError::NotFound(format!("no proxy named {name_lc}")));
+        return Err(MutateError::NotFound(tr!(
+            lang,
+            "daemon-mutate-no-proxy",
+            name = name_lc
+        )));
     }
     cfg.domains.proxy.remove(&name_lc);
     cfg.response_headers.proxy.remove(&name_lc);
     Ok(Applied {
-        summary: format!("removed proxy {name_lc}"),
+        summary: tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-proxy-removed",
+            name = name_lc
+        ),
     })
 }
 
 /// Replace a whole-host proxy's upstream, leaving its name, HTTPS flag and
 /// domain delta untouched.
 fn apply_update_proxy(cfg: &mut Config, name: &str, url: &str) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let target = parse_upstream(cfg, url)?;
     let name_lc = name.to_ascii_lowercase();
     let Some(proxy) = cfg.proxies.iter_mut().find(|p| p.name() == name_lc) else {
-        return Err(MutateError::NotFound(format!("no proxy named {name_lc}")));
+        return Err(MutateError::NotFound(tr!(
+            lang,
+            "daemon-mutate-no-proxy",
+            name = name_lc
+        )));
     };
     proxy.set_target(target);
     Ok(Applied {
-        summary: format!("updated proxy {name_lc} -> {url}"),
+        summary: tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-proxy-updated",
+            name = name_lc,
+            url = url
+        ),
     })
 }
 
@@ -507,7 +790,7 @@ fn apply_update_proxy(cfg: &mut Config, name: &str, url: &str) -> Result<Applied
 /// linked sites key by name, parked sites by document-root (matching
 /// `[[overrides]]`). Returns `None` if the site is unknown to the pre-mutation
 /// router.
-fn site_rule_key(router: &SiteRouter, name_lc: &str) -> Option<(bool, String)> {
+pub(crate) fn site_rule_key(router: &SiteRouter, name_lc: &str) -> Option<(bool, String)> {
     let site = router.get(name_lc)?;
     match site.kind() {
         SiteKind::Linked => Some((true, name_lc.to_owned())),
@@ -523,10 +806,16 @@ fn apply_add_proxy_rule(
     prefix: &str,
     url: &str,
 ) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let name_lc = site.to_ascii_lowercase();
     let target = parse_upstream(cfg, url)?;
-    let rule = ProxyRule::new(prefix, target)
-        .map_err(|e| MutateError::Invalid(format!("invalid rule prefix: {e}")))?;
+    let rule = ProxyRule::new(prefix, target).map_err(|e| {
+        MutateError::Invalid(tr!(
+            lang,
+            "daemon-mutate-invalid-rule-prefix",
+            error = e.to_string()
+        ))
+    })?;
     let (linked, key) =
         site_rule_key(router, &name_lc).ok_or_else(|| not_found_site(cfg, &name_lc))?;
     let map = if linked {
@@ -536,12 +825,20 @@ fn apply_add_proxy_rule(
     };
     let rules = map.entry(key).or_default();
     if rules.iter().any(|r| r.prefix() == rule.prefix()) {
-        return Err(MutateError::AlreadyExists(format!(
-            "site {name_lc} already has a proxy rule for {}",
-            rule.prefix()
+        return Err(MutateError::AlreadyExists(tr!(
+            lang,
+            "daemon-mutate-proxy-rule-exists",
+            name = name_lc.as_str(),
+            prefix = rule.prefix()
         )));
     }
-    let summary = format!("added proxy rule {name_lc}{} -> {url}", rule.prefix());
+    let summary = tr!(
+        yerd_core::Language::En,
+        "daemon-mutate-proxy-rule-added",
+        name = name_lc.as_str(),
+        prefix = rule.prefix(),
+        url = url
+    );
     rules.push(rule);
     Ok(Applied { summary })
 }
@@ -554,6 +851,7 @@ fn apply_update_proxy_rule(
     prefix: &str,
     url: &str,
 ) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let target = parse_upstream(cfg, url)?;
     let name_lc = site.to_ascii_lowercase();
     let wanted = normalize_prefix(prefix);
@@ -570,19 +868,32 @@ fn apply_update_proxy_rule(
         .get_mut(&key)
         .and_then(|rules| rules.iter_mut().find(|r| r.prefix() == wanted))
     else {
-        return Err(MutateError::NotFound(format!(
-            "site {name_lc} has no proxy rule for {wanted}"
+        return Err(MutateError::NotFound(tr!(
+            lang,
+            "daemon-mutate-no-proxy-rule",
+            name = name_lc.as_str(),
+            prefix = wanted.as_str()
         )));
     };
     if let Some((service, wire_id)) = managed {
-        return Err(MutateError::Invalid(format!(
-            "{name_lc}{wanted} is managed by the {service} service; change the service's port \
-             instead (yerd service set-port {wire_id} <port>)"
+        return Err(MutateError::Invalid(tr!(
+            lang,
+            "daemon-mutate-rule-managed",
+            name = name_lc.as_str(),
+            prefix = wanted.as_str(),
+            service = service,
+            id = wire_id
         )));
     }
     rule.set_target(target);
     Ok(Applied {
-        summary: format!("updated proxy rule {name_lc}{wanted} -> {url}"),
+        summary: tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-proxy-rule-updated",
+            name = name_lc,
+            prefix = wanted,
+            url = url
+        ),
     })
 }
 
@@ -594,6 +905,7 @@ fn apply_remove_proxy_rule(
     site: &str,
     prefix: &str,
 ) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let name_lc = site.to_ascii_lowercase();
     let wanted = normalize_prefix(prefix);
     let (linked, key) =
@@ -604,22 +916,33 @@ fn apply_remove_proxy_rule(
         &mut cfg.proxy_rules.parked
     };
     let Some(rules) = map.get_mut(&key) else {
-        return Err(MutateError::NotFound(format!(
-            "site {name_lc} has no proxy rule for {wanted}"
+        return Err(MutateError::NotFound(tr!(
+            lang,
+            "daemon-mutate-no-proxy-rule",
+            name = name_lc.as_str(),
+            prefix = wanted.as_str()
         )));
     };
     let before = rules.len();
     rules.retain(|r| r.prefix() != wanted);
     if rules.len() == before {
-        return Err(MutateError::NotFound(format!(
-            "site {name_lc} has no proxy rule for {wanted}"
+        return Err(MutateError::NotFound(tr!(
+            lang,
+            "daemon-mutate-no-proxy-rule",
+            name = name_lc.as_str(),
+            prefix = wanted.as_str()
         )));
     }
     if rules.is_empty() {
         map.remove(&key);
     }
     Ok(Applied {
-        summary: format!("removed proxy rule {name_lc}{wanted}"),
+        summary: tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-proxy-rule-removed",
+            name = name_lc,
+            prefix = wanted
+        ),
     })
 }
 
@@ -635,9 +958,15 @@ fn apply_add_route_rule(
     prefix: &str,
     target: &str,
 ) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let name_lc = site.to_ascii_lowercase();
-    let rule = RouteRule::new(prefix, target)
-        .map_err(|e| MutateError::Invalid(format!("invalid routing rule: {e}")))?;
+    let rule = RouteRule::new(prefix, target).map_err(|e| {
+        MutateError::Invalid(tr!(
+            lang,
+            "daemon-mutate-invalid-route-rule",
+            error = e.to_string()
+        ))
+    })?;
     let (linked, key) =
         site_rule_key(router, &name_lc).ok_or_else(|| not_found_site(cfg, &name_lc))?;
     let map = if linked {
@@ -647,12 +976,20 @@ fn apply_add_route_rule(
     };
     let rules = map.entry(key).or_default();
     if rules.iter().any(|r| r.prefix() == rule.prefix()) {
-        return Err(MutateError::AlreadyExists(format!(
-            "site {name_lc} already has a routing rule for {}",
-            rule.prefix()
+        return Err(MutateError::AlreadyExists(tr!(
+            lang,
+            "daemon-mutate-route-rule-exists",
+            name = name_lc.as_str(),
+            prefix = rule.prefix()
         )));
     }
-    let summary = format!("added route {name_lc}{} -> {target}", rule.prefix());
+    let summary = tr!(
+        yerd_core::Language::En,
+        "daemon-mutate-route-added",
+        name = name_lc.as_str(),
+        prefix = rule.prefix(),
+        target = target
+    );
     rules.push(rule);
     Ok(Applied { summary })
 }
@@ -665,6 +1002,7 @@ fn apply_remove_route_rule(
     site: &str,
     prefix: &str,
 ) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let name_lc = site.to_ascii_lowercase();
     let wanted = normalize_prefix(prefix);
     let (linked, key) =
@@ -675,22 +1013,478 @@ fn apply_remove_route_rule(
         &mut cfg.route_rules.parked
     };
     let Some(rules) = map.get_mut(&key) else {
-        return Err(MutateError::NotFound(format!(
-            "site {name_lc} has no routing rule for {wanted}"
+        return Err(MutateError::NotFound(tr!(
+            lang,
+            "daemon-mutate-no-route-rule",
+            name = name_lc.as_str(),
+            prefix = wanted.as_str()
         )));
     };
     let before = rules.len();
     rules.retain(|r| r.prefix() != wanted);
     if rules.len() == before {
-        return Err(MutateError::NotFound(format!(
-            "site {name_lc} has no routing rule for {wanted}"
+        return Err(MutateError::NotFound(tr!(
+            lang,
+            "daemon-mutate-no-route-rule",
+            name = name_lc.as_str(),
+            prefix = wanted.as_str()
         )));
     }
     if rules.is_empty() {
         map.remove(&key);
     }
     Ok(Applied {
-        summary: format!("removed route {name_lc}{wanted}"),
+        summary: tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-route-removed",
+            name = name_lc,
+            prefix = wanted
+        ),
+    })
+}
+
+/// The site-process arms of [`apply`].
+fn apply_site_process(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    req: &Request,
+) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
+    match req {
+        Request::AddSiteProcess { site, process } => {
+            apply_add_site_process(cfg, router, site, process)
+        }
+        Request::UpdateSiteProcess {
+            site,
+            name,
+            process,
+        } => apply_update_site_process(cfg, router, site, name, process),
+        Request::RemoveSiteProcess { site, name } => {
+            apply_remove_site_process(cfg, router, site, name)
+        }
+        Request::SetSiteProcessSettings {
+            site,
+            idle_timeout_minutes,
+            wake_on_shared,
+            reset_idle_timeout,
+            reset_wake_on_shared,
+        } => apply_set_site_process_settings(
+            cfg,
+            router,
+            site,
+            SettingsPatch {
+                idle_timeout_minutes: *idle_timeout_minutes,
+                wake_on_shared: *wake_on_shared,
+                reset_idle_timeout: *reset_idle_timeout,
+                reset_wake_on_shared: *reset_wake_on_shared,
+            },
+        ),
+        Request::SetSiteProcessDefaults {
+            idle_minutes,
+            hold_secs,
+            failure_cooldown_secs,
+            run_timeout_secs,
+            alive_secs,
+            stop_grace_secs,
+            wake_on_shared,
+            log_max_mb,
+            reset,
+        } => apply_set_site_process_defaults(
+            cfg,
+            &DefaultsPatch {
+                idle_minutes: *idle_minutes,
+                hold_secs: *hold_secs,
+                failure_cooldown_secs: *failure_cooldown_secs,
+                run_timeout_secs: *run_timeout_secs,
+                alive_secs: *alive_secs,
+                stop_grace_secs: *stop_grace_secs,
+                wake_on_shared: *wake_on_shared,
+                log_max_mb: *log_max_mb,
+                reset: reset.clone(),
+            },
+        ),
+        _ => Err(MutateError::Invalid(tr!(
+            lang,
+            "daemon-mutate-unsupported-request"
+        ))),
+    }
+}
+
+/// Build a validated definition from its wire form.
+fn site_process_from_spec(
+    lang: Language,
+    spec: &SiteProcessSpec,
+) -> Result<SiteProcess, MutateError> {
+    SiteProcess::new(
+        &spec.name,
+        &spec.command,
+        spec.cwd.as_deref(),
+        spec.kind,
+        spec.mode,
+        spec.readiness.clone(),
+        spec.stop_signal,
+        spec.stop_grace_secs,
+    )
+    .map_err(|e| invalid_process(lang, &e))
+}
+
+/// The `InvalidSetting` error for a process definition that failed validation.
+fn invalid_process(lang: Language, error: &dyn std::fmt::Display) -> MutateError {
+    MutateError::InvalidSetting(tr!(
+        lang,
+        "daemon-mutate-invalid-process",
+        error = error.to_string()
+    ))
+}
+
+/// The site's `[site_processes]` entry (created empty when absent), keyed like
+/// every per-site table by [`site_rule_key`].
+fn site_process_entry<'a>(
+    cfg: &'a mut Config,
+    router: &SiteRouter,
+    name_lc: &str,
+) -> Result<&'a mut SiteProcessesConfigEntry, MutateError> {
+    let (linked, key) =
+        site_rule_key(router, name_lc).ok_or_else(|| not_found_site(cfg, name_lc))?;
+    let map = if linked {
+        &mut cfg.site_processes.linked
+    } else {
+        &mut cfg.site_processes.parked
+    };
+    Ok(map.entry(key).or_default())
+}
+
+/// Replace `entry`'s definitions with `processes`, revalidating the set.
+fn replace_processes(
+    lang: Language,
+    entry: &mut SiteProcessesConfigEntry,
+    processes: Vec<SiteProcess>,
+) -> Result<(), MutateError> {
+    entry.set = SiteProcessSet::new(
+        entry.set.idle_timeout_minutes(),
+        entry.set.wake_on_shared(),
+        processes,
+    )
+    .map_err(|e| {
+        MutateError::InvalidSetting(tr!(
+            lang,
+            "daemon-mutate-invalid-processes",
+            error = e.to_string()
+        ))
+    })?;
+    Ok(())
+}
+
+/// Drop the site's `[site_processes]` entry when nothing is left in it, so the
+/// config round-trips to a byte-identical state.
+fn prune_site_process_entry(cfg: &mut Config, router: &SiteRouter, name_lc: &str) {
+    if let Some((linked, key)) = site_rule_key(router, name_lc) {
+        let map = if linked {
+            &mut cfg.site_processes.linked
+        } else {
+            &mut cfg.site_processes.parked
+        };
+        if map
+            .get(&key)
+            .is_some_and(SiteProcessesConfigEntry::is_empty)
+        {
+            map.remove(&key);
+        }
+    }
+}
+
+/// Add a process definition to a site.
+fn apply_add_site_process(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    site: &str,
+    spec: &SiteProcessSpec,
+) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
+    let name_lc = site.to_ascii_lowercase();
+    let process = site_process_from_spec(lang, spec)?;
+    let entry = site_process_entry(cfg, router, &name_lc)?;
+    if entry.set.get(process.name()).is_some() {
+        return Err(MutateError::AlreadyExists(tr!(
+            lang,
+            "daemon-mutate-process-exists",
+            name = name_lc.as_str(),
+            process = process.name()
+        )));
+    }
+    let summary = tr!(
+        yerd_core::Language::En,
+        "daemon-mutate-process-added",
+        process = process.name(),
+        name = name_lc.as_str()
+    );
+    let mut processes = entry.set.processes().to_vec();
+    processes.push(process);
+    replace_processes(lang, entry, processes)?;
+    Ok(Applied { summary })
+}
+
+/// Replace a site's process definition in place, keeping its position. The
+/// replacement may rename it, but not onto another existing name.
+fn apply_update_site_process(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    site: &str,
+    name: &str,
+    spec: &SiteProcessSpec,
+) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
+    let name_lc = site.to_ascii_lowercase();
+    let process = site_process_from_spec(lang, spec)?;
+    let entry = site_process_entry(cfg, router, &name_lc)?;
+    let mut processes = entry.set.processes().to_vec();
+    let Some(index) = processes.iter().position(|p| p.name() == name) else {
+        return Err(MutateError::NotFound(tr!(
+            lang,
+            "daemon-mutate-no-process",
+            name = name_lc.as_str(),
+            process = name
+        )));
+    };
+    if process.name() != name && processes.iter().any(|p| p.name() == process.name()) {
+        return Err(MutateError::AlreadyExists(tr!(
+            lang,
+            "daemon-mutate-process-exists",
+            name = name_lc.as_str(),
+            process = process.name()
+        )));
+    }
+    let summary = tr!(
+        yerd_core::Language::En,
+        "daemon-mutate-process-updated",
+        process = name,
+        name = name_lc.as_str()
+    );
+    if let Some(slot) = processes.get_mut(index) {
+        *slot = process;
+    }
+    replace_processes(lang, entry, processes)?;
+    Ok(Applied { summary })
+}
+
+/// Remove a process definition from a site, pruning the entry when nothing is
+/// left in it.
+fn apply_remove_site_process(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    site: &str,
+    name: &str,
+) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
+    let name_lc = site.to_ascii_lowercase();
+    let entry = site_process_entry(cfg, router, &name_lc)?;
+    let mut processes = entry.set.processes().to_vec();
+    let before = processes.len();
+    processes.retain(|p| p.name() != name);
+    let removed = processes.len() != before;
+    if removed {
+        replace_processes(lang, entry, processes)?;
+    }
+    prune_site_process_entry(cfg, router, &name_lc);
+    if !removed {
+        return Err(MutateError::NotFound(tr!(
+            lang,
+            "daemon-mutate-no-process",
+            name = name_lc.as_str(),
+            process = name
+        )));
+    }
+    Ok(Applied {
+        summary: tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-process-removed",
+            process = name,
+            name = name_lc
+        ),
+    })
+}
+
+/// Turn Yerd-managed serving of a `framework` site on (upsert its managed
+/// server process for the site's port, keeping its position) or off (remove
+/// it). On is refused while a differently named process already waits on the
+/// port, so a renamed managed process is never duplicated.
+fn apply_set_app_server(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    site: &str,
+    enabled: bool,
+    framework: AppFramework,
+) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
+    let name_lc = site.to_ascii_lowercase();
+    let server = framework.server_process_name();
+    let port = crate::laravel_app::configured_port(cfg, router, &name_lc, framework);
+    if enabled {
+        let port = port.ok_or_else(|| {
+            MutateError::NotFound(tr!(
+                lang,
+                "daemon-mutate-not-framework-site",
+                name = name_lc.as_str(),
+                framework = framework.label()
+            ))
+        })?;
+        let entry = site_process_entry(cfg, router, &name_lc)?;
+        let mut processes = entry.set.processes().to_vec();
+        let wanted = yerd_core::laravel_app::server_process(framework, port)
+            .map_err(|e| invalid_process(lang, &e))?;
+        let tcp = yerd_core::site_process::Readiness::Tcp(port);
+        if let Some(other) = processes
+            .iter()
+            .find(|p| p.name() != server && p.readiness() == Some(&tcp))
+        {
+            return Err(MutateError::Invalid(tr!(
+                lang,
+                "daemon-mutate-port-taken-by-process",
+                process = other.name(),
+                port = port.to_string(),
+                server = server
+            )));
+        }
+        match processes.iter_mut().find(|p| p.name() == server) {
+            Some(slot) => *slot = wanted,
+            None => processes.push(wanted),
+        }
+        replace_processes(lang, entry, processes)?;
+        return Ok(Applied {
+            summary: tr!(
+                yerd_core::Language::En,
+                "daemon-mutate-app-server-on",
+                name = name_lc.as_str(),
+                port = port.to_string()
+            ),
+        });
+    }
+    let entry = site_process_entry(cfg, router, &name_lc)?;
+    let mut processes = entry.set.processes().to_vec();
+    let before = processes.len();
+    processes.retain(|p| p.name() != server);
+    if processes.len() != before {
+        replace_processes(lang, entry, processes)?;
+    }
+    prune_site_process_entry(cfg, router, &name_lc);
+    Ok(Applied {
+        summary: tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-app-server-off",
+            name = name_lc
+        ),
+    })
+}
+
+/// A `SetSiteProcessSettings` request's fields.
+struct SettingsPatch {
+    idle_timeout_minutes: Option<u32>,
+    wake_on_shared: Option<bool>,
+    reset_idle_timeout: bool,
+    reset_wake_on_shared: bool,
+}
+
+/// Change a site's process overrides; a reset flag clears an override and
+/// wins over a value sent with it.
+fn apply_set_site_process_settings(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    site: &str,
+    patch: SettingsPatch,
+) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
+    let name_lc = site.to_ascii_lowercase();
+    let entry = site_process_entry(cfg, router, &name_lc)?;
+    let idle = if patch.reset_idle_timeout {
+        None
+    } else {
+        patch
+            .idle_timeout_minutes
+            .or(entry.set.idle_timeout_minutes())
+    };
+    let wake = if patch.reset_wake_on_shared {
+        None
+    } else {
+        patch.wake_on_shared.or(entry.set.wake_on_shared())
+    };
+    let set = SiteProcessSet::new(idle, wake, entry.set.processes().to_vec()).map_err(|e| {
+        MutateError::InvalidSetting(tr!(
+            lang,
+            "daemon-mutate-invalid-process-settings",
+            error = e.to_string()
+        ))
+    });
+    match set {
+        Ok(set) => entry.set = set,
+        Err(e) => {
+            prune_site_process_entry(cfg, router, &name_lc);
+            return Err(e);
+        }
+    }
+    prune_site_process_entry(cfg, router, &name_lc);
+    Ok(Applied {
+        summary: tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-process-settings-updated",
+            name = name_lc
+        ),
+    })
+}
+
+/// A `SetSiteProcessDefaults` request's fields.
+struct DefaultsPatch {
+    idle_minutes: Option<u32>,
+    hold_secs: Option<u32>,
+    failure_cooldown_secs: Option<u32>,
+    run_timeout_secs: Option<u32>,
+    alive_secs: Option<u32>,
+    stop_grace_secs: Option<u32>,
+    wake_on_shared: Option<bool>,
+    log_max_mb: Option<u32>,
+    reset: Vec<SiteProcessDefaultField>,
+}
+
+/// Change the global site-process defaults: listed fields go back to their
+/// built-in values first, then every provided value applies.
+fn apply_set_site_process_defaults(
+    cfg: &mut Config,
+    patch: &DefaultsPatch,
+) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
+    let mut next = cfg.site_process_defaults;
+    for field in &patch.reset {
+        next.reset(*field);
+    }
+    let numeric = [
+        (&mut next.idle_minutes, patch.idle_minutes),
+        (&mut next.hold_secs, patch.hold_secs),
+        (&mut next.failure_cooldown_secs, patch.failure_cooldown_secs),
+        (&mut next.run_timeout_secs, patch.run_timeout_secs),
+        (&mut next.alive_secs, patch.alive_secs),
+        (&mut next.stop_grace_secs, patch.stop_grace_secs),
+        (&mut next.log_max_mb, patch.log_max_mb),
+    ];
+    for (field, value) in numeric {
+        if let Some(value) = value {
+            *field = value;
+        }
+    }
+    if let Some(wake) = patch.wake_on_shared {
+        next.wake_on_shared = wake;
+    }
+    next.validate().map_err(|e| {
+        MutateError::InvalidSetting(tr!(
+            lang,
+            "daemon-mutate-invalid-process-defaults",
+            error = e.to_string()
+        ))
+    })?;
+    cfg.site_process_defaults = next;
+    Ok(Applied {
+        summary: tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-process-defaults-updated"
+        ),
     })
 }
 
@@ -704,6 +1498,7 @@ fn resolve_header_target(
     router: &SiteRouter,
     name_lc: &str,
 ) -> Result<DomainTarget, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     if let Some((linked, key)) = site_rule_key(router, name_lc) {
         Ok(if linked {
             DomainTarget::Linked(key)
@@ -713,8 +1508,10 @@ fn resolve_header_target(
     } else if cfg.proxies.iter().any(|p| p.name() == name_lc) {
         Ok(DomainTarget::Proxy(name_lc.to_owned()))
     } else {
-        Err(MutateError::NotFound(format!(
-            "no site or proxy named {name_lc}"
+        Err(MutateError::NotFound(tr!(
+            lang,
+            "daemon-mutate-no-site-or-proxy",
+            name = name_lc
         )))
     }
 }
@@ -741,19 +1538,35 @@ fn apply_set_response_header(
     name: &str,
     value: &str,
 ) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let name_lc = site.to_ascii_lowercase();
-    let header = ResponseHeader::new(name, value)
-        .map_err(|e| MutateError::Invalid(format!("invalid response header: {e}")))?;
+    let header = ResponseHeader::new(name, value).map_err(|e| {
+        MutateError::Invalid(tr!(
+            lang,
+            "daemon-mutate-invalid-header",
+            error = e.to_string()
+        ))
+    })?;
     let target = resolve_header_target(cfg, router, &name_lc)?;
     let (map, key) = header_map_mut(cfg, target);
     let headers = map.entry(key).or_default();
     let header_name = header.name().to_owned();
     let summary = if let Some(existing) = headers.iter_mut().find(|h| h.has_name(&header_name)) {
         *existing = header;
-        format!("replaced header {header_name} on {name_lc}")
+        tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-header-replaced",
+            header = header_name,
+            name = name_lc
+        )
     } else {
         headers.push(header);
-        format!("set header {header_name} on {name_lc}")
+        tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-header-set",
+            header = header_name,
+            name = name_lc
+        )
     };
     Ok(Applied { summary })
 }
@@ -767,10 +1580,18 @@ fn apply_remove_response_header(
     site: &str,
     name: &str,
 ) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let name_lc = site.to_ascii_lowercase();
     let target = resolve_header_target(cfg, router, &name_lc)?;
     let (map, key) = header_map_mut(cfg, target);
-    let not_found = || MutateError::NotFound(format!("{name_lc} has no header {name}"));
+    let not_found = || {
+        MutateError::NotFound(tr!(
+            lang,
+            "daemon-mutate-no-header",
+            name = name_lc.as_str(),
+            header = name
+        ))
+    };
     let Some(headers) = map.get_mut(&key) else {
         return Err(not_found());
     };
@@ -783,7 +1604,12 @@ fn apply_remove_response_header(
         map.remove(&key);
     }
     Ok(Applied {
-        summary: format!("removed header {name} from {name_lc}"),
+        summary: tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-header-removed",
+            header = name,
+            name = name_lc
+        ),
     })
 }
 
@@ -857,6 +1683,7 @@ fn resolve_domain_target(
     router: &SiteRouter,
     name_lc: &str,
 ) -> Result<DomainTarget, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     if cfg.linked.iter().any(|s| s.name() == name_lc) {
         Ok(DomainTarget::Linked(name_lc.to_owned()))
     } else if let Some(parked) = router.get(name_lc) {
@@ -864,7 +1691,11 @@ fn resolve_domain_target(
     } else if cfg.proxies.iter().any(|p| p.name() == name_lc) {
         Ok(DomainTarget::Proxy(name_lc.to_owned()))
     } else {
-        Err(MutateError::NotFound(format!("no site named {name_lc}")))
+        Err(MutateError::NotFound(tr!(
+            lang,
+            "daemon-mutate-no-site",
+            name = name_lc
+        )))
     }
 }
 
@@ -915,13 +1746,20 @@ fn prune_delta(cfg: &mut Config, target: &DomainTarget) {
 
 /// Parse a full-FQDN domain under the config TLD, mapping failures to `Invalid`.
 fn parse_domain(cfg: &Config, domain: &str) -> Result<Domain, MutateError> {
-    Domain::parse(domain, cfg.tld.as_str())
-        .map_err(|e| MutateError::Invalid(format!("invalid domain: {e}")))
+    let lang = cfg.language.unwrap_or_default();
+    Domain::parse(domain, cfg.tld.as_str()).map_err(|e| {
+        MutateError::Invalid(tr!(
+            lang,
+            "daemon-mutate-invalid-domain",
+            error = e.to_string()
+        ))
+    })
 }
 
 /// Reject a domain already routed to a **different** site (the pre-mutation
 /// router is authoritative). Same-site ownership is fine (idempotent).
 fn reject_if_claimed_elsewhere(
+    lang: Language,
     router: &SiteRouter,
     name_lc: &str,
     dom: &Domain,
@@ -929,9 +1767,11 @@ fn reject_if_claimed_elsewhere(
 ) -> Result<(), MutateError> {
     if let Some(owner) = router.domain_owner(dom) {
         if owner != name_lc {
-            return Err(MutateError::AlreadyExists(format!(
-                "{} already routes to {owner}",
-                dom.to_fqdn(tld)
+            return Err(MutateError::AlreadyExists(tr!(
+                lang,
+                "daemon-mutate-domain-routed",
+                domain = dom.to_fqdn(tld),
+                owner = owner.to_string()
             )));
         }
     }
@@ -953,11 +1793,12 @@ fn apply_add_domain(
     name: &str,
     domain: &str,
 ) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let name_lc = name.to_ascii_lowercase();
     let target = resolve_domain_target(cfg, router, &name_lc)?;
     let dom = parse_domain(cfg, domain)?;
     let tld = cfg.tld.as_str().to_owned();
-    reject_if_claimed_elsewhere(router, &name_lc, &dom, &tld)?;
+    reject_if_claimed_elsewhere(lang, router, &name_lc, &dom, &tld)?;
 
     let apex = Domain::apex(&name_lc);
     let fqdn = dom.to_fqdn(&tld);
@@ -969,7 +1810,12 @@ fn apply_add_domain(
     }
     prune_delta(cfg, &target);
     Ok(Applied {
-        summary: format!("added {fqdn} to {name_lc}"),
+        summary: tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-domain-added",
+            domain = fqdn,
+            name = name_lc
+        ),
     })
 }
 
@@ -979,6 +1825,7 @@ fn apply_remove_domain(
     name: &str,
     domain: &str,
 ) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let name_lc = name.to_ascii_lowercase();
     let target = resolve_domain_target(cfg, router, &name_lc)?;
     let dom = parse_domain(cfg, domain)?;
@@ -996,13 +1843,18 @@ fn apply_remove_domain(
             suppressed.push(apex.clone());
         }
     } else {
-        return Err(MutateError::Invalid(format!(
-            "{fqdn} is not a domain of {name_lc}"
+        return Err(MutateError::Invalid(tr!(
+            lang,
+            "daemon-mutate-not-a-domain",
+            domain = fqdn.as_str(),
+            name = name_lc.as_str()
         )));
     }
     if exact_count(&name_lc, &added, &suppressed) == 0 {
-        return Err(MutateError::Invalid(format!(
-            "{name_lc} must keep at least one exact domain"
+        return Err(MutateError::Invalid(tr!(
+            lang,
+            "daemon-mutate-keep-one-domain",
+            name = name_lc.as_str()
         )));
     }
 
@@ -1013,7 +1865,12 @@ fn apply_remove_domain(
     }
     prune_delta(cfg, &target);
     Ok(Applied {
-        summary: format!("removed {fqdn} from {name_lc}"),
+        summary: tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-domain-removed",
+            domain = fqdn,
+            name = name_lc
+        ),
     })
 }
 
@@ -1026,16 +1883,18 @@ fn apply_set_primary_domain(
     name: &str,
     domain: &str,
 ) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let name_lc = name.to_ascii_lowercase();
     let target = resolve_domain_target(cfg, router, &name_lc)?;
     let dom = parse_domain(cfg, domain)?;
     if dom.is_wildcard() {
-        return Err(MutateError::Invalid(
-            "a primary domain must be exact, not a wildcard".into(),
-        ));
+        return Err(MutateError::Invalid(tr!(
+            lang,
+            "daemon-mutate-primary-wildcard"
+        )));
     }
     let tld = cfg.tld.as_str().to_owned();
-    reject_if_claimed_elsewhere(router, &name_lc, &dom, &tld)?;
+    reject_if_claimed_elsewhere(lang, router, &name_lc, &dom, &tld)?;
 
     let apex = Domain::apex(&name_lc);
     let fqdn = dom.to_fqdn(&tld);
@@ -1051,7 +1910,12 @@ fn apply_set_primary_domain(
     }
     prune_delta(cfg, &target);
     Ok(Applied {
-        summary: format!("{name_lc} primary domain is {fqdn}"),
+        summary: tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-primary-set",
+            name = name_lc,
+            domain = fqdn
+        ),
     })
 }
 
@@ -1074,7 +1938,11 @@ fn apply_reset_domains(
         }
     }
     Ok(Applied {
-        summary: format!("{name_lc} domains reset to default"),
+        summary: tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-domains-reset",
+            name = name_lc
+        ),
     })
 }
 
@@ -1083,14 +1951,19 @@ fn apply_reset_domains(
 /// duplicate of an existing group. The entered case is preserved. Group names
 /// are display strings (validated cross-field by `Config::validate` too).
 fn apply_create_group(cfg: &mut Config, name: &str) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let name = name.trim();
     if name.is_empty() {
-        return Err(MutateError::Invalid("group name must not be empty".into()));
+        return Err(MutateError::Invalid(tr!(
+            lang,
+            "daemon-mutate-group-name-empty"
+        )));
     }
     if name.eq_ignore_ascii_case(yerd_config::RESERVED_GROUP_NAME) {
-        return Err(MutateError::Invalid(format!(
-            "\"{}\" is a reserved group name",
-            yerd_config::RESERVED_GROUP_NAME
+        return Err(MutateError::Invalid(tr!(
+            lang,
+            "daemon-mutate-group-reserved",
+            name = yerd_config::RESERVED_GROUP_NAME
         )));
     }
     if cfg
@@ -1099,13 +1972,19 @@ fn apply_create_group(cfg: &mut Config, name: &str) -> Result<Applied, MutateErr
         .iter()
         .any(|g| g.eq_ignore_ascii_case(name))
     {
-        return Err(MutateError::AlreadyExists(format!(
-            "group already exists: {name}"
+        return Err(MutateError::AlreadyExists(tr!(
+            lang,
+            "daemon-mutate-group-exists",
+            name = name
         )));
     }
     cfg.groups.order.push(name.to_owned());
     Ok(Applied {
-        summary: format!("created group {name}"),
+        summary: tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-group-created",
+            name = name
+        ),
     })
 }
 
@@ -1124,9 +2003,17 @@ fn apply_delete_group(cfg: &mut Config, name: &str) -> Applied {
         .retain(|_, g| !g.eq_ignore_ascii_case(name));
     Applied {
         summary: if existed {
-            format!("deleted group {name}")
+            tr!(
+                yerd_core::Language::En,
+                "daemon-mutate-group-deleted",
+                name = name
+            )
         } else {
-            format!("{name} was not a group")
+            tr!(
+                yerd_core::Language::En,
+                "daemon-mutate-not-a-group",
+                name = name
+            )
         },
     }
 }
@@ -1135,18 +2022,20 @@ fn apply_delete_group(cfg: &mut Config, name: &str) -> Applied {
 /// current group names (same multiset), so it can only reorder - never add,
 /// drop, or rename a group.
 fn apply_set_group_order(cfg: &mut Config, order: &[String]) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let mut want: Vec<&str> = order.iter().map(String::as_str).collect();
     let mut have: Vec<&str> = cfg.groups.order.iter().map(String::as_str).collect();
     want.sort_unstable();
     have.sort_unstable();
     if want != have {
-        return Err(MutateError::Invalid(
-            "group order must be a permutation of the existing groups".into(),
-        ));
+        return Err(MutateError::Invalid(tr!(
+            lang,
+            "daemon-mutate-group-order-invalid"
+        )));
     }
     cfg.groups.order = order.to_vec();
     Ok(Applied {
-        summary: "reordered groups".into(),
+        summary: tr!(yerd_core::Language::En, "daemon-mutate-groups-reordered"),
     })
 }
 
@@ -1163,6 +2052,7 @@ fn apply_set_site_group(
     site: &str,
     group: Option<&str>,
 ) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let site_lc = site.to_ascii_lowercase();
     if let Some(g) = group {
         let canonical = match cfg
@@ -1172,18 +2062,33 @@ fn apply_set_site_group(
             .find(|existing| existing.eq_ignore_ascii_case(g))
         {
             Some(c) => c.clone(),
-            None => return Err(MutateError::NotFound(format!("no group named {g}"))),
+            None => {
+                return Err(MutateError::NotFound(tr!(
+                    lang,
+                    "daemon-mutate-no-group",
+                    name = g
+                )))
+            }
         };
         cfg.groups
             .members
             .insert(site_lc.clone(), canonical.clone());
         Ok(Applied {
-            summary: format!("{site_lc} added to {canonical}"),
+            summary: tr!(
+                yerd_core::Language::En,
+                "daemon-mutate-site-grouped",
+                site = site_lc.as_str(),
+                group = canonical
+            ),
         })
     } else {
         cfg.groups.members.remove(&site_lc);
         Ok(Applied {
-            summary: format!("{site_lc} ungrouped"),
+            summary: tr!(
+                yerd_core::Language::En,
+                "daemon-mutate-site-ungrouped",
+                site = site_lc
+            ),
         })
     }
 }
@@ -1197,19 +2102,31 @@ fn apply_set_site_favourite(
     site: &str,
     favourite: bool,
 ) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let site_lc = site.trim().to_ascii_lowercase();
     if site_lc.is_empty() {
-        return Err(MutateError::Invalid("site name must not be empty".into()));
+        return Err(MutateError::Invalid(tr!(
+            lang,
+            "daemon-mutate-site-name-empty"
+        )));
     }
     if favourite {
         cfg.favourites.sites.insert(site_lc.clone());
         Ok(Applied {
-            summary: format!("{site_lc} starred"),
+            summary: tr!(
+                yerd_core::Language::En,
+                "daemon-mutate-site-starred",
+                site = site_lc
+            ),
         })
     } else {
         cfg.favourites.sites.remove(&site_lc);
         Ok(Applied {
-            summary: format!("{site_lc} unstarred"),
+            summary: tr!(
+                yerd_core::Language::En,
+                "daemon-mutate-site-unstarred",
+                site = site_lc
+            ),
         })
     }
 }
@@ -1223,14 +2140,19 @@ fn apply_set_site_favourite(
 /// matching `members` value (so members keep exactly equalling their `order`
 /// entry, as `apply_set_site_group` documents).
 fn apply_rename_group(cfg: &mut Config, from: &str, to: &str) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
     let to = to.trim();
     if to.is_empty() {
-        return Err(MutateError::Invalid("group name must not be empty".into()));
+        return Err(MutateError::Invalid(tr!(
+            lang,
+            "daemon-mutate-group-name-empty"
+        )));
     }
     if to.eq_ignore_ascii_case(yerd_config::RESERVED_GROUP_NAME) {
-        return Err(MutateError::Invalid(format!(
-            "\"{}\" is a reserved group name",
-            yerd_config::RESERVED_GROUP_NAME
+        return Err(MutateError::Invalid(tr!(
+            lang,
+            "daemon-mutate-group-reserved",
+            name = yerd_config::RESERVED_GROUP_NAME
         )));
     }
     let idx = cfg
@@ -1238,7 +2160,7 @@ fn apply_rename_group(cfg: &mut Config, from: &str, to: &str) -> Result<Applied,
         .order
         .iter()
         .position(|g| g.eq_ignore_ascii_case(from))
-        .ok_or_else(|| MutateError::NotFound(format!("no group named {from}")))?;
+        .ok_or_else(|| MutateError::NotFound(tr!(lang, "daemon-mutate-no-group", name = from)))?;
     if cfg
         .groups
         .order
@@ -1246,12 +2168,18 @@ fn apply_rename_group(cfg: &mut Config, from: &str, to: &str) -> Result<Applied,
         .enumerate()
         .any(|(i, g)| i != idx && g.eq_ignore_ascii_case(to))
     {
-        return Err(MutateError::AlreadyExists(format!(
-            "group already exists: {to}"
+        return Err(MutateError::AlreadyExists(tr!(
+            lang,
+            "daemon-mutate-group-exists",
+            name = to
         )));
     }
     let Some(slot) = cfg.groups.order.get_mut(idx) else {
-        return Err(MutateError::NotFound(format!("no group named {from}")));
+        return Err(MutateError::NotFound(tr!(
+            lang,
+            "daemon-mutate-no-group",
+            name = from
+        )));
     };
     to.clone_into(slot);
     for g in cfg.groups.members.values_mut() {
@@ -1260,20 +2188,110 @@ fn apply_rename_group(cfg: &mut Config, from: &str, to: &str) -> Result<Applied,
         }
     }
     Ok(Applied {
-        summary: format!("renamed group {from} to {to}"),
+        summary: tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-group-renamed",
+            from = from,
+            to = to
+        ),
     })
 }
 
 /// Map a [`MutateError`] to the wire [`ErrorCode`]. `Invalid` collapses to
 /// `InvalidPath` (the frozen `ErrorCode` set has no `InvalidName`; the CLI
-/// validates names client-side so users get a precise message).
+/// validates names client-side so users get a precise message), and
+/// `InvalidSetting` maps to `InvalidSetting`.
 #[must_use]
 pub fn error_code(e: &MutateError) -> ErrorCode {
     match e {
         MutateError::NotFound(_) => ErrorCode::NotFound,
         MutateError::AlreadyExists(_) => ErrorCode::AlreadyExists,
         MutateError::Invalid(_) => ErrorCode::InvalidPath,
+        MutateError::InvalidSetting(_) => ErrorCode::InvalidSetting,
+        MutateError::NoFreePort(_) => ErrorCode::PortInUse,
     }
+}
+
+/// The routed site `site` names: a site name or one of its hosts (`app.test`),
+/// in any case.
+pub(crate) fn routed_site_name(router: &SiteRouter, site: &str) -> Option<String> {
+    let lc = site.to_ascii_lowercase();
+    router
+        .get(&lc)
+        .or_else(|| router.resolve(&lc))
+        .map(|s| s.name().to_owned())
+}
+
+/// Open the routed site `site` on the LAN, or close it. Opening keeps the
+/// site's port when it already has one and otherwise takes the first port of
+/// [`yerd_core::lan::PORT_RANGE`] that no other Yerd setting claims (site
+/// process readiness ports and local proxy upstreams included, so a stopped
+/// app's port isn't taken) and `is_free` reports unused. Closing a site that isn't open is a no-op.
+pub(crate) fn apply_set_site_lan(
+    cfg: &mut Config,
+    router: &SiteRouter,
+    site: &str,
+    open: bool,
+    is_free: impl Fn(u16) -> bool,
+) -> Result<Applied, MutateError> {
+    let lang = cfg.language.unwrap_or_default();
+    let Some(name_lc) = routed_site_name(router, site) else {
+        return Err(not_found_site(cfg, &site.to_ascii_lowercase()));
+    };
+    let Some((linked, key)) = site_rule_key(router, &name_lc) else {
+        return Err(not_found_site(cfg, &name_lc));
+    };
+    if !open {
+        let section = &mut cfg.lan_ports;
+        let map = if linked {
+            &mut section.linked
+        } else {
+            &mut section.parked
+        };
+        map.remove(&key);
+        return Ok(Applied {
+            summary: tr!(
+                yerd_core::Language::En,
+                "daemon-mutate-lan-closed",
+                name = name_lc
+            ),
+        });
+    }
+    let existing = if linked {
+        cfg.lan_ports.linked.get(&key)
+    } else {
+        cfg.lan_ports.parked.get(&key)
+    };
+    if let Some(port) = existing {
+        return Ok(Applied {
+            summary: tr!(
+                yerd_core::Language::En,
+                "daemon-mutate-lan-opened",
+                name = name_lc,
+                port = port.to_string()
+            ),
+        });
+    }
+    let mut taken = crate::services::reserved_ports(cfg);
+    taken.insert(cfg.lan_setup_port);
+    taken.extend(crate::laravel_app::local_proxy_ports(cfg));
+    taken.extend(crate::laravel_app::process_ready_ports(cfg));
+    let port = yerd_core::lan::allocate_port(&taken, is_free)
+        .ok_or_else(|| MutateError::NoFreePort(tr!(lang, "daemon-mutate-lan-no-free-port")))?;
+    let map = if linked {
+        &mut cfg.lan_ports.linked
+    } else {
+        &mut cfg.lan_ports.parked
+    };
+    map.insert(key, port);
+    Ok(Applied {
+        summary: tr!(
+            yerd_core::Language::En,
+            "daemon-mutate-lan-opened",
+            name = name_lc,
+            port = port.to_string()
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -1294,6 +2312,28 @@ mod tests {
 
     fn empty_router() -> SiteRouter {
         SiteRouter::new(RouterConfig::with_tld(Tld::new("test").unwrap()))
+    }
+
+    #[test]
+    fn set_default_php_sets_default_and_leaves_pins_alone() {
+        let mut cfg = Config::default();
+        cfg.overrides
+            .entry("/srv/blog".to_string())
+            .or_default()
+            .php = Some(v(8, 4));
+        cfg.linked
+            .push(Site::linked("app", "/srv/app", v(8, 4)).unwrap());
+        let applied = apply(
+            &mut cfg,
+            &empty_router(),
+            &Request::SetDefaultPhp { version: v(8, 5) },
+            None,
+            v(8, 3),
+        );
+        assert!(applied.is_ok());
+        assert_eq!(cfg.php.default, v(8, 5));
+        assert_eq!(cfg.overrides.get("/srv/blog").unwrap().php, Some(v(8, 4)));
+        assert_eq!(cfg.linked.first().unwrap().php(), v(8, 4));
     }
 
     fn router_with_parked(name: &str, root: &str) -> SiteRouter {
@@ -1747,6 +2787,21 @@ mod tests {
     }
 
     #[test]
+    fn is_under_root_compares_whole_components() {
+        let cases = [
+            ("/srv", "/srv", true),
+            ("/srv/blog", "/srv", true),
+            ("/srv/a/b", "/srv", true),
+            ("/srv-backup/app", "/srv", false),
+            ("/workspace", "/", true),
+            ("/other/blog", "/srv", false),
+        ];
+        for (docroot, root, want) in cases {
+            assert_eq!(is_under_root(docroot, root), want, "{docroot} under {root}");
+        }
+    }
+
+    #[test]
     fn unpark_drops_proxy_rules_under_root() {
         let mut cfg = Config::default();
         let rule = yerd_core::ProxyRule::new(
@@ -1969,6 +3024,901 @@ mod tests {
         )
         .unwrap();
         assert!(cfg.route_rules.parked.is_empty());
+    }
+
+    fn spec(name: &str, command: &str) -> SiteProcessSpec {
+        SiteProcessSpec {
+            name: name.into(),
+            command: command.into(),
+            cwd: None,
+            kind: yerd_core::site_process::ProcessKind::Daemon,
+            mode: yerd_core::site_process::ProcessMode::OnRequest,
+            readiness: None,
+            stop_signal: yerd_core::site_process::StopSignal::Term,
+            stop_grace_secs: None,
+        }
+    }
+
+    fn process_mutation(
+        cfg: &mut Config,
+        router: &SiteRouter,
+        req: Request,
+    ) -> Result<Applied, MutateError> {
+        apply(cfg, router, &req, None, v(8, 3))
+    }
+
+    fn names(entry: &SiteProcessesConfigEntry) -> Vec<&str> {
+        entry
+            .set
+            .processes()
+            .iter()
+            .map(SiteProcess::name)
+            .collect()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn site_process_add_update_remove_on_linked_and_parked_sites() {
+        for (router, linked, key) in [
+            (linked_portal_router(), true, "portal"),
+            (
+                router_with_parked("portal", "/srv/portal"),
+                false,
+                "/srv/portal",
+            ),
+        ] {
+            let mut cfg = Config::default();
+            let entry = |cfg: &Config| {
+                let map = if linked {
+                    &cfg.site_processes.linked
+                } else {
+                    &cfg.site_processes.parked
+                };
+                map.get(key).cloned()
+            };
+            for (name, command) in [("vite", "npm run dev"), ("horizon", "php artisan horizon")] {
+                process_mutation(
+                    &mut cfg,
+                    &router,
+                    Request::AddSiteProcess {
+                        site: "Portal".into(),
+                        process: spec(name, command),
+                    },
+                )
+                .unwrap();
+            }
+            assert_eq!(names(&entry(&cfg).unwrap()), vec!["vite", "horizon"]);
+            assert!(matches!(
+                process_mutation(
+                    &mut cfg,
+                    &router,
+                    Request::AddSiteProcess {
+                        site: "portal".into(),
+                        process: spec("vite", "other"),
+                    },
+                ),
+                Err(MutateError::AlreadyExists(_))
+            ));
+
+            process_mutation(
+                &mut cfg,
+                &router,
+                Request::UpdateSiteProcess {
+                    site: "portal".into(),
+                    name: "vite".into(),
+                    process: spec("dev", "pnpm dev"),
+                },
+            )
+            .unwrap();
+            let updated = entry(&cfg).unwrap();
+            assert_eq!(names(&updated), vec!["dev", "horizon"]);
+            assert_eq!(updated.set.get("dev").unwrap().command(), "pnpm dev");
+            assert!(matches!(
+                process_mutation(
+                    &mut cfg,
+                    &router,
+                    Request::UpdateSiteProcess {
+                        site: "portal".into(),
+                        name: "dev".into(),
+                        process: spec("horizon", "x"),
+                    },
+                ),
+                Err(MutateError::AlreadyExists(_))
+            ));
+            assert!(matches!(
+                process_mutation(
+                    &mut cfg,
+                    &router,
+                    Request::UpdateSiteProcess {
+                        site: "portal".into(),
+                        name: "ghost".into(),
+                        process: spec("ghost", "x"),
+                    },
+                ),
+                Err(MutateError::NotFound(_))
+            ));
+
+            for name in ["dev", "horizon"] {
+                process_mutation(
+                    &mut cfg,
+                    &router,
+                    Request::RemoveSiteProcess {
+                        site: "portal".into(),
+                        name: name.into(),
+                    },
+                )
+                .unwrap();
+            }
+            assert!(entry(&cfg).is_none(), "the last removal prunes the entry");
+            assert!(matches!(
+                process_mutation(
+                    &mut cfg,
+                    &router,
+                    Request::RemoveSiteProcess {
+                        site: "portal".into(),
+                        name: "dev".into(),
+                    },
+                ),
+                Err(MutateError::NotFound(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn site_process_rejects_unknown_sites_and_invalid_definitions() {
+        let mut cfg = Config::default();
+        let router = linked_portal_router();
+        assert!(matches!(
+            process_mutation(
+                &mut cfg,
+                &router,
+                Request::AddSiteProcess {
+                    site: "ghost".into(),
+                    process: spec("vite", "npm run dev"),
+                },
+            ),
+            Err(MutateError::NotFound(_))
+        ));
+        for bad in [
+            spec("Bad Name", "x"),
+            spec("vite", "  "),
+            spec("vite", "a\u{202e}b"),
+        ] {
+            assert!(matches!(
+                process_mutation(
+                    &mut cfg,
+                    &router,
+                    Request::AddSiteProcess {
+                        site: "portal".into(),
+                        process: bad,
+                    },
+                ),
+                Err(MutateError::InvalidSetting(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn site_process_settings_set_reset_and_prune() {
+        let mut cfg = Config::default();
+        let router = linked_portal_router();
+        let settings =
+            |idle: Option<u32>, wake: Option<bool>, reset_idle: bool, reset_wake: bool| {
+                Request::SetSiteProcessSettings {
+                    site: "portal".into(),
+                    idle_timeout_minutes: idle,
+                    wake_on_shared: wake,
+                    reset_idle_timeout: reset_idle,
+                    reset_wake_on_shared: reset_wake,
+                }
+            };
+        process_mutation(
+            &mut cfg,
+            &router,
+            settings(Some(5), Some(false), false, false),
+        )
+        .unwrap();
+        let set = &cfg.site_processes.linked["portal"].set;
+        assert_eq!(set.idle_timeout_minutes(), Some(5));
+        assert_eq!(set.wake_on_shared(), Some(false));
+
+        process_mutation(&mut cfg, &router, settings(None, None, true, false)).unwrap();
+        let set = &cfg.site_processes.linked["portal"].set;
+        assert_eq!(set.idle_timeout_minutes(), None);
+        assert_eq!(set.wake_on_shared(), Some(false));
+
+        assert!(matches!(
+            process_mutation(&mut cfg, &router, settings(Some(0), None, false, false)),
+            Err(MutateError::InvalidSetting(_))
+        ));
+        process_mutation(&mut cfg, &router, settings(Some(9), None, false, true)).unwrap();
+        process_mutation(&mut cfg, &router, settings(None, None, true, true)).unwrap();
+        assert!(cfg.site_processes.linked.is_empty());
+    }
+
+    #[test]
+    fn site_process_defaults_reset_then_apply_and_validate() {
+        use yerd_core::site_process::{SiteProcessDefaultField, SiteProcessDefaults};
+        let mut cfg = Config::default();
+        let router = empty_router();
+        let set_full = |reset: Vec<SiteProcessDefaultField>,
+                        idle: Option<u32>,
+                        hold: Option<u32>,
+                        log_max_mb: Option<u32>| {
+            Request::SetSiteProcessDefaults {
+                idle_minutes: idle,
+                hold_secs: hold,
+                failure_cooldown_secs: None,
+                run_timeout_secs: None,
+                alive_secs: None,
+                stop_grace_secs: None,
+                wake_on_shared: Some(false),
+                log_max_mb,
+                reset,
+            }
+        };
+        let set = |reset: Vec<SiteProcessDefaultField>, idle: Option<u32>, hold: Option<u32>| {
+            set_full(reset, idle, hold, None)
+        };
+        process_mutation(&mut cfg, &router, set(Vec::new(), Some(20), Some(45))).unwrap();
+        assert_eq!(cfg.site_process_defaults.idle_minutes, 20);
+        assert_eq!(cfg.site_process_defaults.hold_secs, 45);
+        assert!(!cfg.site_process_defaults.wake_on_shared);
+
+        process_mutation(
+            &mut cfg,
+            &router,
+            set(vec![SiteProcessDefaultField::IdleMinutes], None, None),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.site_process_defaults.idle_minutes,
+            SiteProcessDefaults::default().idle_minutes
+        );
+        assert_eq!(cfg.site_process_defaults.hold_secs, 45);
+
+        assert!(matches!(
+            process_mutation(&mut cfg, &router, set(Vec::new(), None, Some(0))),
+            Err(MutateError::InvalidSetting(_))
+        ));
+        assert_eq!(cfg.site_process_defaults.hold_secs, 45);
+
+        process_mutation(
+            &mut cfg,
+            &router,
+            set_full(Vec::new(), None, None, Some(25)),
+        )
+        .unwrap();
+        assert_eq!(cfg.site_process_defaults.log_max_mb, 25);
+        assert!(matches!(
+            process_mutation(&mut cfg, &router, set_full(Vec::new(), None, None, Some(0))),
+            Err(MutateError::InvalidSetting(_))
+        ));
+        process_mutation(
+            &mut cfg,
+            &router,
+            set(vec![SiteProcessDefaultField::LogMaxMb], None, None),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.site_process_defaults.log_max_mb,
+            SiteProcessDefaults::default().log_max_mb
+        );
+    }
+
+    #[test]
+    fn unlinking_an_alias_keeps_the_parked_sites_own_processes() {
+        let process = |name: &str| SiteProcessesConfigEntry {
+            set: SiteProcessSet::new(
+                None,
+                None,
+                vec![SiteProcess::new(
+                    name,
+                    "x",
+                    None,
+                    yerd_core::site_process::ProcessKind::Daemon,
+                    yerd_core::site_process::ProcessMode::OnRequest,
+                    None,
+                    yerd_core::site_process::StopSignal::Term,
+                    None,
+                )
+                .unwrap()],
+            )
+            .unwrap(),
+            project_trust: None,
+        };
+        let mut cfg = Config::default();
+        cfg.parked.paths.insert("/srv".to_string());
+        cfg.linked
+            .push(Site::linked("alias", "/srv/blog", v(8, 3)).unwrap());
+        cfg.site_processes
+            .linked
+            .insert("alias".to_string(), process("alias-proc"));
+        cfg.site_processes
+            .parked
+            .insert("/srv/blog".to_string(), process("blog-proc"));
+        let mut router = empty_router();
+        router
+            .insert(Site::linked("alias", "/srv/blog", v(8, 3)).unwrap())
+            .unwrap();
+        apply(
+            &mut cfg,
+            &router,
+            &Request::Unlink {
+                name: "alias".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.site_processes.linked.is_empty());
+        assert_eq!(
+            cfg.site_processes.parked.get("/srv/blog"),
+            Some(&process("blog-proc"))
+        );
+    }
+
+    #[test]
+    fn link_unlink_and_unpark_migrate_site_processes() {
+        let mut cfg = Config::default();
+        cfg.parked.paths.insert("/srv".to_string());
+        let entry = SiteProcessesConfigEntry {
+            set: SiteProcessSet::new(
+                Some(5),
+                None,
+                vec![SiteProcess::new(
+                    "vite",
+                    "npm run dev",
+                    None,
+                    yerd_core::site_process::ProcessKind::Daemon,
+                    yerd_core::site_process::ProcessMode::OnRequest,
+                    None,
+                    yerd_core::site_process::StopSignal::Term,
+                    None,
+                )
+                .unwrap()],
+            )
+            .unwrap(),
+            project_trust: None,
+        };
+        cfg.site_processes
+            .parked
+            .insert("/srv/app".to_string(), entry.clone());
+
+        apply(
+            &mut cfg,
+            &empty_router(),
+            &Request::Link {
+                name: "app".into(),
+                path: PathBuf::from("/ignored"),
+            },
+            Some(PathBuf::from("/srv/app")),
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.site_processes.parked.is_empty());
+        assert_eq!(cfg.site_processes.linked.get("app"), Some(&entry));
+
+        let mut router = empty_router();
+        router
+            .insert(Site::linked("app", "/srv/app", v(8, 3)).unwrap())
+            .unwrap();
+        apply(
+            &mut cfg,
+            &router,
+            &Request::Unlink { name: "app".into() },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.site_processes.linked.is_empty());
+        assert_eq!(cfg.site_processes.parked.get("/srv/app"), Some(&entry));
+
+        apply(
+            &mut cfg,
+            &empty_router(),
+            &Request::Unpark {
+                path: "/srv".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.site_processes.parked.is_empty());
+    }
+
+    #[test]
+    fn link_unlink_and_unpark_migrate_laravel_rust_ports() {
+        let mut cfg = Config::default();
+        cfg.parked.paths.insert("/srv".to_string());
+        cfg.laravel_rust.parked.insert("/srv/app".to_string(), 8100);
+
+        apply(
+            &mut cfg,
+            &empty_router(),
+            &Request::Link {
+                name: "app".into(),
+                path: PathBuf::from("/ignored"),
+            },
+            Some(PathBuf::from("/srv/app")),
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.laravel_rust.parked.is_empty());
+        assert_eq!(cfg.laravel_rust.linked.get("app"), Some(&8100));
+
+        let mut router = empty_router();
+        router
+            .insert(Site::linked("app", "/srv/app", v(8, 3)).unwrap())
+            .unwrap();
+        cfg.laravel_rust.parked.insert("/srv/app".to_string(), 8105);
+        apply(
+            &mut cfg,
+            &router,
+            &Request::Unlink { name: "app".into() },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.laravel_rust.linked.is_empty());
+        assert_eq!(
+            cfg.laravel_rust.parked.get("/srv/app"),
+            Some(&8105),
+            "a parked twin's own port wins"
+        );
+
+        cfg.laravel_rust
+            .parked
+            .insert("/elsewhere/x".to_string(), 8106);
+        apply(
+            &mut cfg,
+            &empty_router(),
+            &Request::Unpark {
+                path: "/srv".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert_eq!(cfg.laravel_rust.parked.len(), 1);
+        assert_eq!(cfg.laravel_rust.parked.get("/elsewhere/x"), Some(&8106));
+    }
+
+    #[test]
+    fn set_site_lan_opens_closes_and_keeps_the_port() {
+        let mut cfg = Config::default();
+        let r = router_with_parked("shop", "/srv/shop");
+        let busy = |p: u16| p != 7400;
+
+        apply_set_site_lan(&mut cfg, &r, "Shop", true, busy).unwrap();
+        assert_eq!(cfg.lan_ports.parked.get("/srv/shop"), Some(&7401));
+
+        apply_set_site_lan(&mut cfg, &r, "shop", true, |_| false).unwrap();
+        assert_eq!(
+            cfg.lan_ports.parked.get("/srv/shop"),
+            Some(&7401),
+            "an open site keeps its port without probing"
+        );
+
+        apply_set_site_lan(&mut cfg, &r, "shop", false, |_| true).unwrap();
+        assert!(cfg.lan_ports.is_empty());
+        apply_set_site_lan(&mut cfg, &r, "shop", false, |_| true).unwrap();
+        assert!(cfg.lan_ports.is_empty(), "closing twice is a no-op");
+    }
+
+    #[test]
+    fn set_site_lan_skips_ports_other_settings_claim() {
+        let mut cfg = Config::default();
+        cfg.lan_setup_port = 7400;
+        cfg.mail.port = 7401;
+        cfg.lan_ports.parked.insert("/srv/other".to_string(), 7402);
+        let mut r = router_with_parked("shop", "/srv/shop");
+        r.insert(Site::linked("api", "/srv/api", v(8, 3)).unwrap())
+            .unwrap();
+        apply_set_site_lan(&mut cfg, &r, "api", true, |_| true).unwrap();
+        assert_eq!(cfg.lan_ports.linked.get("api"), Some(&7403));
+    }
+
+    #[test]
+    fn set_site_lan_skips_process_and_local_proxy_ports() {
+        let mut cfg = Config::default();
+        let worker = yerd_core::site_process::SiteProcess::new(
+            "app",
+            "npm run serve",
+            None,
+            yerd_core::site_process::ProcessKind::Daemon,
+            yerd_core::site_process::ProcessMode::OnRequest,
+            Some(yerd_core::site_process::Readiness::Tcp(7400)),
+            yerd_core::site_process::StopSignal::Term,
+            None,
+        )
+        .unwrap();
+        cfg.site_processes
+            .parked
+            .entry("/srv/other".to_owned())
+            .or_default()
+            .set = yerd_core::site_process::SiteProcessSet::new(None, None, vec![worker]).unwrap();
+        let target = yerd_core::UpstreamTarget::from_url_str("http://127.0.0.1:7401").unwrap();
+        cfg.proxies
+            .push(yerd_core::ProxySite::new("vite", target).unwrap());
+        let r = router_with_parked("shop", "/srv/shop");
+        apply_set_site_lan(&mut cfg, &r, "shop", true, |_| true).unwrap();
+        assert_eq!(cfg.lan_ports.parked.get("/srv/shop"), Some(&7402));
+    }
+
+    #[test]
+    fn set_site_lan_rejects_unknown_sites_and_a_full_range() {
+        let mut cfg = Config::default();
+        let r = router_with_parked("shop", "/srv/shop");
+        assert!(matches!(
+            apply_set_site_lan(&mut cfg, &r, "ghost", true, |_| true),
+            Err(MutateError::NotFound(_))
+        ));
+        let err = apply_set_site_lan(&mut cfg, &r, "shop", true, |_| false).unwrap_err();
+        assert!(matches!(err, MutateError::NoFreePort(_)));
+        assert_eq!(error_code(&err), ErrorCode::PortInUse);
+        assert!(cfg.lan_ports.is_empty());
+    }
+
+    #[test]
+    fn link_unlink_and_unpark_migrate_lan_ports() {
+        let mut cfg = Config::default();
+        cfg.parked.paths.insert("/srv".to_string());
+        cfg.lan_ports.parked.insert("/srv/app".to_string(), 7400);
+
+        apply(
+            &mut cfg,
+            &empty_router(),
+            &Request::Link {
+                name: "app".into(),
+                path: PathBuf::from("/ignored"),
+            },
+            Some(PathBuf::from("/srv/app")),
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.lan_ports.parked.is_empty());
+        assert_eq!(cfg.lan_ports.linked.get("app"), Some(&7400));
+
+        let mut router = empty_router();
+        router
+            .insert(Site::linked("app", "/srv/app", v(8, 3)).unwrap())
+            .unwrap();
+        apply(
+            &mut cfg,
+            &router,
+            &Request::Unlink { name: "app".into() },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.lan_ports.linked.is_empty());
+        assert_eq!(cfg.lan_ports.parked.get("/srv/app"), Some(&7400));
+
+        cfg.lan_ports
+            .parked
+            .insert("/elsewhere/x".to_string(), 7401);
+        apply(
+            &mut cfg,
+            &empty_router(),
+            &Request::Unpark {
+                path: "/srv".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert_eq!(cfg.lan_ports.parked.len(), 1);
+        assert_eq!(cfg.lan_ports.parked.get("/elsewhere/x"), Some(&7401));
+    }
+
+    #[test]
+    fn unlink_outside_a_parked_root_drops_the_lan_port() {
+        let mut cfg = Config::default();
+        let mut router = empty_router();
+        router
+            .insert(Site::linked("app", "/elsewhere/app", v(8, 3)).unwrap())
+            .unwrap();
+        cfg.linked
+            .push(Site::linked("app", "/elsewhere/app", v(8, 3)).unwrap());
+        cfg.lan_ports.linked.insert("app".to_string(), 7400);
+        apply(
+            &mut cfg,
+            &router,
+            &Request::Unlink { name: "app".into() },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.lan_ports.is_empty());
+    }
+
+    #[test]
+    fn unlink_retargets_the_moved_laravel_rust_server_to_the_twin_port() {
+        let mut cfg = Config::default();
+        cfg.parked.paths.insert("/srv".to_string());
+        cfg.laravel_rust.parked.insert("/srv/app".to_string(), 8100);
+        apply(
+            &mut cfg,
+            &empty_router(),
+            &Request::Link {
+                name: "app".into(),
+                path: PathBuf::from("/ignored"),
+            },
+            Some(PathBuf::from("/srv/app")),
+            v(8, 3),
+        )
+        .unwrap();
+        let mut router = empty_router();
+        router
+            .insert(Site::linked("app", "/srv/app", v(8, 3)).unwrap())
+            .unwrap();
+        apply(
+            &mut cfg,
+            &router,
+            &Request::SetLaravelRustServer {
+                site: "app".into(),
+                enabled: true,
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        cfg.laravel_rust.parked.insert("/srv/app".to_string(), 8105);
+        apply(
+            &mut cfg,
+            &router,
+            &Request::Unlink { name: "app".into() },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.laravel_rust.linked.is_empty());
+        assert!(cfg.site_processes.linked.is_empty());
+        assert_eq!(cfg.laravel_rust.parked.get("/srv/app"), Some(&8105));
+        let moved = cfg
+            .site_processes
+            .parked
+            .get("/srv/app")
+            .and_then(|e| e.set.get(yerd_core::laravel_rust::SERVER_PROCESS))
+            .unwrap();
+        assert_eq!(
+            moved,
+            &yerd_core::laravel_rust::server_process(8105).unwrap()
+        );
+    }
+
+    #[test]
+    fn unlink_keeps_the_moved_laravel_rust_server_when_the_port_moves_too() {
+        let mut cfg = Config::default();
+        cfg.parked.paths.insert("/srv".to_string());
+        let mut router = empty_router();
+        router
+            .insert(Site::linked("app", "/srv/app", v(8, 3)).unwrap())
+            .unwrap();
+        cfg.linked
+            .push(Site::linked("app", "/srv/app", v(8, 3)).unwrap());
+        cfg.laravel_rust.linked.insert("app".to_string(), 8100);
+        apply(
+            &mut cfg,
+            &router,
+            &Request::SetLaravelRustServer {
+                site: "app".into(),
+                enabled: true,
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        apply(
+            &mut cfg,
+            &router,
+            &Request::Unlink { name: "app".into() },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert_eq!(cfg.laravel_rust.parked.get("/srv/app"), Some(&8100));
+        let moved = cfg
+            .site_processes
+            .parked
+            .get("/srv/app")
+            .and_then(|e| e.set.get(yerd_core::laravel_rust::SERVER_PROCESS))
+            .unwrap();
+        assert_eq!(
+            moved,
+            &yerd_core::laravel_rust::server_process(8100).unwrap()
+        );
+    }
+
+    #[test]
+    fn unlink_outside_a_parked_root_drops_the_laravel_rust_port() {
+        let mut cfg = Config::default();
+        cfg.linked
+            .push(Site::linked("app", "/opt/app", v(8, 3)).unwrap());
+        cfg.laravel_rust.linked.insert("app".to_string(), 8100);
+        let mut router = empty_router();
+        router
+            .insert(Site::linked("app", "/opt/app", v(8, 3)).unwrap())
+            .unwrap();
+        apply(
+            &mut cfg,
+            &router,
+            &Request::Unlink { name: "app".into() },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.laravel_rust.is_empty());
+    }
+
+    fn go_server(port: u16) -> SiteProcess {
+        yerd_core::laravel_app::server_process(AppFramework::Go, port).unwrap()
+    }
+
+    fn set_go(
+        cfg: &mut Config,
+        router: &SiteRouter,
+        enabled: bool,
+    ) -> Result<Applied, MutateError> {
+        apply(
+            cfg,
+            router,
+            &Request::SetLaravelGoServer {
+                site: "shop".into(),
+                enabled,
+            },
+            None,
+            v(8, 3),
+        )
+    }
+
+    fn linked_shop_router() -> SiteRouter {
+        let mut router = empty_router();
+        router
+            .insert(Site::linked("shop", "/srv/shop", v(8, 3)).unwrap())
+            .unwrap();
+        router
+    }
+
+    #[test]
+    fn link_unlink_and_unpark_migrate_laravel_go_ports() {
+        let mut cfg = Config::default();
+        cfg.parked.paths.insert("/srv".to_string());
+        cfg.laravel_go.parked.insert("/srv/shop".to_string(), 8100);
+        apply(
+            &mut cfg,
+            &empty_router(),
+            &Request::Link {
+                name: "shop".into(),
+                path: PathBuf::from("/ignored"),
+            },
+            Some(PathBuf::from("/srv/shop")),
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.laravel_go.parked.is_empty());
+        assert_eq!(cfg.laravel_go.linked.get("shop"), Some(&8100));
+        assert!(cfg.laravel_rust.is_empty());
+
+        apply(
+            &mut cfg,
+            &linked_shop_router(),
+            &Request::Unlink {
+                name: "shop".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.laravel_go.linked.is_empty());
+        assert_eq!(cfg.laravel_go.parked.get("/srv/shop"), Some(&8100));
+
+        cfg.laravel_go
+            .parked
+            .insert("/elsewhere/x".to_string(), 8106);
+        apply(
+            &mut cfg,
+            &empty_router(),
+            &Request::Unpark {
+                path: "/srv".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert_eq!(cfg.laravel_go.parked.len(), 1);
+        assert_eq!(cfg.laravel_go.parked.get("/elsewhere/x"), Some(&8106));
+    }
+
+    #[test]
+    fn unlink_retargets_the_moved_laravel_go_server_to_the_twin_port() {
+        let mut cfg = Config::default();
+        cfg.parked.paths.insert("/srv".to_string());
+        cfg.linked
+            .push(Site::linked("shop", "/srv/shop", v(8, 3)).unwrap());
+        cfg.laravel_go.linked.insert("shop".to_string(), 8100);
+        let router = linked_shop_router();
+        set_go(&mut cfg, &router, true).unwrap();
+        cfg.laravel_go.parked.insert("/srv/shop".to_string(), 8105);
+        apply(
+            &mut cfg,
+            &router,
+            &Request::Unlink {
+                name: "shop".into(),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.laravel_go.linked.is_empty());
+        assert_eq!(cfg.laravel_go.parked.get("/srv/shop"), Some(&8105));
+        let moved = cfg
+            .site_processes
+            .parked
+            .get("/srv/shop")
+            .and_then(|e| e.set.get("laravel-go"))
+            .unwrap();
+        assert_eq!(moved, &go_server(8105));
+    }
+
+    #[test]
+    fn set_laravel_go_server_adds_and_removes_the_go_process() {
+        let mut cfg = Config::default();
+        cfg.linked
+            .push(Site::linked("shop", "/srv/shop", v(8, 3)).unwrap());
+        cfg.laravel_go.linked.insert("shop".to_string(), 8101);
+        let router = linked_shop_router();
+        set_go(&mut cfg, &router, true).unwrap();
+        let entry = cfg.site_processes.linked.get("shop").unwrap();
+        assert_eq!(entry.set.get("laravel-go"), Some(&go_server(8101)));
+        assert!(entry.set.get("laravel-rust").is_none());
+
+        set_go(&mut cfg, &router, false).unwrap();
+        assert!(!cfg.site_processes.linked.contains_key("shop"));
+    }
+
+    #[test]
+    fn set_laravel_go_server_refuses_a_port_another_process_waits_on() {
+        let mut cfg = Config::default();
+        cfg.linked
+            .push(Site::linked("shop", "/srv/shop", v(8, 3)).unwrap());
+        cfg.laravel_go.linked.insert("shop".to_string(), 8101);
+        let other = SiteProcess::new(
+            "renamed",
+            "npm run dev",
+            None,
+            yerd_core::site_process::ProcessKind::Daemon,
+            yerd_core::site_process::ProcessMode::OnRequest,
+            Some(yerd_core::site_process::Readiness::Tcp(8101)),
+            yerd_core::site_process::StopSignal::Term,
+            None,
+        )
+        .unwrap();
+        cfg.site_processes
+            .linked
+            .entry("shop".to_owned())
+            .or_default()
+            .set = SiteProcessSet::new(None, None, vec![other]).unwrap();
+        let err = set_go(&mut cfg, &linked_shop_router(), true).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("process renamed already waits on port 8101"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn set_laravel_go_server_without_a_go_port_is_not_found() {
+        let mut cfg = Config::default();
+        cfg.linked
+            .push(Site::linked("shop", "/srv/shop", v(8, 3)).unwrap());
+        cfg.laravel_rust.linked.insert("shop".to_string(), 8101);
+        let err = set_go(&mut cfg, &linked_shop_router(), true).unwrap_err();
+        assert!(
+            err.to_string().contains("shop is not a Laravel Go site"),
+            "{err}"
+        );
     }
 
     fn set_header(
@@ -2567,6 +4517,107 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.linked.len(), 1);
         assert_eq!(cfg.linked[0].php(), v(8, 4));
+    }
+
+    #[test]
+    fn link_is_unpinned_and_setphp_pins_it() {
+        let mut cfg = Config::default();
+        let r = empty_router();
+        apply(
+            &mut cfg,
+            &r,
+            &Request::Link {
+                name: "app".into(),
+                path: PathBuf::from("/ignored"),
+            },
+            Some(PathBuf::from("/srv/app")),
+            v(8, 3),
+        )
+        .unwrap();
+        assert_eq!(cfg.linked[0].php(), v(8, 3));
+        assert!(!cfg.linked[0].php_pinned());
+        apply(
+            &mut cfg,
+            &r,
+            &Request::SetPhp {
+                name: "app".into(),
+                version: v(8, 3),
+            },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(cfg.linked[0].php_pinned());
+    }
+
+    #[test]
+    fn clear_php_unpins_or_drops_the_override() {
+        let other = yerd_config::SiteOverride {
+            secure: Some(true),
+            ..yerd_config::SiteOverride::default()
+        };
+        let php_only = yerd_config::SiteOverride {
+            php: Some(v(8, 4)),
+            ..yerd_config::SiteOverride::default()
+        };
+        let php_and_other = yerd_config::SiteOverride {
+            php: Some(v(8, 4)),
+            ..other.clone()
+        };
+        let cases: &[(
+            Option<yerd_config::SiteOverride>,
+            Option<yerd_config::SiteOverride>,
+        )] = &[
+            (Some(php_only), None),
+            (Some(php_and_other), Some(other.clone())),
+            (Some(other.clone()), Some(other)),
+            (None, None),
+        ];
+        for (before, after) in cases {
+            let mut cfg = Config::default();
+            if let Some(ov) = before {
+                cfg.overrides.insert("/srv/blog".into(), ov.clone());
+            }
+            let r = router_with_parked("blog", "/srv/blog");
+            apply(
+                &mut cfg,
+                &r,
+                &Request::ClearPhp {
+                    name: "Blog".into(),
+                },
+                None,
+                v(8, 3),
+            )
+            .unwrap();
+            assert_eq!(cfg.overrides.get("/srv/blog"), after.as_ref(), "{before:?}");
+        }
+
+        let mut cfg = Config::default();
+        cfg.linked
+            .push(Site::linked("foo", "/srv/foo", v(8, 4)).unwrap());
+        apply(
+            &mut cfg,
+            &empty_router(),
+            &Request::ClearPhp { name: "foo".into() },
+            None,
+            v(8, 3),
+        )
+        .unwrap();
+        assert!(!cfg.linked[0].php_pinned());
+
+        let missing = apply(
+            &mut cfg,
+            &empty_router(),
+            &Request::ClearPhp {
+                name: "nope".into(),
+            },
+            None,
+            v(8, 3),
+        );
+        assert!(
+            matches!(missing, Err(MutateError::NotFound(_))),
+            "{missing:?}"
+        );
     }
 
     #[test]
@@ -3880,6 +5931,10 @@ mod tests {
         assert_eq!(
             error_code(&MutateError::Invalid("x".into())),
             ErrorCode::InvalidPath
+        );
+        assert_eq!(
+            error_code(&MutateError::InvalidSetting("x".into())),
+            ErrorCode::InvalidSetting
         );
     }
 }

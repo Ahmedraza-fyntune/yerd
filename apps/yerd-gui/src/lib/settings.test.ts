@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { AutostartState, StatusReport, UpdateStatusResponse } from "@/ipc/types";
-import { portFromAddr, settingsBanners, updateHeadline } from "./settings";
+import { portFromAddr, settingsBanners, shouldAutoStartDaemon, updateHeadline } from "./settings";
 
 const NOW = 1_000_000;
 
@@ -25,6 +25,7 @@ function autostart(over: Partial<AutostartState> = {}): AutostartState {
   return {
     daemon: true,
     daemonSupported: true,
+    daemonSystemManaged: false,
     gui: true,
     guiMinimized: false,
     daemonPendingApproval: false,
@@ -34,10 +35,23 @@ function autostart(over: Partial<AutostartState> = {}): AutostartState {
 }
 
 function report(over: Partial<StatusReport> = {}): StatusReport {
-  return { web_unbound: null, dns_unbound: null, ...over } as unknown as StatusReport;
+  return { tld: "test", web_unbound: null, dns_unbound: null, ...over } as unknown as StatusReport;
 }
 
 const TOOLTIP = "Current 2.1.0-rc.1 · stable 2.0.4 · edge 2.1.0";
+
+describe("shouldAutoStartDaemon", () => {
+  it.each([
+    [true, true, false],
+    [true, false, false],
+    [true, null, false],
+    [false, true, true],
+    [false, false, false],
+    [false, null, true],
+  ] as const)("reachable=%s startWithApp=%s -> %s", (reachable, startWithApp, expected) => {
+    expect(shouldAutoStartDaemon(reachable, startWithApp)).toBe(expected);
+  });
+});
 
 describe("portFromAddr", () => {
   it.each([
@@ -118,6 +132,30 @@ describe("updateHeadline", () => {
       },
     ],
     [
+      "unverified, even with a cached update",
+      upd({ source: "unverified", available: true, target: "2.1.0" }),
+      { running: true, applying: false, now: NOW },
+      {
+        tone: "unverified",
+        title: "Couldn't verify the update information",
+        detail:
+          "The update server returned data that didn't match its signature, so the last cached result is shown. Try again in a few minutes.",
+        tooltip: TOOLTIP,
+      },
+    ],
+    [
+      "unverified before any check succeeded",
+      upd({ source: "unverified", checked_at_epoch: undefined, latest_stable: null, latest_edge: null }),
+      { running: true, applying: false, now: NOW },
+      {
+        tone: "unverified",
+        title: "Couldn't verify the update information",
+        detail:
+          "The update server returned data that didn't match its signature, so the last cached result is shown. Try again in a few minutes.",
+        tooltip: "Current 2.1.0-rc.1 · stable - · edge -",
+      },
+    ],
+    [
       "applying",
       upd({ available: true, target: "2.1.0" }),
       { running: true, applying: true, now: NOW },
@@ -156,6 +194,11 @@ describe("settingsBanners", () => {
       body: "Ports 8080/8443 are in use by another process. Pick free HTTP and HTTPS ports and save.",
     });
     expect(banners[3]?.body).toContain("Port 1053 is in use");
+  });
+
+  it("names the configured TLD in the DNS banner", () => {
+    const banners = settingsBanners(null, report({ tld: "yerd", dns_unbound: 1053 }));
+    expect(banners[0]?.title).toBe("Yerd can't resolve .yerd domains");
   });
 
   it("shows only the approval banner without a report", () => {

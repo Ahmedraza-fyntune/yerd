@@ -13,9 +13,10 @@ use yerd_core::{PhpVersion, Site, SiteFramework, XdebugSettings};
 
 use crate::dump::{DumpCounts, DumpEvent, DumpExtStatus};
 use crate::status::{
-    AddableServiceType, BucketSummary, CloudflaredStatus, DatabaseSummary, Diagnosis, FixReport,
-    MailDetail, MailSummary, NamedTunnelMeta, ServiceAvailability, ServiceStatus, SiteHostname,
-    StatusReport, ToolStatus, TunnelInfo, TunnelProviderStatus, WordPressVersionInfo,
+    AddableServiceType, BucketSummary, CloudflaredStatus, DatabaseSummary, DbSnapshotSummary,
+    Diagnosis, FixReport, MailDetail, MailSummary, NamedTunnelMeta, ServiceAvailability,
+    ServiceStatus, SiteHostname, StatusReport, ToolStatus, TunnelInfo, TunnelProviderStatus,
+    WordPressVersionInfo,
 };
 
 // Same rule: no per-field serde renames.
@@ -269,11 +270,24 @@ pub enum Response {
         /// The log lines.
         lines: Vec<String>,
     },
+    /// Reply to [`crate::Request::PhpLogs`] - trailing log lines, oldest first;
+    /// empty when the pool hasn't written anything yet this run.
+    PhpLogs {
+        /// The log lines.
+        lines: Vec<String>,
+    },
     /// Reply to [`crate::Request::ListDatabases`] - the user databases in a SQL
     /// service (system schemas filtered out).
     Databases {
         /// One entry per database, sorted by name.
         databases: Vec<DatabaseSummary>,
+    },
+    /// Reply to [`crate::Request::ListDbSnapshots`]. Additive.
+    DbSnapshots {
+        /// One entry per snapshot, newest first.
+        snapshots: Vec<DbSnapshotSummary>,
+        /// The global keep-count for unnamed snapshots.
+        keep: u32,
     },
     /// Reply to [`crate::Request::ListBuckets`]. Additive.
     Buckets {
@@ -341,6 +355,34 @@ pub enum Response {
         /// config means on). `BTreeMap` for stable order.
         features: BTreeMap<String, bool>,
     },
+    /// Reply to [`crate::Request::InsightsStatus`].
+    InsightsStatus {
+        /// Lowercased names of the sites with recording on.
+        sites: Vec<String>,
+        /// The issue-detection thresholds.
+        thresholds: crate::InsightsThresholds,
+        /// The global extension-capture switch (`[dumps] enabled`).
+        capture_enabled: bool,
+        /// Open (undismissed) issues across the recording sites in the last 24h.
+        open_issues: u32,
+    },
+    /// Reply to [`crate::Request::InsightsOverview`]. Boxed to keep
+    /// `Response` small; `Box<T>` serialises transparently.
+    InsightsOverview {
+        /// The overview.
+        overview: Box<crate::InsightsOverview>,
+    },
+    /// Reply to [`crate::Request::ListInsightsRequests`].
+    InsightsRequests {
+        /// The matching requests, in the requested order.
+        requests: Vec<crate::InsightsRequestSummary>,
+    },
+    /// Reply to [`crate::Request::GetInsightsRequest`]. Boxed like
+    /// [`Self::InsightsOverview`].
+    InsightsRequest {
+        /// The request's drill-in.
+        request: Box<crate::InsightsRequestDetail>,
+    },
     /// Reply to [`crate::Request::ListMails`] - captured email metadata, newest first.
     Mails {
         /// One entry per captured email.
@@ -355,7 +397,7 @@ pub enum Response {
         /// The decoded email.
         mail: Box<MailDetail>,
     },
-    /// Reply to [`crate::Request::ListTools`] - the installable dev tools.
+    /// Reply to [`crate::Request::ListTools`] / `CheckToolUpdates` - the installable dev tools.
     Tools {
         /// One entry per tool, with install status.
         tools: Vec<ToolStatus>,
@@ -570,7 +612,136 @@ pub enum Response {
         name: Option<String>,
         /// The file's TOML text: the existing file, or a rendered draft.
         contents: String,
+        /// The file's `[[processes]]`, their digest and whether the site
+        /// already trusts them, as flat `processes`, `processes_digest` and
+        /// `processes_trusted` keys.
+        #[serde(flatten, default)]
+        project_processes: Box<crate::ProjectProcesses>,
     },
+    /// Reply to [`crate::Request::ListSiteProcesses`] - every site with
+    /// processes, with their status.
+    SiteProcesses {
+        /// One entry per site that has process definitions or overrides.
+        sites: Vec<crate::SiteProcessesEntry>,
+    },
+    /// Reply to [`crate::Request::SiteProcessLogs`] - trailing log lines,
+    /// oldest first.
+    SiteProcessLogs {
+        /// The log lines.
+        lines: Vec<String>,
+    },
+    /// Reply to [`crate::Request::GetSiteProcessDefaults`] and
+    /// [`crate::Request::SetSiteProcessDefaults`].
+    SiteProcessDefaults {
+        /// The defaults in effect.
+        defaults: crate::SiteProcessDefaults,
+        /// The built-in values, so a client can mark which fields are
+        /// customised and what a reset restores.
+        built_in: crate::SiteProcessDefaults,
+    },
+    /// Reply to [`crate::Request::LaravelRustStatus`].
+    LaravelRustStatus {
+        /// The site's Laravel Rust serving state.
+        status: LaravelRustStatus,
+    },
+    /// Reply to [`crate::Request::LaravelGoStatus`].
+    LaravelGoStatus {
+        /// The site's Laravel Go serving state.
+        status: LaravelGoStatus,
+    },
+    /// Reply to [`crate::Request::OpenAdminer`]. Additive.
+    AdminerUrl {
+        /// A single-use login URL, valid for 30 seconds, that lands the
+        /// browser in Adminer signed in to the requested service.
+        url: String,
+    },
+    /// Reply to [`crate::Request::SetSiteLan`] when opening a site.
+    LanSite {
+        /// The site's LAN serving state.
+        site: crate::LanSite,
+    },
+    /// Reply to [`crate::Request::ListLanSites`].
+    LanSites {
+        /// Whether LAN mode is up in this daemon: it was on at startup and the
+        /// LAN IP was found. Sites are only served while it is.
+        active: bool,
+        /// Whether this daemon is running in LAN mode, even when no LAN IP was
+        /// found (so `active` is false). Only a restart changes it.
+        running: bool,
+        /// The sites opened on the LAN, by name.
+        sites: Vec<crate::LanSite>,
+    },
+    /// Reply to [`crate::Request::MigrationPreview`].
+    MigrationPreview {
+        /// The `.yerd.toml` path.
+        file: PathBuf,
+        /// Whether a `.yerd.toml` already exists; it always wins, so no
+        /// `contents` are offered.
+        project_file_exists: bool,
+        /// The site at the project directory, if it is one.
+        site: Option<String>,
+        /// Every tool that has settings for the folder.
+        detected: Vec<crate::MigrationTool>,
+        /// The tool translated; `None` when nothing or several were detected
+        /// and none was named, or when `.yerd.toml` exists.
+        tool: Option<crate::MigrationTool>,
+        /// The `.yerd.toml` text, the notes and the processes, flattened
+        /// into this reply (boxed to keep `Response` small).
+        #[serde(flatten, default)]
+        translation: Box<crate::MigrationTranslation>,
+    },
+    /// Reply to [`crate::Request::MigrationCandidates`].
+    MigrationCandidates {
+        /// Sites with importable settings.
+        candidates: Vec<crate::MigrationCandidate>,
+        /// Tools whose registry was found here, so a bulk import is offered.
+        bulk_available: Vec<crate::MigrationTool>,
+    },
+    /// Reply to [`crate::Request::MigrationPlan`].
+    MigrationPlan {
+        /// The dry run.
+        plan: Box<crate::MigrationPlan>,
+    },
+}
+
+/// A Laravel Rust site's serving state (see [`Response::LaravelRustStatus`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaravelRustStatus {
+    /// Site name.
+    pub site: String,
+    /// The loopback port Yerd forwards the site's domains to.
+    pub port: u16,
+    /// Whether Yerd runs the app's dev server (the site has a `laravel-rust`
+    /// process).
+    pub managed: bool,
+    /// The command to run in the site folder when Yerd does not run it.
+    pub manual_command: String,
+    /// The line to add to `src/app.rs` when it has no `trust_proxies` call;
+    /// `None` when it has one or the file could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_proxies_hint: Option<String>,
+}
+
+/// A Laravel Go site's serving state (see [`Response::LaravelGoStatus`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaravelGoStatus {
+    /// Site name.
+    pub site: String,
+    /// The loopback port Yerd forwards the site's domains to.
+    pub port: u16,
+    /// Whether Yerd runs the app's dev server (the site has a `laravel-go`
+    /// process).
+    pub managed: bool,
+    /// The command to run in the site folder when Yerd does not run it.
+    pub manual_command: String,
+    /// The line to add to `bootstrap/app.go` when it sets no `m.Proxies`;
+    /// `None` when it does or the file could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_proxies_hint: Option<String>,
+    /// Why the Go the managed server would run is missing, too old or could
+    /// not be checked, with the fix to run; `None` when Go is fine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_problem: Option<String>,
 }
 
 /// One registered custom PHP extension (see [`Response::PhpExtensions`]).
@@ -603,13 +774,21 @@ pub struct PhpExtInfo {
 /// detected fresh on every request - `ListSites` is polled every few seconds,
 /// and re-statting every site's marker files on each poll doesn't scale with
 /// site count.
+///
+/// `php_pinned` is carried beside `site` because `Site`'s serde shape has no
+/// pin; decoding copies it back into `site`, so `site.php_pinned()` matches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SiteEntryWire")]
 #[allow(clippy::struct_excessive_bools)]
 pub struct SiteEntry {
     /// The site itself - unchanged shape, still exactly what `Site`'s own
     /// serde impl produces.
     #[serde(flatten)]
     pub site: Site,
+    /// Whether the site's PHP version is pinned. Omitted when it follows the
+    /// global default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub php_pinned: bool,
     /// Whether a `WordPress` marker (`wp-config.php`/`wp-load.php`) was found
     /// at the site's served root.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -657,6 +836,60 @@ pub struct SiteEntry {
     /// Omitted when unknown, including sites that predate the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added_at: Option<u64>,
+    /// The site's LAN port when it is opened on the LAN (`yerd lan open`).
+    /// Omitted when it isn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_port: Option<u16>,
+}
+
+#[derive(Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+struct SiteEntryWire {
+    #[serde(flatten)]
+    site: Site,
+    #[serde(default)]
+    php_pinned: bool,
+    #[serde(default)]
+    is_wordpress: bool,
+    #[serde(default)]
+    primary_domain: Option<String>,
+    #[serde(default)]
+    domains: Vec<String>,
+    #[serde(default)]
+    apex_shadowed_by: Option<String>,
+    #[serde(default)]
+    uses_front_controller: bool,
+    #[serde(default)]
+    is_laravel: bool,
+    #[serde(default)]
+    favourite: bool,
+    #[serde(default)]
+    framework: Option<SiteFramework>,
+    #[serde(default)]
+    added_at: Option<u64>,
+    #[serde(default)]
+    lan_port: Option<u16>,
+}
+
+impl From<SiteEntryWire> for SiteEntry {
+    fn from(w: SiteEntryWire) -> Self {
+        let mut site = w.site;
+        site.set_php_pinned(w.php_pinned);
+        Self {
+            site,
+            php_pinned: w.php_pinned,
+            is_wordpress: w.is_wordpress,
+            primary_domain: w.primary_domain,
+            domains: w.domains,
+            apex_shadowed_by: w.apex_shadowed_by,
+            uses_front_controller: w.uses_front_controller,
+            is_laravel: w.is_laravel,
+            favourite: w.favourite,
+            framework: w.framework,
+            added_at: w.added_at,
+            lan_port: w.lan_port,
+        }
+    }
 }
 
 /// One whole-host reverse proxy (reply element of [`Response::Proxies`]).
@@ -838,13 +1071,30 @@ pub enum ErrorCode {
     XdebugUnavailable,
     /// A setting value was rejected by validation (for example an empty
     /// Xdebug mode list). Distinct from [`Self::InvalidPath`], which is about
-    /// filesystem paths. Returned only for `SetXdebug`, so older clients
-    /// never receive it.
+    /// filesystem paths. Returned only for `SetXdebug`, `SetDbSnapshotKeep`,
+    /// `SetTld` and the site-process mutations (definitions, per-site settings
+    /// and global defaults), so older clients never receive it.
     InvalidSetting,
     /// A `.yerd.toml` (or wizard contents) failed to parse or validate; the
     /// message carries the parser's explanation. Returned only for the
     /// project-file requests, so older clients never receive it.
     ProjectFileInvalid,
+    /// A site process could not be started (a failed `run` step, a spawn
+    /// error, or the daemon shutting down); the message carries the reason.
+    /// Returned only for the site-process requests, so older clients never
+    /// receive it.
+    ProcessStartFailed,
+    /// An agent site-process request ([`crate::Request::AgentStartSiteProcesses`]
+    /// or [`crate::Request::AgentRestartSiteProcess`]) named a `manual` process,
+    /// or a site whose processes are all `manual`. Returned only for those
+    /// requests, so older clients never receive it.
+    ProcessRefused,
+    /// A TLD change needs elevation that has not happened: the resolver for the
+    /// current `.test` TLD is not installed yet, or at commit no matching
+    /// `Prepare` is armed (it never ran, or an `Abort` cleared it), the new
+    /// TLD's resolver is missing or the old one is still present. Returned
+    /// only for [`crate::Request::SetTld`], so older clients never receive it.
+    TldElevationRequired,
     /// Catch-all for daemon-side failures that don't fit a typed code.
     /// Expand this enum rather than overloading `Internal`.
     Internal,
@@ -889,13 +1139,19 @@ mod variant_name_pinning {
             Response::WordpressAdminUsers { .. } => {}
             Response::ServiceOverrides { .. } => {}
             Response::ServiceLogs { .. } => {}
+            Response::PhpLogs { .. } => {}
             Response::Databases { .. } => {}
+            Response::DbSnapshots { .. } => {}
             Response::Buckets { .. } => {}
             Response::BucketStats { .. } => {}
             Response::BucketDropped { .. } => {}
             Response::S3Credentials { .. } => {}
             Response::Dumps { .. } => {}
             Response::DumpsStatus { .. } => {}
+            Response::InsightsStatus { .. } => {}
+            Response::InsightsOverview { .. } => {}
+            Response::InsightsRequests { .. } => {}
+            Response::InsightsRequest { .. } => {}
             Response::Mails { .. } => {}
             Response::Mail { .. } => {}
             Response::Tools { .. } => {}
@@ -920,6 +1176,17 @@ mod variant_name_pinning {
             Response::Routes { .. } => {}
             Response::ResponseHeaders { .. } => {}
             Response::ProjectConfig { .. } => {}
+            Response::SiteProcesses { .. } => {}
+            Response::SiteProcessLogs { .. } => {}
+            Response::SiteProcessDefaults { .. } => {}
+            Response::LaravelRustStatus { .. } => {}
+            Response::LaravelGoStatus { .. } => {}
+            Response::AdminerUrl { .. } => {}
+            Response::LanSite { .. } => {}
+            Response::LanSites { .. } => {}
+            Response::MigrationPreview { .. } => {}
+            Response::MigrationCandidates { .. } => {}
+            Response::MigrationPlan { .. } => {}
         }
     }
 
@@ -941,6 +1208,9 @@ mod variant_name_pinning {
             ErrorCode::XdebugUnavailable => {}
             ErrorCode::InvalidSetting => {}
             ErrorCode::ProjectFileInvalid => {}
+            ErrorCode::ProcessStartFailed => {}
+            ErrorCode::ProcessRefused => {}
+            ErrorCode::TldElevationRequired => {}
             ErrorCode::Internal => {}
         }
     }
@@ -1030,6 +1300,7 @@ mod variant_name_pinning {
                     browser_trust: None,
                 },
                 resolver_installed: None,
+                resolver_points_to: None,
                 port_redirect: None,
                 foreign_web_listener: None,
                 resolver_backup: None,
@@ -1054,6 +1325,10 @@ mod variant_name_pinning {
                 lan_redirect_targets: None,
                 legacy_pf_redirect: None,
                 node_updates: 0,
+                tool_updates: 0,
+                service_updates: 0,
+                tools_checked_at: None,
+                language: Some(yerd_core::Language::En),
             }),
         });
         pin_response(Response::Diagnoses {
@@ -1098,8 +1373,18 @@ mod variant_name_pinning {
             overrides: BTreeMap::new(),
         });
         pin_response(Response::ServiceLogs { lines: vec![] });
+        pin_response(Response::PhpLogs { lines: vec![] });
         pin_response(Response::Databases {
             databases: vec![DatabaseSummary { name: "app".into() }],
+        });
+        pin_response(Response::DbSnapshots {
+            snapshots: vec![DbSnapshotSummary {
+                id: "20261209T143005000Z".into(),
+                name: None,
+                created_at: 1_796_826_605,
+                size_bytes: 1024,
+            }],
+            keep: 10,
         });
         pin_response(Response::Buckets {
             buckets: vec![BucketSummary {
@@ -1131,6 +1416,51 @@ mod variant_name_pinning {
             extensions: vec![],
             counts: DumpCounts::default(),
             features: BTreeMap::new(),
+        });
+        pin_response(Response::InsightsStatus {
+            sites: vec!["blog".into()],
+            thresholds: crate::InsightsThresholds::default(),
+            capture_enabled: true,
+            open_issues: 0,
+        });
+        pin_response(Response::InsightsOverview {
+            overview: Box::new(crate::InsightsOverview::empty(
+                crate::InsightsRange::OneHour,
+            )),
+        });
+        pin_response(Response::InsightsRequests { requests: vec![] });
+        pin_response(Response::InsightsRequest {
+            request: Box::new(crate::InsightsRequestDetail {
+                summary: crate::InsightsRequestSummary {
+                    id: "0".repeat(32),
+                    ts_ms: 1,
+                    method: "GET".into(),
+                    path: "/".into(),
+                    route_label: "/".into(),
+                    route_name: None,
+                    route_action: None,
+                    status: 200,
+                    duration_ms: 1.0,
+                    ext_duration_ms: None,
+                    bytes: 0,
+                    content_type: None,
+                    cold: false,
+                    aborted: false,
+                    traced: false,
+                    queries: 0,
+                    dumps: 0,
+                    logs: 0,
+                    issue_kinds: vec![],
+                    db_ms: None,
+                    http_ms: None,
+                    wait_ms: None,
+                    app_ms: None,
+                },
+                events: vec![],
+                issues: vec![],
+                truncated: false,
+                lifecycle: None,
+            }),
         });
         pin_response(Response::Mails {
             mails: vec![crate::status::MailSummary {
@@ -1169,6 +1499,10 @@ mod variant_name_pinning {
                 external: false,
                 external_path: None,
                 update_available: None,
+                components: Vec::new(),
+                external_version: None,
+                web_tool: None,
+                default_toolchain: None,
             }],
         });
         pin_response(Response::NodeVersions {
@@ -1347,6 +1681,75 @@ mod variant_name_pinning {
             site: Some("acme".into()),
             name: Some("acme".into()),
             contents: "name = \"acme\"\n".into(),
+            project_processes: Box::new(crate::ProjectProcesses {
+                processes: vec![],
+                processes_digest: Some("sha256:00".into()),
+                processes_trusted: true,
+            }),
+        });
+        pin_response(Response::SiteProcesses { sites: vec![] });
+        pin_response(Response::SiteProcessLogs { lines: vec![] });
+        pin_response(Response::SiteProcessDefaults {
+            defaults: crate::SiteProcessDefaults::default(),
+            built_in: crate::SiteProcessDefaults::default(),
+        });
+        pin_response(Response::LaravelRustStatus {
+            status: LaravelRustStatus {
+                site: "app".into(),
+                port: 8100,
+                managed: false,
+                manual_command: "npm run dev".into(),
+                trust_proxies_hint: None,
+            },
+        });
+        pin_response(Response::LaravelGoStatus {
+            status: LaravelGoStatus {
+                site: "app".into(),
+                port: 8100,
+                managed: false,
+                manual_command: "npm run dev".into(),
+                trust_proxies_hint: None,
+                go_problem: None,
+            },
+        });
+        pin_response(Response::AdminerUrl {
+            url: "http://adminer.test/?yerd_login_token=t".into(),
+        });
+        pin_response(Response::LanSite {
+            site: crate::LanSite {
+                site: "app".into(),
+                port: 7400,
+                url: None,
+                listening: false,
+                warnings: vec![crate::LanWarning::Vite],
+            },
+        });
+        pin_response(Response::LanSites {
+            active: false,
+            running: false,
+            sites: vec![],
+        });
+        pin_response(Response::MigrationPreview {
+            file: PathBuf::from("/p/acme/.yerd.toml"),
+            project_file_exists: false,
+            site: None,
+            detected: vec![crate::MigrationTool::Herd],
+            tool: Some(crate::MigrationTool::Herd),
+            translation: Box::default(),
+        });
+        pin_response(Response::MigrationCandidates {
+            candidates: vec![],
+            bulk_available: vec![],
+        });
+        pin_response(Response::MigrationPlan {
+            plan: Box::new(crate::MigrationPlan {
+                tool: crate::MigrationTool::Lerd,
+                source_found: false,
+                parked: vec![],
+                sites: vec![],
+                proxies: vec![],
+                unmapped: vec![],
+            }),
         });
         for c in [
             ErrorCode::NotFound,
@@ -1364,6 +1767,9 @@ mod variant_name_pinning {
             ErrorCode::XdebugUnavailable,
             ErrorCode::InvalidSetting,
             ErrorCode::ProjectFileInvalid,
+            ErrorCode::ProcessStartFailed,
+            ErrorCode::ProcessRefused,
+            ErrorCode::TldElevationRequired,
             ErrorCode::Internal,
         ] {
             pin_code(c);

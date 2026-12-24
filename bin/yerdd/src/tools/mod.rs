@@ -1,7 +1,7 @@
 //! Dev-tool installer subsystem - Composer, Node (node/npm/npx), Bun (bun/bunx),
 //! pnpm (pnpm/pnpx), the Laravel installer, WP-CLI, cloudflared (the
-//! Cloudflare Tunnel connector Share uses), and the ngrok and zrok (`zrok2`)
-//! tunnel agents.
+//! Cloudflare Tunnel connector Share uses), the ngrok and zrok (`zrok2`)
+//! tunnel agents, rustup, Go (go/gofmt), and the official Laravel CLI.
 //!
 //! Most tools ship as a self-contained, relocatable binary (no global install):
 //! Node's tarball, Bun's zip, pnpm's tarball, Composer's phar. yerd downloads + sha256-verifies
@@ -10,27 +10,38 @@
 //! as `php_install`/`ext_install`: a `Downloader` trait is injected; the pure
 //! resolution bits are inline + unit-tested. The Laravel installer and WP-CLI
 //! are instead Composer packages, built via the managed Composer (see
-//! `laravel`/`wp_cli`).
+//! `laravel`/`wp_cli`). rustup is the exception to the marker model: it lives
+//! in `~/.cargo` and is detected rather than tracked (see `rustup`). Yerd
+//! never uninstalls it, and installing it when it is already there updates its
+//! stable toolchain instead. The Laravel CLI ([`laravel_cli`]) is marker-tracked
+//! but exposes no commands, so it is never on `PATH`: `laravel` there is the
+//! Laravel installer's shim. Adminer ([`adminer`]) is a single PHP file the
+//! daemon serves as a web tool, so it exposes no commands either.
 
+pub mod adminer;
 pub mod bun;
 pub mod cloudflared;
 pub mod composer;
 pub mod external;
 pub mod go;
 pub mod laravel;
+pub mod laravel_cli;
 pub mod ngrok;
 pub mod node;
 pub mod pnpm;
+pub mod rustup;
 pub mod wp_cli;
 pub mod zrok;
 
 use std::path::{Path, PathBuf};
 
+use yerd_core::Language;
+use yerd_i18n::tr;
 use yerd_ipc::ToolStatus;
 use yerd_php::Downloader;
 use yerd_platform::PlatformDirs;
 
-use crate::ext_install::sha256_hex;
+use crate::download::TempDownload;
 
 /// The dev tools yerd can install.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,8 +52,6 @@ pub enum Tool {
     Node,
     /// Bun - `bun`, `bunx`.
     Bun,
-    /// Go (Golang) - `go`, `gofmt`.
-    Go,
     /// pnpm - `pnpm`, `pnpx`.
     Pnpm,
     /// The Laravel installer (`laravel new`) - a Composer package run via the
@@ -61,6 +70,21 @@ pub enum Tool {
     /// zrok - the open-source zrok v2 agent, whose binary is `zrok2`, from the
     /// openziti/zrok GitHub releases.
     Zrok,
+    /// rustup - the Rust toolchain installer, providing `cargo` and `rustc`.
+    /// It lives in `~/.cargo`, is detected rather than marker-tracked, and is
+    /// never uninstalled by Yerd. Installing it when a usable one is already
+    /// there runs `rustup update stable` instead.
+    Rustup,
+    /// The Go toolchain - `go` and `gofmt`, one managed version from go.dev's
+    /// official release tarball.
+    Go,
+    /// The official Laravel CLI (github.com/laravel/cli), used by New site for
+    /// Laravel Rust and Laravel Go. It exposes no commands and is never on
+    /// `PATH`, because `laravel` there is the Laravel installer's shim.
+    LaravelCli,
+    /// Adminer, a single PHP file served by the daemon as a web tool. It
+    /// exposes no commands.
+    Adminer,
 }
 
 /// Filename of the installed-version marker inside a tool's dir.
@@ -74,16 +98,16 @@ impl Tool {
         Tool::Composer,
         Tool::Node,
         Tool::Bun,
-        Tool::Go,
-        Tool::Composer,
-        Tool::Node,
-        Tool::Bun,
         Tool::Pnpm,
         Tool::Laravel,
         Tool::WpCli,
         Tool::Cloudflared,
         Tool::Ngrok,
         Tool::Zrok,
+        Tool::Rustup,
+        Tool::Go,
+        Tool::LaravelCli,
+        Tool::Adminer,
     ];
 
     /// Stable id used on the wire and as the on-disk dir name.
@@ -93,13 +117,16 @@ impl Tool {
             Tool::Composer => "composer",
             Tool::Node => "node",
             Tool::Bun => "bun",
-            Tool::Go => "go",
             Tool::Pnpm => "pnpm",
             Tool::Laravel => "laravel",
             Tool::WpCli => "wp-cli",
             Tool::Cloudflared => "cloudflared",
             Tool::Ngrok => "ngrok",
             Tool::Zrok => "zrok",
+            Tool::Rustup => "rustup",
+            Tool::Go => "go",
+            Tool::LaravelCli => "laravel-cli",
+            Tool::Adminer => "adminer",
         }
     }
 
@@ -110,13 +137,16 @@ impl Tool {
             Tool::Composer => "Composer",
             Tool::Node => "Node.js",
             Tool::Bun => "Bun",
-            Tool::Go => "Go",
             Tool::Pnpm => "pnpm",
             Tool::Laravel => "Laravel Installer",
             Tool::WpCli => "WP-CLI",
             Tool::Cloudflared => "cloudflared",
             Tool::Ngrok => "ngrok",
             Tool::Zrok => "zrok",
+            Tool::Rustup => "rustup",
+            Tool::Go => "Go",
+            Tool::LaravelCli => "Laravel CLI",
+            Tool::Adminer => "Adminer",
         }
     }
 
@@ -128,30 +158,35 @@ impl Tool {
             Tool::Composer => "composer",
             Tool::Node => "node",
             Tool::Bun => "bun",
-            Tool::Go => "go",
             Tool::Pnpm => "pnpm",
-            Tool::Laravel => "laravel",
+            Tool::Laravel | Tool::LaravelCli => "laravel",
             Tool::WpCli => "wp",
             Tool::Cloudflared => "cloudflared",
             Tool::Ngrok => "ngrok",
             Tool::Zrok => "zrok2",
+            Tool::Rustup => "rustup",
+            Tool::Go => "go",
+            Tool::Adminer => "adminer",
         }
     }
 
-    /// The commands this tool exposes in `{data}/bin`.
+    /// The commands this tool exposes in `{data}/bin`. None for the Laravel
+    /// CLI, which stays off `PATH`, or for Adminer, which has no commands.
     #[must_use]
     pub const fn exposed_bins(self) -> &'static [&'static str] {
         match self {
             Tool::Composer => &["composer"],
             Tool::Node => &["node", "npm", "npx"],
             Tool::Bun => &["bun", "bunx"],
-            Tool::Go => &["go", "gofmt"],
             Tool::Pnpm => &["pnpm", "pnpx"],
             Tool::Laravel => &["laravel"],
             Tool::WpCli => &["wp"],
             Tool::Cloudflared => &["cloudflared"],
             Tool::Ngrok => &["ngrok"],
             Tool::Zrok => &["zrok2"],
+            Tool::Rustup => &["rustup", "cargo", "rustc"],
+            Tool::Go => &["go", "gofmt"],
+            Tool::LaravelCli | Tool::Adminer => &[],
         }
     }
 
@@ -168,10 +203,20 @@ impl Tool {
     /// one wrongly did, the WordPress wizard called the toolchain ready and a
     /// site create reached `wp core download`, then failed spawning a
     /// `boot-fs.php` that was never installed (issue #150).
+    ///
+    /// False for rustup too: it is reported as installed via
+    /// [`rustup::locate`] when found, and is never tagged external.
+    ///
+    /// False for the Laravel CLI: a `laravel` on `PATH` is usually the
+    /// Composer installer, which can't create Laravel Rust or Go apps.
+    ///
+    /// True for Go, but an external Go counts only at 1.27 or newer: see
+    /// [`go::apply_external`].
+    ///
+    /// False for Adminer, which the daemon serves from its own managed copy.
     #[must_use]
     pub const fn accepts_external(self) -> bool {
         match self {
-            Tool::Composer | Tool::Node | Tool::Bun | Tool::Go | Tool::Laravel => true,
             Tool::Composer
             | Tool::Node
             | Tool::Bun
@@ -179,8 +224,9 @@ impl Tool {
             | Tool::Laravel
             | Tool::Cloudflared
             | Tool::Ngrok
-            | Tool::Zrok => true,
-            Tool::WpCli => false,
+            | Tool::Zrok
+            | Tool::Go => true,
+            Tool::WpCli | Tool::Rustup | Tool::LaravelCli | Tool::Adminer => false,
         }
     }
 
@@ -213,6 +259,38 @@ pub enum ToolError {
     /// The requested tool id is not one yerd manages.
     #[error("unknown tool {0:?}")]
     Unknown(String),
+}
+
+impl ToolError {
+    /// The error rendered in `lang`. The framing sentence is translated; the
+    /// technical detail it carries (asset names, paths, library and OS errors)
+    /// stays as produced. English matches the `Display` text exactly.
+    pub(crate) fn localized(&self, lang: Language) -> String {
+        match self {
+            Self::Download(detail) => tr!(lang, "daemon-tools-error-download", detail = detail),
+            Self::Sha256Mismatch(detail) => {
+                tr!(lang, "daemon-tools-error-integrity", detail = detail)
+            }
+            Self::Unpack(detail) => tr!(lang, "daemon-tools-error-unpack", detail = detail),
+            Self::UnsupportedHost(name) => unsupported_host(lang, name),
+            Self::Io(detail) => detail.clone(),
+            Self::Unknown(id) => tr!(lang, "daemon-tools-error-unknown", id = format!("{id:?}")),
+        }
+    }
+}
+
+/// [`ToolError::UnsupportedHost`] in `lang`, recognising the two prerequisite
+/// suffixes the PHP-based tools append to their name.
+fn unsupported_host(lang: Language, name: &str) -> String {
+    match name.split_once(" (") {
+        Some((tool, "requires an installed PHP)")) => {
+            tr!(lang, "daemon-tools-error-needs-php", tool = tool)
+        }
+        Some((tool, "install Composer first)")) => {
+            tr!(lang, "daemon-tools-error-needs-composer", tool = tool)
+        }
+        _ => tr!(lang, "daemon-tools-error-unsupported-host", tool = name),
+    }
 }
 
 /// `{data}/tools/<id>`.
@@ -302,6 +380,10 @@ pub fn status(dirs: &PlatformDirs, tool: Tool, node_default: Option<&str>) -> To
         external: false,
         external_path: None,
         update_available: None,
+        components: Vec::new(),
+        external_version: None,
+        web_tool: None,
+        default_toolchain: None,
     }
 }
 
@@ -357,8 +439,8 @@ pub(crate) async fn fetch_packagist_latest(
 }
 
 /// The latest published version of `tool`, for the notify-only update poll.
-/// `Ok(None)` for Node, whose updates `node_updates` already tracks. Installs
-/// nothing.
+/// `Ok(None)` for Node, whose updates `node_updates` already tracks. For
+/// rustup it is the latest stable Rust. Installs nothing.
 pub(crate) async fn latest(
     tool: Tool,
     dirs: &PlatformDirs,
@@ -374,21 +456,31 @@ pub(crate) async fn latest(
         Tool::Cloudflared => cloudflared::latest(dl).await?,
         Tool::Ngrok => ngrok::latest(dl).await?,
         Tool::Zrok => zrok::latest(dl).await?,
+        Tool::Rustup => rustup::latest(dl).await?,
+        Tool::Go => go::latest(dl).await?,
+        Tool::LaravelCli => laravel_cli::latest(dl).await?,
+        Tool::Adminer => adminer::latest(dl).await?,
     };
     Ok(Some(version))
 }
 
 /// The installed version to compare against the latest one. The Laravel
 /// installer's marker is always `installed`, so its real version comes from
-/// Composer's `installed.php`; every other tool uses its marker.
+/// Composer's `installed.php`. rustup is compared by its default `rustc`, the
+/// Rust version, not by rustup's own. Every other tool uses its marker.
 pub(crate) fn comparable_version(
     dirs: &PlatformDirs,
     tool: Tool,
-    marker: Option<&str>,
+    status: &ToolStatus,
 ) -> Option<String> {
     match tool {
         Tool::Laravel => laravel::installed_installer_version(dirs),
-        _ => marker.map(str::to_owned),
+        Tool::Rustup => status
+            .components
+            .iter()
+            .find(|c| c.name == "rustc")
+            .and_then(|c| c.version.clone()),
+        _ => status.version.clone(),
     }
 }
 
@@ -407,32 +499,51 @@ fn note(progress: Option<&ProgressTx>, msg: impl Into<String>) {
 /// staging + atomic swap). Best-effort integrity is sha256-verified per asset.
 /// When `progress` is set, coarse status (and, for the Laravel installer, the
 /// live Composer output) is streamed to it. `proxy_env` is applied to the
-/// Composer subprocess that builds the Laravel installer and WP-CLI.
+/// Composer subprocess that builds the Laravel installer and WP-CLI, and to
+/// `rustup-init` or `rustup update`, and to the Laravel CLI's `--version`
+/// probe. For rustup already on this machine this
+/// updates its stable toolchain, see [`rustup::install`]. Progress lines are
+/// rendered in `lang`.
 pub async fn install(
     tool: Tool,
     dirs: &PlatformDirs,
     dl: &dyn Downloader,
     proxy_env: &yerd_core::network::ChildEnvPlan,
+    lang: Language,
     progress: Option<&ProgressTx>,
 ) -> Result<(), ToolError> {
-    note(progress, format!("Installing {}…", tool.display_name()));
+    note(
+        progress,
+        tr!(lang, "daemon-tools-installing", tool = tool.display_name()),
+    );
     let result = match tool {
         Tool::Composer => composer::install(dirs, dl).await,
         Tool::Node => node::install(dirs, dl).await,
         Tool::Bun => bun::install(dirs, dl).await,
-        Tool::Go => go::install(dirs, dl).await,
-        Tool::Laravel => laravel::install(dirs, progress).await,
-        Tool::WpCli => wp_cli::install(dirs, progress).await,
         Tool::Pnpm => pnpm::install(dirs, dl).await,
         Tool::Laravel => laravel::install(dirs, proxy_env, progress).await,
         Tool::WpCli => wp_cli::install(dirs, proxy_env, progress).await,
-        Tool::Cloudflared => cloudflared::install(dirs, dl, progress).await,
-        Tool::Ngrok => ngrok::install(dirs, dl, progress).await,
-        Tool::Zrok => zrok::install(dirs, dl, progress).await,
+        Tool::Cloudflared => cloudflared::install(dirs, dl, lang, progress).await,
+        Tool::Ngrok => ngrok::install(dirs, dl, lang, progress).await,
+        Tool::Zrok => zrok::install(dirs, dl, lang, progress).await,
+        Tool::Rustup => rustup::install(dirs, dl, proxy_env, lang, progress).await,
+        Tool::Go => go::install(dirs, dl, lang, progress).await,
+        Tool::LaravelCli => laravel_cli::install(dirs, dl, proxy_env, lang, progress).await,
+        Tool::Adminer => adminer::install(dirs, dl, lang, progress).await,
     };
     match &result {
-        Ok(()) => note(progress, format!("Installed {}", tool.display_name())),
-        Err(e) => note(progress, format!("Error: {e}")),
+        Ok(()) => note(
+            progress,
+            tr!(lang, "daemon-tools-installed", tool = tool.display_name()),
+        ),
+        Err(e) => note(
+            progress,
+            tr!(
+                lang,
+                "daemon-tools-install-error",
+                error = e.localized(lang)
+            ),
+        ),
     }
     result
 }
@@ -453,7 +564,7 @@ pub fn uninstall(dirs: &PlatformDirs, tool: Tool) -> Result<(), ToolError> {
     Ok(())
 }
 
-/// Point every resolvable command of a Node, pnpm, or Bun install at the yerd
+/// Point every resolvable command of a Node, pnpm, Bun, or Go install at the yerd
 /// multi-call binary. The module-level `shim_links` still decides *which*
 /// names get a link (none when the root or the Node default can't be
 /// resolved); the CLI's `tool_shim` then resolves the same target at run time
@@ -474,25 +585,26 @@ fn via_yerd(links: Vec<(String, PathBuf)>, yerd_bin: &Path) -> Vec<(String, Path
 /// it is the documented outbound-proxy exception, so there is no environment to
 /// inject.
 #[cfg(unix)]
-
 fn shim_links(
     dirs: &PlatformDirs,
     tool: Tool,
     yerd_bin: &Path,
     node_default: Option<&str>,
 ) -> Vec<(String, PathBuf)> {
-   if let Some(custom) = custom_path(dirs, tool) {
-        if custom.is_file() {
-            let mut links = vec![(tool.primary_bin().to_owned(), custom.clone())];
-            if tool == Tool::Go {
-                if let Some(parent) = custom.parent() {
-                    let gofmt = parent.join("gofmt");
-                    if gofmt.is_file() {
-                        links.push(("gofmt".to_owned(), gofmt));
+    if installed_version(dirs, tool, node_default).is_none() {
+        if let Some(custom) = custom_path(dirs, tool) {
+            if custom.is_file() {
+                let mut links = vec![(tool.primary_bin().to_owned(), custom.clone())];
+                if tool == Tool::Go {
+                    if let Some(parent) = custom.parent() {
+                        let gofmt = parent.join("gofmt");
+                        if gofmt.is_file() {
+                            links.push(("gofmt".to_owned(), gofmt));
+                        }
                     }
                 }
+                return links;
             }
-            return links;
         }
     }
     match tool {
@@ -500,12 +612,13 @@ fn shim_links(
         Tool::Node => via_yerd(node::shim_links(dirs, node_default), yerd_bin),
         Tool::Bun => via_yerd(bun::shim_links(dirs), yerd_bin),
         Tool::Pnpm => via_yerd(pnpm::shim_links(dirs), yerd_bin),
-        Tool::Go => go::shim_links(dirs),
         Tool::Laravel => vec![("laravel".to_owned(), yerd_bin.to_path_buf())],
         Tool::WpCli => vec![("wp".to_owned(), yerd_bin.to_path_buf())],
         Tool::Cloudflared => cloudflared_links(dirs),
         Tool::Ngrok => vec![("ngrok".to_owned(), yerd_bin.to_path_buf())],
         Tool::Zrok => vec![("zrok2".to_owned(), yerd_bin.to_path_buf())],
+        Tool::Rustup | Tool::LaravelCli | Tool::Adminer => Vec::new(),
+        Tool::Go => via_yerd(go::shim_links(dirs), yerd_bin),
     }
 }
 
@@ -514,8 +627,8 @@ fn cloudflared_links(dirs: &PlatformDirs) -> Vec<(String, PathBuf)> {
     vec![("cloudflared".to_owned(), cloudflared::binary_path(dirs))]
 }
 
-/// Create `tool`'s links in `bin` when it is installed, else prune its names
-/// (symlinks only).
+/// Create `tool`'s links in `bin` when it is installed or has a valid custom
+/// path, else prune its names (symlinks only).
 #[cfg(unix)]
 fn reconcile_tool(
     dirs: &PlatformDirs,
@@ -524,7 +637,9 @@ fn reconcile_tool(
     node_default: Option<&str>,
     links: impl FnOnce() -> Vec<(String, PathBuf)>,
 ) -> Result<(), ToolError> {
-    if installed_version(dirs, tool, node_default).is_some() {
+    let is_installed = installed_version(dirs, tool, node_default).is_some();
+    let has_custom = custom_path(dirs, tool).is_some_and(|p| p.is_file());
+    if is_installed || has_custom {
         for (name, target) in links() {
             crate::php_install::place_symlink(&bin.join(&name), &target)
                 .map_err(|e| ToolError::Io(e.to_string()))?;
@@ -565,7 +680,11 @@ pub fn reconcile_cloudflared_shim(_dirs: &PlatformDirs) -> Result<(), ToolError>
 /// dangling link after uninstall is still removed. Every tool is attempted even
 /// when an earlier one fails; the first error is returned. Callers must hold the
 /// shared `shim_reconcile` mutex (this writes the same dir as
-/// `php_install::reconcile_shims`). Unix-only; no-op elsewhere.
+/// `php_install::reconcile_shims`). rustup is skipped: it lives in `~/.cargo`,
+/// so Yerd never creates or prunes `rustup`, `cargo` or `rustc` in `{data}/bin`.
+/// The Laravel CLI is skipped too, so the installer's `laravel` shim is never
+/// touched on its behalf, and so is Adminer, which has no commands.
+/// Unix-only; no-op elsewhere.
 #[cfg(unix)]
 pub fn reconcile_tool_shims(
     dirs: &PlatformDirs,
@@ -577,22 +696,9 @@ pub fn reconcile_tool_shims(
 
     let mut first_err = None;
     for &tool in &Tool::ALL {
-        let is_installed = installed_version(dirs, tool).is_some();
-        let has_custom = custom_path(dirs, tool).is_some_and(|p| p.is_file());
-        if is_installed || has_custom {
-            for (name, target) in shim_links(dirs, tool, yerd_bin) {
-                crate::php_install::place_symlink(&bin.join(&name), &target)
-                    .map_err(|e| ToolError::Io(e.to_string()))?;
-            }
-        } else {
-            for &name in tool.exposed_bins() {
-                let p = bin.join(name);
-                let is_link =
-                    std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink());
-                if is_link {
-                    let _ = std::fs::remove_file(&p);
-                }
-            }
+        if matches!(tool, Tool::Rustup | Tool::LaravelCli | Tool::Adminer) {
+            continue;
+        }
         let result = reconcile_tool(dirs, &bin, tool, node_default, || {
             shim_links(dirs, tool, yerd_bin, node_default)
         });
@@ -623,7 +729,7 @@ pub(crate) fn sha_for_asset(sums_text: &str, exact_filename: &str) -> Option<Str
     for raw in sums_text.lines() {
         let line = raw.trim_start_matches('\u{feff}').trim();
         let mut parts = line.split_whitespace();
-        let hex = parts.next()?;
+        let Some(hex) = parts.next() else { continue };
         let Some(name) = parts.last() else { continue };
         let name = name.strip_prefix('*').unwrap_or(name);
         if name == exact_filename && hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -633,9 +739,15 @@ pub(crate) fn sha_for_asset(sums_text: &str, exact_filename: &str) -> Option<Str
     None
 }
 
-/// Verify `bytes` against `want_sha` (hex). `label` names the asset for errors.
-pub(crate) fn verify_sha256(bytes: &[u8], want_sha: &str, label: &str) -> Result<(), ToolError> {
-    let got = sha256_hex(bytes);
+/// Verify a downloaded file against `want_sha` (hex), hashing it from disk.
+/// `label` names the asset for errors.
+pub(crate) fn verify_sha256(
+    download: &TempDownload,
+    want_sha: &str,
+    label: &str,
+) -> Result<(), ToolError> {
+    let got = crate::download::sha256_file(download.path())
+        .map_err(|e| ToolError::Io(format!("{}: {e}", download.path().display())))?;
     if got.eq_ignore_ascii_case(want_sha) {
         Ok(())
     } else {
@@ -643,6 +755,13 @@ pub(crate) fn verify_sha256(bytes: &[u8], want_sha: &str, label: &str) -> Result
             "{label}: got {got}, want {want_sha}"
         )))
     }
+}
+
+/// Open a downloaded archive for reading, as a [`ToolError::Io`] on failure.
+pub(crate) fn open_archive(download: &TempDownload) -> Result<std::fs::File, ToolError> {
+    download
+        .open()
+        .map_err(|e| ToolError::Io(format!("{}: {e}", download.path().display())))
 }
 
 /// A `v<semver>` tag made of ASCII alphanumerics, `.` and `-` only. The tag is
@@ -659,17 +778,31 @@ pub(crate) fn valid_tag(tag: &str) -> bool {
         && !rest.contains("..")
 }
 
-/// The bytes of the regular file named exactly `member` at the root of a
-/// `.tar.gz` (no directory component, no `./` prefix). Symlinks, directories,
-/// and same-named files in subdirectories are skipped, so the result is always
-/// the archive's own top-level executable. `label` names the archive for errors.
-pub(crate) fn extract_file_from_tgz(
-    gz: &[u8],
+/// Unpack a tool's full `.tar.gz` tree into `dest` with the containment
+/// guarantees of [`crate::service_install::extract_tar_gz`]: in-tree symlinks
+/// (Node's `npm`/`npx`) and hard links (pnpm) are kept, anything that would
+/// reach outside `dest` is refused. `label` names the archive in errors.
+pub(crate) fn unpack_tar_gz(
+    gz: impl std::io::Read,
+    dest: &Path,
+    label: &str,
+) -> Result<(), ToolError> {
+    crate::service_install::extract_tar_gz(gz, dest, label, &|p| Some(p.to_path_buf()))
+        .map_err(|e| ToolError::Unpack(e.to_string()))
+}
+
+/// Stream the regular file named exactly `member` at the root of a tar (no
+/// directory component, no `./` prefix) into `out`, then mark it `rwxr-xr-x`.
+/// Symlinks, directories, and same-named files in subdirectories are skipped,
+/// so the result is always the archive's own top-level executable. `label`
+/// names the archive for errors.
+pub(crate) fn extract_tar_member(
+    tar: impl std::io::Read,
     member: &str,
     label: &str,
-) -> Result<Vec<u8>, ToolError> {
-    use std::io::Read as _;
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(gz));
+    out: &Path,
+) -> Result<(), ToolError> {
+    let mut archive = tar::Archive::new(tar);
     let entries = archive
         .entries()
         .map_err(|e| ToolError::Unpack(format!("{label}: {e}")))?;
@@ -681,11 +814,11 @@ pub(crate) fn extract_file_from_tgz(
             .as_os_str()
             == member;
         if is_member && entry.header().entry_type().is_file() {
-            let mut buf = Vec::new();
-            entry
-                .read_to_end(&mut buf)
+            let mut file = std::fs::File::create(out)
+                .map_err(|e| ToolError::Io(format!("{}: {e}", out.display())))?;
+            std::io::copy(&mut entry, &mut file)
                 .map_err(|e| ToolError::Unpack(format!("{label}: {e}")))?;
-            return Ok(buf);
+            return set_mode_755(out);
         }
     }
     Err(ToolError::Unpack(format!(
@@ -693,22 +826,35 @@ pub(crate) fn extract_file_from_tgz(
     )))
 }
 
+/// [`extract_tar_member`] over a `.tar.gz` reader.
+pub(crate) fn extract_file_from_tgz(
+    gz: impl std::io::Read,
+    member: &str,
+    label: &str,
+    out: &Path,
+) -> Result<(), ToolError> {
+    extract_tar_member(flate2::read::GzDecoder::new(gz), member, label, out)
+}
+
 /// Write `bytes` as the executable `staging/name` (`rwxr-xr-x` on Unix).
+#[cfg(test)]
 pub(crate) fn write_executable(staging: &Path, name: &str, bytes: &[u8]) -> Result<(), ToolError> {
     let dest = staging.join(name);
     std::fs::write(&dest, bytes).map_err(|e| ToolError::Io(format!("{}: {e}", dest.display())))?;
     set_mode_755(&dest)
 }
 
+/// Mark `path` `rwxr-xr-x` (a no-op off Unix).
 #[cfg(unix)]
-fn set_mode_755(path: &Path) -> Result<(), ToolError> {
+pub(crate) fn set_mode_755(path: &Path) -> Result<(), ToolError> {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
         .map_err(|e| ToolError::Io(format!("chmod {}: {e}", path.display())))
 }
 
+/// Mark `path` `rwxr-xr-x` (a no-op off Unix).
 #[cfg(not(unix))]
-fn set_mode_755(_path: &Path) -> Result<(), ToolError> {
+pub(crate) fn set_mode_755(_path: &Path) -> Result<(), ToolError> {
     Ok(())
 }
 
@@ -946,7 +1092,14 @@ mod tests {
             .with(
                 "https://api.github.com/repos/openziti/zrok/releases?per_page=30",
                 zrok::RELEASES_FIXTURE,
-            );
+            )
+            .with(rustup::CHANNEL_URL, rustup::CHANNEL_FIXTURE)
+            .with(go::FEED_URL, &go::fixtures::feed(&"0".repeat(64)))
+            .with(
+                laravel_cli::fixtures::LATEST_URL,
+                &laravel_cli::fixtures::release("v0.5.0", None),
+            )
+            .with(adminer::LATEST_API, adminer::RELEASE_FIXTURE);
         let cases: &[(Tool, Option<&str>)] = &[
             (Tool::Composer, Some("2.8.12")),
             (Tool::Bun, Some("v1.3.15")),
@@ -955,7 +1108,11 @@ mod tests {
             (Tool::Cloudflared, Some("2025.11.1")),
             (Tool::Ngrok, Some("3.39.13")),
             (Tool::Zrok, Some("v2.0.11")),
+            (Tool::Go, Some("1.27.4")),
             (Tool::Node, None),
+            (Tool::Rustup, Some("1.100.1")),
+            (Tool::LaravelCli, Some("0.5.0")),
+            (Tool::Adminer, Some("v6.3.2")),
         ];
         for (tool, want) in cases {
             assert_eq!(
@@ -986,6 +1143,8 @@ mod tests {
         for t in Tool::ALL {
             assert_eq!(Tool::parse(t.id()), Some(t));
         }
+        assert_eq!(Tool::parse("laravel-cli"), Some(Tool::LaravelCli));
+        assert_eq!(Tool::parse("adminer"), Some(Tool::Adminer));
         assert_eq!(Tool::parse("yarn"), None);
     }
 
@@ -994,6 +1153,9 @@ mod tests {
         for t in Tool::ALL {
             assert!(!t.display_name().is_empty());
             assert!(!t.primary_bin().is_empty());
+            if matches!(t, Tool::LaravelCli | Tool::Adminer) {
+                continue;
+            }
             assert!(
                 t.exposed_bins().contains(&t.primary_bin()),
                 "{t:?} primary_bin not in exposed_bins",
@@ -1006,6 +1168,13 @@ mod tests {
         assert_eq!(Tool::Laravel.display_name(), "Laravel Installer");
         assert_eq!(Tool::Zrok.exposed_bins(), &["zrok2"]);
         assert_eq!(Tool::Ngrok.primary_bin(), "ngrok");
+        assert_eq!(Tool::Rustup.exposed_bins(), &["rustup", "cargo", "rustc"]);
+        assert_eq!(Tool::Go.exposed_bins(), &["go", "gofmt"]);
+        assert!(Tool::LaravelCli.exposed_bins().is_empty());
+        assert_eq!(Tool::LaravelCli.primary_bin(), "laravel");
+        assert_eq!(Tool::LaravelCli.display_name(), "Laravel CLI");
+        assert!(Tool::Adminer.exposed_bins().is_empty());
+        assert_eq!(Tool::Adminer.display_name(), "Adminer");
     }
 
     #[test]
@@ -1092,10 +1261,15 @@ mod tests {
             ("not gzip", b"definitely not gzip".to_vec(), None),
         ];
         for (name, gz, want) in cases {
-            let got = extract_file_from_tgz(&gz, "ngrok", "test.tar.gz");
-            match want {
-                Some(bytes) => assert_eq!(got.unwrap(), bytes, "{name}"),
-                None => assert!(matches!(got, Err(ToolError::Unpack(_))), "{name}: {got:?}"),
+            let tmp = tempfile::tempdir().unwrap();
+            let out = tmp.path().join("ngrok");
+            let got = extract_file_from_tgz(gz.as_slice(), "ngrok", "test.tar.gz", &out);
+            if let Some(bytes) = want {
+                got.unwrap();
+                assert_eq!(std::fs::read(&out).unwrap(), bytes, "{name}");
+            } else {
+                assert!(matches!(got, Err(ToolError::Unpack(_))), "{name}: {got:?}");
+                assert!(!out.exists(), "{name}");
             }
         }
     }
@@ -1105,11 +1279,85 @@ mod tests {
     #[test]
     fn wp_cli_never_accepts_an_external_copy() {
         assert!(!Tool::WpCli.accepts_external());
+        assert!(!Tool::Rustup.accepts_external());
+        assert!(!Tool::LaravelCli.accepts_external());
+        assert!(!Tool::Adminer.accepts_external());
         for t in Tool::ALL {
-            if t != Tool::WpCli {
+            if !matches!(
+                t,
+                Tool::WpCli | Tool::Rustup | Tool::LaravelCli | Tool::Adminer
+            ) {
                 assert!(t.accepts_external(), "{t:?} should accept an external copy");
             }
         }
+    }
+
+    /// English renders exactly the `Display` text, so existing messages and
+    /// assertions are unchanged.
+    #[test]
+    fn localized_english_matches_display() {
+        for e in [
+            ToolError::Download("x: boom".into()),
+            ToolError::Sha256Mismatch("a.tgz".into()),
+            ToolError::Unpack("a.zip".into()),
+            ToolError::UnsupportedHost("Go"),
+            ToolError::UnsupportedHost("Composer (requires an installed PHP)"),
+            ToolError::UnsupportedHost("WP-CLI (install Composer first)"),
+            ToolError::Io("/x: denied".into()),
+            ToolError::Unknown("nope".into()),
+        ] {
+            assert_eq!(e.localized(Language::En), e.to_string());
+        }
+    }
+
+    /// French translates the framing and the prerequisite suffix but keeps
+    /// the technical detail as produced.
+    #[test]
+    fn localized_french_translates_the_frame() {
+        assert_eq!(
+            ToolError::Download("x: boom".into()).localized(Language::Fr),
+            "échec du téléchargement : x: boom"
+        );
+        assert_eq!(
+            ToolError::UnsupportedHost("Composer (requires an installed PHP)")
+                .localized(Language::Fr),
+            "Composer (nécessite une version de PHP installée) n'est pas disponible pour cette plateforme"
+        );
+        assert_eq!(
+            ToolError::UnsupportedHost("Bun").localized(Language::Es),
+            "Bun no está disponible para esta plataforma"
+        );
+    }
+
+    /// Progress lines from the install wrapper follow the requested language.
+    #[tokio::test]
+    async fn install_progress_lines_are_localised() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = crate::test_support::dirs_in(tmp.path());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let result = install(
+            Tool::Composer,
+            &dirs,
+            &crate::test_support::UrlDl::default(),
+            &yerd_core::network::ChildEnvPlan::default(),
+            Language::Fr,
+            Some(&tx),
+        )
+        .await;
+        drop(tx);
+        let mut lines = Vec::new();
+        while let Some(line) = rx.recv().await {
+            lines.push(line);
+        }
+        assert!(result.is_err());
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some("Installation de Composer…")
+        );
+        assert!(
+            lines.last().is_some_and(|l| l.starts_with("Erreur : ")),
+            "{lines:?}"
+        );
     }
 
     #[test]
@@ -1169,6 +1417,13 @@ mod tests {
     fn sha_for_asset_rejects_non_hex() {
         let body = "nothex  node-v1-darwin-arm64.tar.gz\n";
         assert_eq!(sha_for_asset(body, "node-v1-darwin-arm64.tar.gz"), None);
+    }
+
+    #[test]
+    fn sha_for_asset_skips_blank_lines() {
+        let hex = "a".repeat(64);
+        let body = format!("\n   \n{hex}  laravel.tar.xz\n\n");
+        assert_eq!(sha_for_asset(&body, "laravel.tar.xz"), Some(hex));
     }
 
     fn dirs_in(tmp: &std::path::Path) -> PlatformDirs {
@@ -1259,8 +1514,11 @@ mod tests {
 
         std::fs::create_dir_all(&bin).unwrap();
         std::os::unix::fs::symlink(&yerd_bin, bin.join("bun")).unwrap();
+        std::os::unix::fs::symlink(&yerd_bin, bin.join("cargo")).unwrap();
 
         reconcile_tool_shims(&dirs, &yerd_bin, None).unwrap();
+
+        assert!(std::fs::symlink_metadata(bin.join("cargo")).is_ok());
 
         for name in ["node", "npm", "npx", "composer"] {
             assert_eq!(
@@ -1321,6 +1579,30 @@ mod tests {
         for name in ["ngrok", "zrok2"] {
             assert!(std::fs::symlink_metadata(bin.join(name)).is_err(), "{name}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconcile_never_links_the_laravel_cli_or_touches_the_installer_shim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs_in(tmp.path());
+        let yerd_bin = tmp.path().join("yerd");
+        std::fs::write(&yerd_bin, b"#!fake").unwrap();
+        let link = bin_dir(&dirs).join("laravel");
+        stage_and_swap(&dirs, Tool::LaravelCli, "0.5.0", |s| {
+            write_executable(s, "laravel", b"#!/bin/sh\n")
+        })
+        .unwrap();
+
+        reconcile_tool_shims(&dirs, &yerd_bin, None).unwrap();
+        assert!(std::fs::symlink_metadata(&link).is_err());
+
+        stage_and_swap(&dirs, Tool::Laravel, "installed", |_| Ok(())).unwrap();
+        reconcile_tool_shims(&dirs, &yerd_bin, None).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), yerd_bin);
+        uninstall(&dirs, Tool::LaravelCli).unwrap();
+        reconcile_tool_shims(&dirs, &yerd_bin, None).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), yerd_bin);
     }
 
     #[cfg(unix)]

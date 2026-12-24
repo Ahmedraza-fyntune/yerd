@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   buildCommands,
   commandsForScope,
+  commandTitle,
   nativeShortcuts,
   VIEW_TARGETS,
   type ShortcutCtx,
@@ -27,12 +28,13 @@ function fakeCtx(view: ViewActions = {}): ShortcutCtx {
 
 describe("VIEW_TARGETS", () => {
   it("covers the main views as palette navigation targets", () => {
-    expect(VIEW_TARGETS).toHaveLength(12);
+    expect(VIEW_TARGETS).toHaveLength(13);
     expect(VIEW_TARGETS[0]?.path).toBe("/overview");
     expect(VIEW_TARGETS[VIEW_TARGETS.length - 1]?.path).toBe("/doctor");
     expect(VIEW_TARGETS.map((v) => v.path)).not.toContain("/about");
     expect(VIEW_TARGETS.map((v) => v.path)).toContain("/integrations");
     expect(VIEW_TARGETS.map((v) => v.path)).toContain("/proxies");
+    expect(VIEW_TARGETS.map((v) => v.path)).toContain("/lan");
   });
 
   it("binds exactly nine digit chords (⌘1…⌘9); Share is palette-only", () => {
@@ -45,14 +47,17 @@ describe("VIEW_TARGETS", () => {
   it("lists Node after PHP without a digit chord", () => {
     const paths = VIEW_TARGETS.map((v) => v.path);
     expect(paths.indexOf("/node")).toBe(paths.indexOf("/php") + 1);
-    expect(VIEW_TARGETS.find((v) => v.path === "/node")).toEqual({ path: "/node", title: "Node" });
+    expect(VIEW_TARGETS.find((v) => v.path === "/node")).toEqual({
+      path: "/node",
+      titleKey: "nav.node",
+    });
   });
 });
 
 describe("nativeShortcuts", () => {
   it("documents the macOS native window shortcuts", () => {
     const mac = nativeShortcuts(true);
-    expect(mac.map((s) => s.title)).toEqual([
+    expect(mac.map((s) => commandTitle(s))).toEqual([
       "Minimise window",
       "Close window",
       "Quit Yerd",
@@ -72,14 +77,13 @@ describe("commandsForScope", () => {
     const main = commandsForScope(all, "main", false).filter((c) =>
       c.id.startsWith("nav:"),
     );
-    expect(main).toHaveLength(12);
+    expect(main).toHaveLength(13);
     expect(main.filter((c) => c.chord)).toHaveLength(9);
-    const integrations = main.find((c) => c.id === "nav:/integrations");
-    const proxies = main.find((c) => c.id === "nav:/proxies");
-    expect(integrations).toBeDefined();
-    expect(proxies).toBeDefined();
-    expect(integrations?.chord).toBeUndefined();
-    expect(proxies?.chord).toBeUndefined();
+    for (const id of ["nav:/integrations", "nav:/proxies", "nav:/lan"]) {
+      const command = main.find((c) => c.id === id);
+      expect(command, id).toBeDefined();
+      expect(command?.chord, id).toBeUndefined();
+    }
     expect(commandsForScope(all, "dumps", false).some((c) => c.id.startsWith("nav:"))).toBe(
       false,
     );

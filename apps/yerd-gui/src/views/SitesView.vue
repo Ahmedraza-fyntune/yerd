@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
-import { FolderMinus, FolderPlus, Layers, Plus, SearchX, Trash2 } from "lucide-vue-next";
+import { useI18n } from "vue-i18n";
+import { FileInput, FolderMinus, FolderPlus, Layers, Plus, SearchX, Trash2 } from "lucide-vue-next";
 
 import NewSiteDialog from "@/components/site-create/NewSiteDialog.vue";
+import BulkImportDialog from "@/components/sites/BulkImportDialog.vue";
+import ImportSettingsDialog from "@/components/sites/ImportSettingsDialog.vue";
 import LinkFolderDialog, { type LinkRequest } from "@/components/sites/LinkFolderDialog.vue";
+import ProcessTrustDialog, { type ProcessTrustChoice } from "@/components/sites/ProcessTrustDialog.vue";
 import SiteFilterChips from "@/components/sites/SiteFilterChips.vue";
 import SiteInspector from "@/components/sites/SiteInspector.vue";
 import SitesEmptyState from "@/components/sites/SitesEmptyState.vue";
@@ -17,6 +21,7 @@ import Input from "@/components/ui/Input.vue";
 import Modal from "@/components/ui/Modal.vue";
 import { registerViewActions } from "@/lib/shortcuts/useViewActions";
 import { sitesIntent, sitesSelectIntent } from "@/lib/shortcuts/sitesIntent";
+import { asProjectConfig, type MigrationChoice, toolLabel, toolsLabel } from "@/lib/migration";
 import { matchesSiteFilter } from "@/lib/siteFilter";
 import { slugifySiteName } from "@/lib/siteName";
 import {
@@ -35,22 +40,25 @@ import {
 import { useSitesGroupState } from "@/lib/sitesGroupState";
 import { siteHost, siteUrl } from "@/lib/siteUrl";
 import { copyUrlWithToast, toastOnError } from "@/lib/toastActions";
-import { plural } from "@/lib/utils";
 import { useDaemon } from "@/composables/useDaemon";
 import { useOperations } from "@/composables/useOperations";
 import { loadPlatform, usePlatform } from "@/composables/usePlatform";
 import { usePoll } from "@/composables/usePoll";
 import { useResource } from "@/composables/useResource";
 import { openSiteInEditor } from "@/composables/useSiteEditor";
+import { useTld } from "@/composables/useTld";
 import { useToast } from "@/composables/useToast";
 import { useWideLayout } from "@/composables/useWideLayout";
 import {
+  applyMigration,
   applyProjectConfig,
+  clearPhp,
   createGroup,
   deleteGroup,
   exportProjectConfig,
   IpcError,
   link,
+  migrationCandidates,
   nodeSites,
   openInBrowser,
   openInTerminal,
@@ -58,6 +66,7 @@ import {
   park,
   pickDirectory,
   pollJobToEnd,
+  projectConfigDraft,
   renameGroup,
   setGroupOrder,
   setPhp,
@@ -75,9 +84,17 @@ import {
   unlink,
   unpark,
 } from "@/ipc/client";
-import type { GroupsState, Site, SiteEntry } from "@/ipc/types";
-import { CLEANUP_UNKNOWN_MESSAGE, checkProviderStart, cleanupFailedMessage, siteShare, unsupportedProviderMessage } from "@/lib/share";
+import type {
+  GroupsState,
+  MigrationCandidate,
+  MigrationTool,
+  ProjectConfig,
+  Site,
+  SiteEntry,
+} from "@/ipc/types";
+import { checkProviderStart, cleanupFailedMessage, cleanupUnknownMessage, siteShare, unsupportedProviderMessage } from "@/lib/share";
 
+const { t } = useI18n();
 const toast = useToast();
 const operations = useOperations();
 const { report } = useDaemon();
@@ -97,7 +114,7 @@ const parked = computed(() => data.value?.parked ?? []);
 const error = computed(() => (data.value ? null : (resourceError.value?.message ?? null)));
 const rowBusy = ref<string | null>(null);
 
-const tld = computed(() => report.value?.tld ?? "test");
+const tld = useTld();
 const phpVersionList = computed(() => (report.value?.php ?? []).map((p) => p.version));
 const defaultPhp = computed(() => report.value?.default_php ?? "");
 const warnings = computed(() => siteWarnings(report.value));
@@ -133,6 +150,25 @@ function refreshNodeColumn(): void {
 async function reload(): Promise<void> {
   await load({ force: true });
   refreshNodeColumn();
+}
+
+// ── other tools' settings (Herd, Valet, Lerd, Flock, EnvKit) ──
+/** The tools with settings for each site that has no `.yerd.toml`, by site
+ *  name. Refreshed on mount and after a write that can change it, never from
+ *  the 5 s poll: each refresh reads the other tools' files. */
+const importable = ref<Record<string, MigrationTool[]>>({});
+
+function byName(candidates: MigrationCandidate[]): Record<string, MigrationTool[]> {
+  return Object.fromEntries(candidates.map((c) => [c.site, c.tools]));
+}
+
+/** An older daemon, or one that can't read the other tools, yields nothing. */
+async function refreshCandidates(): Promise<void> {
+  try {
+    importable.value = byName((await migrationCandidates()).candidates);
+  } catch {
+    importable.value = {};
+  }
 }
 
 /** Whether a site-scoped mutation is in flight for `name`. Matches the exact
@@ -248,11 +284,18 @@ function toggleFavouriteByName(name: string): void {
   if (site) void toggleFavourite(site);
 }
 
+/** A row's PHP pill. Ignored while another row edit is in flight, since `rowBusy` tracks one row. */
+function changePhpByName(name: string, version: string): void {
+  if (rowBusy.value) return;
+  const site = siteByName(name);
+  if (site) void changeSitePhp(site, version);
+}
+
 // ── list keyboard actions ──
 async function openSite(name: string): Promise<void> {
   const site = siteByName(name);
   if (!site) return;
-  await toastOnError("Couldn't open site", () => openInBrowser(siteUrl(site, report.value)));
+  await toastOnError(t("sites.view.openSiteFailed"), () => openInBrowser(siteUrl(site, report.value)));
 }
 
 function openEditorFor(name: string): void {
@@ -262,7 +305,7 @@ function openEditorFor(name: string): void {
 async function openTerminalFor(name: string): Promise<void> {
   const site = siteByName(name);
   if (!site) return;
-  await toastOnError("Couldn't open terminal", () => openInTerminal(site.document_root));
+  await toastOnError(t("sites.view.openTerminalFailed"), () => openInTerminal(site.document_root));
 }
 
 async function copyUrlOf(name: string): Promise<void> {
@@ -272,7 +315,7 @@ async function copyUrlOf(name: string): Promise<void> {
 }
 
 async function revealDir(dir: string): Promise<void> {
-  await toastOnError("Couldn't reveal folder", () => openPath(dir));
+  await toastOnError(t("sites.view.revealFailed"), () => openPath(dir));
 }
 
 // ── site mutations ──
@@ -283,26 +326,39 @@ async function toggleSecure(site: Site): Promise<void> {
     await setSecure(site.name, next);
     toast.success(
       next
-        ? `HTTPS enabled for ${site.name}.${tld.value}`
-        : `HTTPS disabled for ${site.name}.${tld.value}`,
+        ? t("sites.view.httpsEnabled", { domain: `${site.name}.${tld.value}` })
+        : t("sites.view.httpsDisabled", { domain: `${site.name}.${tld.value}` }),
     );
     await reload();
   } catch (e) {
-    toast.error("Couldn't change HTTPS", (e as IpcError).message);
+    toast.error(t("sites.view.httpsFailed"), (e as IpcError).message);
   } finally {
     rowBusy.value = null;
   }
 }
 
 async function changeSitePhp(site: SiteEntry, version: string): Promise<void> {
-  if (version === site.php) return;
+  if (version === site.php && site.php_pinned) return;
   rowBusy.value = `edit:${site.name}`;
   try {
     await setPhp(site.name, version);
-    toast.success(`PHP ${version} selected for ${site.name}`);
+    toast.success(t("sites.view.phpSelected", { version, site: site.name }));
     await reload();
   } catch (e) {
-    toast.error("Couldn't change PHP version", (e as IpcError).message);
+    toast.error(t("sites.view.phpFailed"), (e as IpcError).message);
+  } finally {
+    rowBusy.value = null;
+  }
+}
+
+async function clearSitePhp(site: SiteEntry): Promise<void> {
+  rowBusy.value = `edit:${site.name}`;
+  try {
+    await clearPhp(site.name);
+    toast.success(t("sites.view.phpFollowsDefault", { site: site.name }));
+    await reload();
+  } catch (e) {
+    toast.error(t("sites.view.phpFailed"), (e as IpcError).message);
   } finally {
     rowBusy.value = null;
   }
@@ -314,10 +370,14 @@ async function changeSiteWebRoot(site: SiteEntry, path: string): Promise<void> {
   rowBusy.value = `edit:${site.name}`;
   try {
     await setWebRoot(site.name, path === "" ? null : path);
-    toast.success(path === "" ? `Web root reset for ${site.name}` : `Web root changed for ${site.name}`);
+    toast.success(
+      path === ""
+        ? t("sites.view.webRootReset", { site: site.name })
+        : t("sites.view.webRootChanged", { site: site.name }),
+    );
     await reload();
   } catch (e) {
-    toast.error("Couldn't change web root", (e as IpcError).message);
+    toast.error(t("sites.view.webRootFailed"), (e as IpcError).message);
   } finally {
     rowBusy.value = null;
   }
@@ -330,12 +390,12 @@ async function toggleFrontController(site: SiteEntry, enabled: boolean): Promise
     await setFrontController(site.name, enabled);
     toast.success(
       enabled
-        ? `Front controller enabled for ${site.name}`
-        : `Front controller disabled for ${site.name}`,
+        ? t("sites.view.frontControllerEnabled", { site: site.name })
+        : t("sites.view.frontControllerDisabled", { site: site.name }),
     );
     await reload();
   } catch (e) {
-    toast.error("Couldn't change front controller", (e as IpcError).message);
+    toast.error(t("sites.view.frontControllerFailed"), (e as IpcError).message);
   } finally {
     rowBusy.value = null;
   }
@@ -346,10 +406,10 @@ async function toggleFavourite(site: SiteEntry): Promise<void> {
   rowBusy.value = `edit:${site.name}`;
   try {
     await setSiteFavourite(site.name, next);
-    toast.success(next ? `Starred ${site.name}` : `Unstarred ${site.name}`);
+    toast.success(next ? t("sites.view.starred", { site: site.name }) : t("sites.view.unstarred", { site: site.name }));
     await load({ force: true });
   } catch (e) {
-    toast.error("Couldn't change favourite", (e as IpcError).message);
+    toast.error(t("sites.view.favouriteFailed"), (e as IpcError).message);
   } finally {
     rowBusy.value = null;
   }
@@ -372,7 +432,7 @@ async function moveGroup(name: string, dir: -1 | 1): Promise<void> {
   try {
     await setGroupOrder(order);
   } catch (e) {
-    toast.error("Couldn't reorder groups", (e as IpcError).message);
+    toast.error(t("sites.view.reorderFailed"), (e as IpcError).message);
   } finally {
     await load({ force: true });
     rowBusy.value = null;
@@ -385,11 +445,13 @@ async function changeSiteGroup(site: SiteEntry, group: string): Promise<void> {
   try {
     await setSiteGroup(site.name, group === "" ? null : group);
     toast.success(
-      group === "" ? `Removed ${site.name} from its group` : `Moved ${site.name} to ${group}`,
+      group === ""
+        ? t("sites.view.removedFromGroup", { site: site.name })
+        : t("sites.view.movedToGroup", { site: site.name, group }),
     );
     await load({ force: true });
   } catch (e) {
-    toast.error("Couldn't change group", (e as IpcError).message);
+    toast.error(t("sites.view.groupFailed"), (e as IpcError).message);
   } finally {
     rowBusy.value = null;
   }
@@ -401,15 +463,15 @@ async function createGroupAndMove(site: SiteEntry, name: string): Promise<void> 
   try {
     await createGroup(name);
   } catch (e) {
-    toast.error("Couldn't create group", (e as IpcError).message);
+    toast.error(t("sites.view.createGroupFailed"), (e as IpcError).message);
     rowBusy.value = null;
     return;
   }
   try {
     await setSiteGroup(site.name, name);
-    toast.success(`Moved ${site.name} to ${name}`);
+    toast.success(t("sites.view.movedToGroup", { site: site.name, group: name }));
   } catch (e) {
-    toast.error("Couldn't change group", (e as IpcError).message);
+    toast.error(t("sites.view.groupFailed"), (e as IpcError).message);
   } finally {
     await load({ force: true });
     rowBusy.value = null;
@@ -428,11 +490,13 @@ async function changeWpAutoLogin(
   try {
     await setWordpressAutoLogin(site.name, enabled, user);
     toast.success(
-      enabled ? `Auto-login enabled for ${site.name}` : `Auto-login disabled for ${site.name}`,
+      enabled
+        ? t("sites.view.autoLoginEnabled", { site: site.name })
+        : t("sites.view.autoLoginDisabled", { site: site.name }),
     );
     await load({ force: true });
   } catch (e) {
-    toast.error("Couldn't change auto-login", (e as IpcError).message);
+    toast.error(t("sites.view.autoLoginFailed"), (e as IpcError).message);
   } finally {
     rowBusy.value = null;
   }
@@ -460,10 +524,10 @@ async function confirmCreateGroup(close: () => void): Promise<void> {
   rowBusy.value = "group:create";
   try {
     await createGroup(name);
-    toast.success(`Created group ${name}`);
+    toast.success(t("sites.view.groupCreated", { group: name }));
     await load({ force: true });
   } catch (e) {
-    toast.error("Couldn't create group", (e as IpcError).message);
+    toast.error(t("sites.view.createGroupFailed"), (e as IpcError).message);
   } finally {
     rowBusy.value = null;
   }
@@ -501,10 +565,10 @@ async function confirmRenameGroup(close: () => void): Promise<void> {
   try {
     await renameGroup(from, to);
     renameCollapse(from, to);
-    toast.success(`Renamed group ${from} to ${to}`);
+    toast.success(t("sites.view.groupRenamed", { from, to }));
     await load({ force: true });
   } catch (e) {
-    toast.error("Couldn't rename group", (e as IpcError).message);
+    toast.error(t("sites.view.renameGroupFailed"), (e as IpcError).message);
   } finally {
     rowBusy.value = null;
   }
@@ -517,10 +581,10 @@ async function confirmDeleteGroup(close: () => void): Promise<void> {
   rowBusy.value = `group:${name}`;
   try {
     await deleteGroup(name);
-    toast.success(`Deleted group ${name}`);
+    toast.success(t("sites.view.groupDeleted", { group: name }));
     await load({ force: true });
   } catch (e) {
-    toast.error("Couldn't delete group", (e as IpcError).message);
+    toast.error(t("sites.view.deleteGroupFailed"), (e as IpcError).message);
   } finally {
     rowBusy.value = null;
   }
@@ -533,13 +597,44 @@ async function onPark(): Promise<void> {
   rowBusy.value = "park";
   try {
     await park(dir);
-    toast.success("Parked directory", dir);
+    toast.success(t("sites.view.parked"), dir);
     await reload();
+    void refreshCandidates();
+    void offerParkImport(dir);
   } catch (e) {
-    toast.error("Park failed", (e as IpcError).message);
+    toast.error(t("sites.view.parkFailed"), (e as IpcError).message);
   } finally {
     rowBusy.value = null;
   }
+}
+
+/** After a park, say which of the folder's projects other tools know. The
+ *  toast offers the bulk import only for a tool whose setup was found here,
+ *  since that imports every site the tool knows, not just this folder. */
+async function offerParkImport(dir: string): Promise<void> {
+  let found;
+  try {
+    found = await migrationCandidates(dir);
+  } catch {
+    return;
+  }
+  if (!found.candidates.length) return;
+  const tools = [...new Set(found.candidates.flatMap((c) => c.tools))];
+  const title = t(
+    "sites.migration.parkFound",
+    { count: found.candidates.length, tools: toolsLabel(tools) },
+    found.candidates.length,
+  );
+  const available = found.bulk_available;
+  const bulkTool = tools.find((tool) => available.includes(tool));
+  if (!bulkTool) {
+    toast.info(title, t("sites.migration.parkEachDetail"), 10000);
+    return;
+  }
+  toast.info(title, t("sites.migration.parkBulkDetail", { tool: toolLabel(bulkTool) }), 15000, {
+    label: t("sites.migration.importAction"),
+    run: () => openBulkImport(bulkTool),
+  });
 }
 
 const unparkOpen = ref(false);
@@ -561,16 +656,15 @@ const unparkCount = computed(() =>
 
 const unparkBody = computed(() => {
   const n = unparkCount.value;
-  const rest = "Your files stay where they are, and linked sites aren't affected.";
-  if (n === 0) return `Nothing in this folder is being served yet. ${rest}`;
-  if (n === 1) return `1 site in this folder stops being served. ${rest}`;
-  return `${n} sites in this folder stop being served. ${rest}`;
+  const rest = t("sites.view.unparkRest");
+  if (n === 0) return t("sites.view.unparkNone", { rest });
+  return t("sites.view.unparkSome", { count: n, rest }, n);
 });
 
 const unparkLabel = computed(() => {
   const n = unparkCount.value;
-  if (n === 0) return "Unpark folder";
-  return `Unpark ${plural(n, "site", "sites")}`;
+  if (n === 0) return t("sites.view.unparkFolder");
+  return t("sites.view.unparkSites", { count: n }, n);
 });
 
 async function confirmUnpark(): Promise<void> {
@@ -579,10 +673,10 @@ async function confirmUnpark(): Promise<void> {
   rowBusy.value = `unpark:${folder}`;
   try {
     await unpark(folder);
-    toast.success("Un-parked folder", folder);
+    toast.success(t("sites.view.unparked"), folder);
     await reload();
   } catch (e) {
-    toast.error("Un-park failed", (e as IpcError).message);
+    toast.error(t("sites.view.unparkFailed"), (e as IpcError).message);
   } finally {
     rowBusy.value = null;
     unparkTarget.value = null;
@@ -606,8 +700,8 @@ async function onLink(request: LinkRequest): Promise<void> {
   const { name, path, php, secure } = request;
   rowBusy.value = "link";
   try {
-    if (request.applyProjectFile) {
-      await applyProjectFile(path, name);
+    if (request.applyProjectFile || request.migration) {
+      await applyProjectFile(path, name, request.migration);
       const linked = siteAtPath(sites.value, path);
       if (linked) selectedName.value = linked.name;
       return;
@@ -615,11 +709,12 @@ async function onLink(request: LinkRequest): Promise<void> {
     try {
       await link(name, path);
     } catch (e) {
-      toast.error("Link failed", (e as IpcError).message);
+      toast.error(t("sites.view.linkFailed"), (e as IpcError).message);
       return;
     }
-    toast.success(`Linked ${name}`);
+    toast.success(t("sites.view.linked", { site: name }));
     await reload();
+    void refreshCandidates();
     selectedName.value = name;
     const site = siteByName(name);
     if (!site) return;
@@ -629,7 +724,7 @@ async function onLink(request: LinkRequest): Promise<void> {
         await setPhp(name, php);
         changed = true;
       } catch (e) {
-        toast.error("Couldn't change PHP version", (e as IpcError).message);
+        toast.error(t("sites.view.phpFailed"), (e as IpcError).message);
       }
     }
     if (secure !== null && site.secure !== secure) {
@@ -637,7 +732,7 @@ async function onLink(request: LinkRequest): Promise<void> {
         await setSecure(name, secure);
         changed = true;
       } catch (e) {
-        toast.error("Couldn't change HTTPS", (e as IpcError).message);
+        toast.error(t("sites.view.httpsFailed"), (e as IpcError).message);
       }
     }
     if (changed) await reload();
@@ -654,16 +749,56 @@ function stripPrefix(line: string, prefix: string): string {
   return line.slice(prefix.length).trim();
 }
 
+const trustDraft = ref<ProjectConfig | null>(null);
+const trustOpen = ref(false);
+let trustResolve: ((choice: ProcessTrustChoice) => void) | null = null;
+let unmounted = false;
+
+/** Show the file's untrusted processes and wait for the user's answer. After
+ *  the view has gone there is nobody to ask, so the answer is Cancel. */
+function askProcessTrust(draft: ProjectConfig): Promise<ProcessTrustChoice> {
+  trustResolve?.("cancel");
+  if (unmounted) return Promise.resolve("cancel");
+  trustDraft.value = draft;
+  trustOpen.value = true;
+  return new Promise((resolve) => {
+    trustResolve = resolve;
+  });
+}
+
+function onTrustDecide(choice: ProcessTrustChoice): void {
+  const resolve = trustResolve;
+  trustResolve = null;
+  trustOpen.value = false;
+  resolve?.(choice);
+}
+
 /** Apply the `.yerd.toml` in `path` as a daemon job, tracked as an operation,
  *  then toast the outcome: success, success with the job's warnings, or the
- *  job's error with its failed items. Resolves true when the job succeeded. */
-async function applyProjectFile(path: string, label: string): Promise<boolean> {
+ *  job's error with its failed items. A file with processes the site does not
+ *  trust yet asks first: Allow sends the draft's digest so they are imported,
+ *  Skip applies the rest without them (the job warns), Cancel applies nothing.
+ *  With `migration`, another tool's translated settings are written as the
+ *  folder's new `.yerd.toml` first; their preview stands in for the draft.
+ *  Resolves true when the job succeeded. */
+async function applyProjectFile(
+  path: string,
+  label: string,
+  migration: MigrationChoice | null = null,
+): Promise<boolean> {
   const opId = `project-apply:${path}`;
-  operations.begin({ id: opId, kind: "project-apply", label: `Applying .yerd.toml for ${label}` });
+  operations.begin({ id: opId, kind: "project-apply", label: t("sites.view.applying", { site: label }) });
   const warnings: string[] = [];
   const failures: string[] = [];
   try {
-    const jobId = await applyProjectConfig(path);
+    const draft = migration ? asProjectConfig(migration.preview) : await projectConfigDraft(path);
+    let trust: string | undefined;
+    if (draft.processes.length > 0 && !draft.processes_trusted) {
+      const choice = await askProcessTrust(draft);
+      if (choice === "cancel") return false;
+      if (choice === "trust") trust = draft.processes_digest ?? undefined;
+    }
+    const jobId = await applyProjectConfig(path, trust, migration?.contents);
     const final = await pollJobToEnd(
       jobId,
       (lines) => {
@@ -679,26 +814,27 @@ async function applyProjectFile(path: string, label: string): Promise<boolean> {
       5,
     );
     if (final.state !== "succeeded") {
-      const reason = final.error || `apply ${final.state}`;
-      toast.error("Couldn't apply .yerd.toml", [reason, ...failures].join(". "));
+      const reason = final.error || t("sites.view.applyState", { state: final.state });
+      toast.error(t("sites.view.applyFailed"), [reason, ...failures].join(". "));
       return false;
     }
     if (warnings.length) {
       toast.info(
-        `Applied .yerd.toml for ${label} with ${plural(warnings.length, "warning", "warnings")}`,
+        t("sites.view.appliedWarnings", { site: label, count: warnings.length }, warnings.length),
         warnings.join(". "),
         10000,
       );
     } else {
-      toast.success(`Applied .yerd.toml for ${label}`);
+      toast.success(t("sites.view.applied", { site: label }));
     }
     return true;
   } catch (e) {
-    toast.error("Couldn't apply .yerd.toml", (e as IpcError).message);
+    toast.error(t("sites.view.applyFailed"), (e as IpcError).message);
     return false;
   } finally {
     operations.end(opId);
     await reload();
+    void refreshCandidates();
   }
 }
 
@@ -711,12 +847,83 @@ async function applySiteProjectFile(site: SiteEntry): Promise<void> {
   }
 }
 
+const importSettingsOpen = ref(false);
+const importSettingsSite = ref<SiteEntry | null>(null);
+
+function openImportSettings(site: SiteEntry): void {
+  importSettingsSite.value = site;
+  importSettingsOpen.value = true;
+}
+
+async function importSiteSettings(site: SiteEntry, choice: MigrationChoice): Promise<void> {
+  rowBusy.value = `edit:${site.name}`;
+  try {
+    await applyProjectFile(site.document_root, site.name, choice);
+  } finally {
+    rowBusy.value = null;
+  }
+}
+
+const bulkImportOpen = ref(false);
+const bulkImportTool = ref<MigrationTool | null>(null);
+
+function openBulkImport(tool: MigrationTool | null = null): void {
+  bulkImportTool.value = tool;
+  bulkImportOpen.value = true;
+}
+
+/** Run a bulk import as a daemon job, tracked and reported like an apply. */
+async function runBulkImport(tool: MigrationTool, trustProcesses: Record<string, string>): Promise<void> {
+  const label = toolLabel(tool);
+  const opId = `migration:${tool}`;
+  operations.begin({ id: opId, kind: "project-apply", label: t("sites.migration.bulk.importing", { tool: label }) });
+  const warnings: string[] = [];
+  const failures: string[] = [];
+  try {
+    const jobId = await applyMigration(tool, trustProcesses);
+    const final = await pollJobToEnd(
+      jobId,
+      (lines) => {
+        for (const line of lines) {
+          if (line.startsWith(WARNING_PREFIX)) warnings.push(stripPrefix(line, WARNING_PREFIX));
+          if (line.startsWith(FAILED_PREFIX)) failures.push(stripPrefix(line, FAILED_PREFIX));
+        }
+        const latest = lines[lines.length - 1];
+        if (latest) operations.update(opId, { detail: latest });
+      },
+      undefined,
+      500,
+      5,
+    );
+    if (final.state !== "succeeded") {
+      const reason = final.error || t("sites.view.applyState", { state: final.state });
+      toast.error(t("sites.migration.bulk.failed", { tool: label }), [reason, ...failures].join(". "));
+      return;
+    }
+    if (warnings.length) {
+      toast.info(
+        t("sites.migration.bulk.doneWarnings", { tool: label, count: warnings.length }, warnings.length),
+        warnings.join(". "),
+        10000,
+      );
+    } else {
+      toast.success(t("sites.migration.bulk.done", { tool: label }));
+    }
+  } catch (e) {
+    toast.error(t("sites.migration.bulk.failed", { tool: label }), (e as IpcError).message);
+  } finally {
+    operations.end(opId);
+    await reload();
+    void refreshCandidates();
+  }
+}
+
 async function exportSiteProjectFile(site: SiteEntry): Promise<void> {
   try {
     const written = await exportProjectConfig(site.name);
-    toast.success(`Exported ${site.name} to .yerd.toml`, tildify(written.file, home.value));
+    toast.success(t("sites.view.exported", { site: site.name }), tildify(written.file, home.value));
   } catch (e) {
-    toast.error("Couldn't export .yerd.toml", (e as IpcError).message);
+    toast.error(t("sites.view.exportFailed"), (e as IpcError).message);
   }
 }
 
@@ -737,10 +944,10 @@ async function confirmUnlink(): Promise<void> {
   rowBusy.value = `unlink:${s.name}`;
   try {
     await unlink(s.name);
-    toast.success(`Removed ${s.name}`);
+    toast.success(t("sites.view.removed", { site: s.name }));
     await reload();
   } catch (e) {
-    toast.error("Couldn't remove site", (e as IpcError).message);
+    toast.error(t("sites.view.removeFailed"), (e as IpcError).message);
   } finally {
     rowBusy.value = null;
     unlinkTarget.value = null;
@@ -765,6 +972,11 @@ async function onCreated(): Promise<void> {
   await reload();
 }
 
+onUnmounted(() => {
+  unmounted = true;
+  onTrustDecide("cancel");
+});
+
 onUnmounted(
   registerViewActions({
     create: () => openCreate(),
@@ -785,6 +997,7 @@ function consumeIntent(): void {
 onMounted(() => {
   void loadPlatform();
   consumeIntent();
+  void refreshCandidates();
 });
 watch(sitesIntent, consumeIntent);
 
@@ -832,9 +1045,9 @@ async function shareSitePublicly(s: Site): Promise<void> {
           .catch(() => false)
       : true;
     if (check.unsupported && provider) {
-      toast.error(`Couldn't share ${s.name}`, unsupportedProviderMessage(provider));
-      if (stray && !cleaned) toast.error(`Couldn't stop the Cloudflare share of ${stray}`, cleanupFailedMessage(stray));
-      if (check.cleanupUnknown) toast.error("Check your Cloudflare shares", CLEANUP_UNKNOWN_MESSAGE);
+      toast.error(t("sites.view.shareFailed", { site: s.name }), unsupportedProviderMessage(provider));
+      if (stray && !cleaned) toast.error(t("sites.view.stopStrayFailed", { site: stray }), cleanupFailedMessage(stray));
+      if (check.cleanupUnknown) toast.error(t("sites.view.checkCloudflare"), cleanupUnknownMessage());
       return;
     }
     const entry = provider
@@ -847,24 +1060,24 @@ async function shareSitePublicly(s: Site): Promise<void> {
         .then(() => true)
         .catch(() => false);
       toast.success(
-        `Sharing ${s.name}`,
-        copied ? `${url} (copied) - manage in Integrations` : `${url} - manage in Integrations`,
+        t("sites.view.sharing", { site: s.name }),
+        copied ? t("sites.view.shareCopied", { url }) : t("sites.view.shareUrl", { url }),
       );
     } else if (entry?.state === "failed") {
       toast.info(
-        `Sharing ${s.name}`,
+        t("sites.view.sharing", { site: s.name }),
         entry.last_error
-          ? `Retrying: ${entry.last_error} - see Share for status`
-          : "Retrying - see Share for status",
+          ? t("sites.view.shareRetryingError", { error: entry.last_error })
+          : t("sites.view.shareRetrying"),
       );
     } else {
-      toast.success(`Sharing ${s.name}`, "Connecting - see Share for the URL");
+      toast.success(t("sites.view.sharing", { site: s.name }), t("sites.view.shareConnecting"));
     }
     if (entry?.warnings?.length) {
-      toast.info(`Check ${s.name} while it's shared`, entry.warnings.join("\n"), 10000);
+      toast.info(t("sites.view.shareCheck", { site: s.name }), entry.warnings.join("\n"), 10000);
     }
   } catch (e) {
-    toast.error(`Couldn't share ${s.name}`, (e as IpcError).message);
+    toast.error(t("sites.view.shareFailed", { site: s.name }), (e as IpcError).message);
   } finally {
     sharing.value = null;
   }
@@ -884,16 +1097,29 @@ const inspectorProps = computed(() => {
     busy: site ? siteBusy(site.name) : false,
     sharing: site ? sharing.value === site.name : false,
     parentDir: site ? parentDirOf(site) : null,
+    importTools: site ? (importable.value[site.name] ?? []) : [],
   };
 });
 </script>
 
 <template>
   <div class="flex h-full flex-col">
-    <PageHeader title="Sites" docs="/guide/sites">
+    <PageHeader :title="$t('nav.sites')" docs="/guide/sites">
       <template #actions>
         <Button variant="outline" size="sm" :disabled="rowBusy === 'park'" @click="onPark">
-          <FolderPlus /> Park folder
+          <FolderPlus /> {{ $t("sites.view.parkFolder") }}
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          data-testid="bulk-import-open"
+          :class="wide ? undefined : 'w-8 px-0'"
+          :title="wide ? undefined : $t('sites.migration.toolbar')"
+          :aria-label="wide ? undefined : $t('sites.migration.toolbar')"
+          @click="openBulkImport()"
+        >
+          <FileInput />
+          <span v-if="wide">{{ $t("sites.migration.toolbar") }}</span>
         </Button>
         <Button
           variant="outline"
@@ -901,9 +1127,9 @@ const inspectorProps = computed(() => {
           :disabled="rowBusy === 'group:create'"
           @click="openCreateGroup"
         >
-          <Layers /> New group
+          <Layers /> {{ $t("sites.view.newGroup") }}
         </Button>
-        <Button size="sm" @click="openCreate()"><Plus /> New site</Button>
+        <Button size="sm" @click="openCreate()"><Plus /> {{ $t("sites.view.newSite") }}</Button>
       </template>
     </PageHeader>
 
@@ -938,10 +1164,14 @@ const inspectorProps = computed(() => {
             >
               <SearchX class="size-5 text-muted-foreground" aria-hidden="true" />
               <p class="mt-3 text-[15px] font-semibold">
-                {{ siteFilter.trim() ? `Nothing matches “${siteFilter.trim()}”` : "No sites match this filter" }}
+                {{
+                  siteFilter.trim()
+                    ? $t("sites.view.nothingMatches", { query: siteFilter.trim() })
+                    : $t("sites.view.noFilterMatch")
+                }}
               </p>
               <p class="mt-1.5 max-w-[220px] text-[13px] text-muted-foreground">
-                Search looks at names, paths and aliases.
+                {{ $t("sites.view.searchHint") }}
               </p>
               <Button
                 v-if="siteFilter.trim() && createSlug"
@@ -950,14 +1180,14 @@ const inspectorProps = computed(() => {
                 class="mt-4"
                 @click="openCreate({ name: createSlug })"
               >
-                <Plus /> Create {{ createSlug }}.{{ tld }}
+                <Plus /> {{ $t("sites.view.createSlug", { domain: `${createSlug}.${tld}` }) }}
               </Button>
               <button
                 type="button"
                 class="mt-3 text-[13px] font-medium text-brand hover:underline"
                 @click="clearFilter"
               >
-                Clear filter
+                {{ $t("sites.view.clearFilter") }}
               </button>
             </div>
 
@@ -969,12 +1199,14 @@ const inspectorProps = computed(() => {
               :selected="selectedName"
               :tld="tld"
               :default-php="defaultPhp"
+              :php-versions="phpVersionList"
               :home="home"
               :node-versions="nodeVersions"
               :filtering="filtering"
               :busy="siteBusy"
               :group-busy="rowBusy"
               :group-order="groups.order"
+              :importable="importable"
               @select="selectSite"
               @activate="activateSite"
               @open="openSite"
@@ -986,6 +1218,7 @@ const inspectorProps = computed(() => {
               @reveal-dir="revealDir"
               @unpark-dir="openUnpark"
               @toggle-favourite="toggleFavouriteByName"
+              @change-php="changePhpByName"
             />
           </div>
 
@@ -995,6 +1228,7 @@ const inspectorProps = computed(() => {
               mode="panel"
               v-bind="inspectorProps"
               @change-php="changeSitePhp"
+              @clear-php="clearSitePhp"
               @change-web-root="changeSiteWebRoot"
               @toggle-secure="toggleSecure"
               @toggle-front-controller="toggleFrontController"
@@ -1004,6 +1238,7 @@ const inspectorProps = computed(() => {
               @unlink="openUnlink"
               @apply-project-file="applySiteProjectFile"
               @export-project-file="exportSiteProjectFile"
+              @import-settings="openImportSettings"
               @domains-changed="reload"
               @toggle-favourite="toggleFavourite"
               @create-group-and-move="createGroupAndMove"
@@ -1011,7 +1246,7 @@ const inspectorProps = computed(() => {
               @node-changed="refreshNodeColumn"
             />
             <p v-else class="flex h-full items-center justify-center text-[13px] text-faint">
-              Select a site to see its details.
+              {{ $t("sites.view.selectSite") }}
             </p>
           </div>
         </div>
@@ -1025,6 +1260,7 @@ const inspectorProps = computed(() => {
       v-bind="inspectorProps"
       @close="drawerOpen = false"
       @change-php="changeSitePhp"
+      @clear-php="clearSitePhp"
       @change-web-root="changeSiteWebRoot"
       @toggle-secure="toggleSecure"
       @toggle-front-controller="toggleFrontController"
@@ -1034,6 +1270,7 @@ const inspectorProps = computed(() => {
       @unlink="openUnlink"
       @apply-project-file="applySiteProjectFile"
       @export-project-file="exportSiteProjectFile"
+      @import-settings="openImportSettings"
       @domains-changed="reload"
       @toggle-favourite="toggleFavourite"
       @create-group-and-move="createGroupAndMove"
@@ -1055,6 +1292,26 @@ const inspectorProps = computed(() => {
       @existing="openLink"
     />
 
+    <ProcessTrustDialog
+      :open="trustOpen"
+      :file="trustDraft?.file ?? ''"
+      :processes="trustDraft?.processes ?? []"
+      @decide="onTrustDecide"
+    />
+
+    <ImportSettingsDialog
+      v-model:open="importSettingsOpen"
+      :site="importSettingsSite"
+      @import="importSiteSettings"
+    />
+
+    <BulkImportDialog
+      v-model:open="bulkImportOpen"
+      :home="home"
+      :initial-tool="bulkImportTool"
+      @import="runBulkImport"
+    />
+
     <LinkFolderDialog
       v-model:open="linkOpen"
       :tld="tld"
@@ -1066,7 +1323,7 @@ const inspectorProps = computed(() => {
 
     <ConfirmDialog
       v-model:open="unparkOpen"
-      :title="`Unpark ${unparkTarget ? tildify(unparkTarget, home) : ''}?`"
+      :title="$t('sites.view.unparkTitle', { folder: unparkTarget ? tildify(unparkTarget, home) : '' })"
       :confirm-label="unparkLabel"
       tone="danger"
       :icon="FolderMinus"
@@ -1077,40 +1334,44 @@ const inspectorProps = computed(() => {
 
     <ConfirmDialog
       v-model:open="unlinkOpen"
-      :title="`Remove ${unlinkTarget ? siteHost(unlinkTarget, tld) : ''}?`"
-      confirm-label="Remove site"
+      :title="$t('sites.view.removeTitle', { site: unlinkTarget ? siteHost(unlinkTarget, tld) : '' })"
+      :confirm-label="$t('sites.view.removeSite')"
       tone="danger"
       :icon="Trash2"
       @confirm="confirmUnlink"
     >
-      Yerd stops serving it.
-      <span class="font-mono">{{ unlinkTarget ? tildify(unlinkTarget.document_root, home) : "" }}</span>
-      is not deleted.
+      <i18n-t scope="global" keypath="sites.view.removeBody" tag="span">
+        <template #path>
+          <span class="font-mono">{{ unlinkTarget ? tildify(unlinkTarget.document_root, home) : "" }}</span>
+        </template>
+      </i18n-t>
     </ConfirmDialog>
 
     <!-- create an empty group -->
-    <Modal v-model:open="createGroupOpen" title="New group">
-      <label class="text-sm font-medium" for="newgroupname">Group name</label>
+    <Modal v-model:open="createGroupOpen" :title="$t('sites.view.newGroup')">
+      <label class="text-sm font-medium" for="newgroupname">{{ $t("sites.view.groupName") }}</label>
       <Input
         id="newgroupname"
         v-model="createGroupName"
-        placeholder="e.g. Client work"
+        :placeholder="$t('sites.view.groupPlaceholder')"
         class="mt-2"
         @keyup.enter="createGroupValid && confirmCreateGroup(() => (createGroupOpen = false))"
       />
       <p class="mt-1 text-xs text-muted-foreground">
-        Only changes how the list is sorted. Move sites in from their ··· menu.
+        {{ $t("sites.view.groupHint") }}
       </p>
       <template #footer="{ close }">
-        <Button variant="ghost" @click="close">Cancel</Button>
-        <Button :disabled="!createGroupValid" @click="confirmCreateGroup(close)">Create</Button>
+        <Button variant="ghost" @click="close">{{ $t("common.cancel") }}</Button>
+        <Button :disabled="!createGroupValid" @click="confirmCreateGroup(close)">
+          {{ $t("sites.view.create") }}
+        </Button>
       </template>
     </Modal>
 
     <!-- edit group: rename, or a second step to delete -->
     <Modal
       v-model:open="renameGroupOpen"
-      :title="renameGroupConfirmingDelete ? 'Delete group' : 'Edit group'"
+      :title="renameGroupConfirmingDelete ? $t('sites.view.deleteGroup') : $t('sites.view.editGroup')"
       @update:open="
         (v: boolean) => {
           if (!v) {
@@ -1121,18 +1382,21 @@ const inspectorProps = computed(() => {
       "
     >
       <template v-if="!renameGroupConfirmingDelete">
-        <label class="text-sm font-medium" for="renamegroupname">Group name</label>
+        <label class="text-sm font-medium" for="renamegroupname">{{ $t("sites.view.groupName") }}</label>
         <Input
           id="renamegroupname"
           v-model="renameGroupName"
-          placeholder="e.g. Client work"
+          :placeholder="$t('sites.view.groupPlaceholder')"
           class="mt-2"
           @keyup.enter="renameGroupValid && confirmRenameGroup(() => (renameGroupOpen = false))"
         />
       </template>
       <p v-else class="text-sm text-muted-foreground">
-        Delete <strong class="text-foreground">{{ renameGroupTarget }}</strong>? Its
-        sites aren't removed - they go back to their folder's section.
+        <i18n-t scope="global" keypath="sites.view.deleteGroupBody" tag="span">
+          <template #group>
+            <strong class="text-foreground">{{ renameGroupTarget }}</strong>
+          </template>
+        </i18n-t>
       </p>
       <template #footer="{ close }">
         <template v-if="!renameGroupConfirmingDelete">
@@ -1141,14 +1405,20 @@ const inspectorProps = computed(() => {
             class="mr-auto text-destructive hover:text-destructive"
             @click="renameGroupConfirmingDelete = true"
           >
-            Delete group
+            {{ $t("sites.view.deleteGroup") }}
           </Button>
-          <Button variant="ghost" @click="close">Cancel</Button>
-          <Button :disabled="!renameGroupValid" @click="confirmRenameGroup(close)">Save</Button>
+          <Button variant="ghost" @click="close">{{ $t("common.cancel") }}</Button>
+          <Button :disabled="!renameGroupValid" @click="confirmRenameGroup(close)">
+            {{ $t("common.save") }}
+          </Button>
         </template>
         <template v-else>
-          <Button variant="ghost" @click="renameGroupConfirmingDelete = false">Back</Button>
-          <Button variant="destructive" @click="confirmDeleteGroup(close)">Delete group</Button>
+          <Button variant="ghost" @click="renameGroupConfirmingDelete = false">
+            {{ $t("common.back") }}
+          </Button>
+          <Button variant="destructive" @click="confirmDeleteGroup(close)">
+            {{ $t("sites.view.deleteGroup") }}
+          </Button>
         </template>
       </template>
     </Modal>

@@ -18,11 +18,13 @@ use directories::ProjectDirs;
 use crate::error::ops;
 use crate::ide::{DetectedIde, IdeLauncher, LaunchTarget};
 use crate::libvips::LibvipsProbe;
+use crate::locale::LocaleSource;
 use crate::metrics::SystemMetrics;
 use crate::opener::SystemOpener;
 use crate::os::unix::{
-    capture_stdout_with_timeout, executable_in_directories, process_exists, signal_process_group,
-    spawn_and_check, DEFAULT_STARTUP_WINDOW,
+    capture_stdout_with_timeout, executable_in_directories, file_names_in, group_exists,
+    lookup_host, process_exists, read_optional, signal_process_group, spawn_and_check,
+    DEFAULT_STARTUP_WINDOW,
 };
 use crate::paths::{Paths, PlatformDirs};
 use crate::port_binder::{BoundPort, PortBinder, PortPair};
@@ -32,14 +34,15 @@ use crate::pure::ide_spec::{
     desktop_entry_matches, ide_cli_candidates_linux, spec_for, IdeSpec, IDE_SPECS,
 };
 use crate::pure::libvips;
+use crate::pure::locale::locale_from_env;
 use crate::pure::opener_spec::linux_default_openers;
 use crate::pure::system_proxy::parse_gsettings;
 use crate::pure::terminal_spec::{working_dir_flags, TERMINAL_SPECS};
 use crate::pure::{
-    networkmanager_dnsmasq, pem_match, port_plan, proc_metrics, process_signal, resolved_drop_in,
-    system_roots,
+    networkmanager_dnsmasq, pem_match, port_plan, proc_metrics, process_signal, resolv_conf,
+    resolved_drop_in, system_roots,
 };
-use crate::resolver::ResolverInstaller;
+use crate::resolver::{InstalledResolver, ResolverInstaller};
 use crate::system_proxy::SystemProxySource;
 use crate::terminal::TerminalLauncher;
 use crate::trust_store::{BrowserCaTrust, CaFingerprint, NssOutcome, TrustStore};
@@ -276,28 +279,35 @@ fn desktop_entries_in(
         if metadata.is_file()
             && path.extension().and_then(|extension| extension.to_str()) == Some("desktop")
         {
-            let Ok(contents) = fs::read_to_string(&path) else {
-                continue;
-            };
-            let file_name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default();
-            for spec in IDE_SPECS {
-                if !wanted.contains(&spec.id) || matches.iter().any(|(found, _)| *found == spec.id)
-                {
-                    continue;
-                }
-                if desktop_entry_matches(spec.id, file_name, &contents) {
-                    matches.push((spec.id, path.clone()));
-                    break;
-                }
-            }
+            match_desktop_entry(&path, wanted, matches);
         } else if metadata.is_dir() && depth > 0 {
             desktop_entries_in(&path, depth - 1, wanted, matches);
         }
         if matches.len() == wanted.len() {
             return;
+        }
+    }
+}
+
+fn match_desktop_entry(
+    path: &Path,
+    wanted: &[&'static str],
+    matches: &mut Vec<(&'static str, PathBuf)>,
+) {
+    let Ok(contents) = fs::read_to_string(path) else {
+        return;
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    for spec in IDE_SPECS {
+        if !wanted.contains(&spec.id) || matches.iter().any(|(found, _)| *found == spec.id) {
+            continue;
+        }
+        if desktop_entry_matches(spec.id, file_name, &contents) {
+            matches.push((spec.id, path.to_path_buf()));
+            break;
         }
     }
 }
@@ -590,11 +600,25 @@ impl TrustStore for LinuxTrustStore {
         }
     }
 
+    /// On Linux, presence in an anchor directory or the system root bundle is
+    /// system trust (unlike macOS, where presence and trust are distinct), so
+    /// this is the presence probe plus `provided_by_system`.
     fn is_trusted(&self, _ca_path: &Path, fp: &CaFingerprint) -> Result<bool, PlatformError> {
-        // On Linux, presence in an anchor directory *is* system trust (unlike
-        // macOS, where presence and trust are distinct), so an effective-trust
-        // probe is the same as the presence probe. `ca_path` is unused here.
+        if self.provided_by_system(fp) {
+            return Ok(true);
+        }
         self.is_present_system(fp)
+    }
+
+    /// Only a system without an anchor directory counts, so on every other
+    /// distro the helper still writes and repairs Yerd's own anchor.
+    fn provided_by_system(&self, fp: &CaFingerprint) -> bool {
+        !ANCHOR_DIRS.iter().any(|dir| Path::new(dir).is_dir())
+            && self
+                .system_root_bundle()
+                .ok()
+                .flatten()
+                .is_some_and(|bundle| pem_match::bundle_contains(&bundle, fp.as_bytes()))
     }
 
     fn install_firefox_nss(&self, ca_path: &Path) -> Result<NssOutcome, PlatformError> {
@@ -652,28 +676,159 @@ impl ResolverInstaller for LinuxResolverInstaller {
         })
     }
 
+    /// Installed only when the backend the helper installs into (see
+    /// [`networkmanager_dnsmasq::active_installed`]) routes `tld` to `addr`,
+    /// so a stale file of the other backend doesn't count.
     fn is_installed(&self, tld: &str, addr: SocketAddr) -> Result<bool, PlatformError> {
         if tld.is_empty() {
             return Err(PlatformError::Resolver {
                 reason: ResolverErrorReason::TldEmpty,
             });
         }
+        let targets = backend_targets(tld);
+        Ok(networkmanager_dnsmasq::active_installed(
+            targets.backend,
+            targets.nm_active,
+            targets.resolved(),
+            targets.dnsmasq,
+            addr,
+        ))
+    }
 
-        let drop_in = drop_in_path(tld);
-        if let Ok(text) = fs::read_to_string(drop_in) {
-            if resolved_drop_in::parse(&text).is_some_and(|parsed| parsed.domain == tld) {
-                return Ok(true);
+    fn provided_by_system(&self, tld: &str, addr: SocketAddr) -> bool {
+        let targets = backend_targets(tld);
+        targets.provided_by_system(addr)
+    }
+
+    /// The target of the backend the helper installs into, so a stale file of
+    /// the other backend can't mislead the doctor.
+    fn resolver_target(&self, tld: &str) -> Result<Option<SocketAddr>, PlatformError> {
+        if tld.is_empty() {
+            return Err(PlatformError::Resolver {
+                reason: ResolverErrorReason::TldEmpty,
+            });
+        }
+        let targets = backend_targets(tld);
+        Ok(networkmanager_dnsmasq::active_target(
+            targets.backend,
+            targets.nm_active,
+            targets.resolved(),
+            targets.dnsmasq,
+        ))
+    }
+
+    /// Every `yerd-<tld>.conf` in the systemd-resolved drop-in and
+    /// `NetworkManager` dnsmasq directories that routes its TLD to loopback,
+    /// whatever the port (see [`networkmanager_dnsmasq::is_local_yerd_target`]),
+    /// so a file left for an old DNS port is listed but a LAN-client file aimed
+    /// at another machine's Yerd is not. Fails when a directory exists but
+    /// can't be listed, or a file in it can't be read, rather than reporting it
+    /// as absent.
+    fn yerd_resolvers(&self, _addr: SocketAddr) -> Result<Vec<InstalledResolver>, PlatformError> {
+        let mut found = Vec::new();
+        for (dir, path_for, target_of) in [
+            (
+                DROP_IN_DIR,
+                drop_in_path as fn(&str) -> PathBuf,
+                drop_in_target as fn(&str, &str) -> Option<SocketAddr>,
+            ),
+            (
+                DNSMASQ_DIR,
+                dnsmasq_path,
+                networkmanager_dnsmasq::parse_target,
+            ),
+        ] {
+            let mut names = file_names_in(Path::new(dir))?;
+            names.sort();
+            for name in names {
+                let Some(tld) = networkmanager_dnsmasq::yerd_file_tld(&name) else {
+                    continue;
+                };
+                let path = path_for(tld);
+                let target = read_optional(&path)?.and_then(|text| target_of(&text, tld));
+                if networkmanager_dnsmasq::is_local_yerd_target(target) {
+                    found.push(InstalledResolver {
+                        tld: tld.to_owned(),
+                        path,
+                    });
+                }
             }
         }
-        let nm = fs::read_to_string(networkmanager_path()).unwrap_or_default();
-        let dnsmasq = fs::read_to_string(dnsmasq_path(tld)).unwrap_or_default();
-        Ok(networkmanager_dnsmasq::matches_networkmanager(&nm)
-            && networkmanager_dnsmasq::matches_dnsmasq(&dnsmasq, tld, addr))
+        Ok(found)
+    }
+
+    fn lookup(&self, host: &str) -> Option<Vec<std::net::IpAddr>> {
+        lookup_host(host)
     }
 }
 
+/// What the Linux resolver probes need for one TLD: the backend the helper
+/// would install into, whether Yerd's `NetworkManager` switch is on, and where
+/// the systemd-resolved drop-in, a DNS delegate from the system configuration
+/// and the dnsmasq file route the TLD.
+struct BackendTargets {
+    backend: resolv_conf::LinuxResolverBackend,
+    nm_active: bool,
+    drop_in: Option<SocketAddr>,
+    delegate: Option<SocketAddr>,
+    dnsmasq: Option<SocketAddr>,
+}
+
+impl BackendTargets {
+    /// Where systemd-resolved sends the TLD. Yerd's own drop-in comes first.
+    fn resolved(&self) -> Option<SocketAddr> {
+        self.drop_in.or(self.delegate)
+    }
+
+    /// Whether the delegate is what routes the TLD to `addr`. A drop-in aimed
+    /// elsewhere wins over it, so the helper must still repair that one.
+    fn provided_by_system(&self, addr: SocketAddr) -> bool {
+        self.backend == resolv_conf::LinuxResolverBackend::SystemdResolved
+            && self.delegate == Some(addr)
+            && self.resolved() == Some(addr)
+    }
+}
+
+/// Reads the same evidence as the helper's `install_resolver`
+/// (`/etc/resolv.conf` and `/run/systemd/resolve`) to pick the backend.
+fn backend_targets(tld: &str) -> BackendTargets {
+    let resolv = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    let resolved_runtime = fs::metadata("/run/systemd/resolve").is_ok_and(|m| m.is_dir());
+    BackendTargets {
+        backend: resolv_conf::detect_linux_backend(&resolv, resolved_runtime),
+        nm_active: fs::read_to_string(networkmanager_path())
+            .is_ok_and(|text| networkmanager_dnsmasq::matches_networkmanager(&text)),
+        drop_in: fs::read_to_string(drop_in_path(tld))
+            .ok()
+            .and_then(|text| drop_in_target(&text, tld)),
+        delegate: fs::read_to_string(delegate_path(tld))
+            .ok()
+            .and_then(|text| resolved_drop_in::delegate_target(&text, tld)),
+        dnsmasq: fs::read_to_string(dnsmasq_path(tld))
+            .ok()
+            .and_then(|text| networkmanager_dnsmasq::parse_target(&text, tld)),
+    }
+}
+
+/// Where a systemd-resolved drop-in routes `tld`, when it is a drop-in for it.
+fn drop_in_target(text: &str, tld: &str) -> Option<SocketAddr> {
+    resolved_drop_in::parse(text)
+        .filter(|parsed| parsed.domain == tld)
+        .map(|parsed| parsed.dns)
+}
+
+const DROP_IN_DIR: &str = "/etc/systemd/resolved.conf.d";
+
+const DNSMASQ_DIR: &str = "/etc/NetworkManager/dnsmasq.d";
+
 fn drop_in_path(tld: &str) -> PathBuf {
-    PathBuf::from(format!("/etc/systemd/resolved.conf.d/yerd-{tld}.conf"))
+    PathBuf::from(format!("{DROP_IN_DIR}/yerd-{tld}.conf"))
+}
+
+fn delegate_path(tld: &str) -> PathBuf {
+    PathBuf::from(format!(
+        "/etc/systemd/dns-delegate.d/yerd-{tld}.dns-delegate"
+    ))
 }
 
 fn networkmanager_path() -> PathBuf {
@@ -681,7 +836,7 @@ fn networkmanager_path() -> PathBuf {
 }
 
 fn dnsmasq_path(tld: &str) -> PathBuf {
-    PathBuf::from(format!("/etc/NetworkManager/dnsmasq.d/yerd-{tld}.conf"))
+    PathBuf::from(format!("{DNSMASQ_DIR}/yerd-{tld}.conf"))
 }
 
 /// Linux `PortBinder` implementation.
@@ -845,6 +1000,10 @@ impl ProcessTable for LinuxProcessTable {
     fn is_alive(&self, pid: u32) -> bool {
         process_exists(pid)
     }
+
+    fn group_alive(&self, pgid: u32) -> bool {
+        group_exists(pgid)
+    }
 }
 
 /// Linux `SystemMetrics` implementation.
@@ -894,6 +1053,11 @@ impl LinuxPortRedirector {
 impl PortRedirector for LinuxPortRedirector {
     fn is_active(&self) -> Option<bool> {
         None
+    }
+
+    fn provided_by_system(&self) -> bool {
+        fs::read_to_string("/proc/sys/net/ipv4/ip_unprivileged_port_start")
+            .is_ok_and(|text| port_plan::web_ports_unprivileged(&text))
     }
 }
 
@@ -948,6 +1112,35 @@ impl SystemProxySource for LinuxSystemProxySource {
     }
 }
 
+/// The POSIX locale environment of this process (`LC_ALL`, `LC_MESSAGES`,
+/// `LANG`) resolved by [`locale_from_env`].
+fn env_locale() -> Option<String> {
+    let read = |key: &str| std::env::var(key).ok();
+    locale_from_env(
+        read("LC_ALL").as_deref(),
+        read("LC_MESSAGES").as_deref(),
+        read("LANG").as_deref(),
+    )
+}
+
+/// Linux locale source: the POSIX locale environment only.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LinuxLocaleSource;
+
+impl LinuxLocaleSource {
+    /// Construct.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl LocaleSource for LinuxLocaleSource {
+    fn preferred_locale(&self) -> Option<String> {
+        env_locale()
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -959,6 +1152,35 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[test]
+    fn provided_by_system_table() {
+        use resolv_conf::LinuxResolverBackend::{NetworkManager, SystemdResolved};
+        let ours: SocketAddr = "127.0.0.1:1053".parse().unwrap();
+        let other: SocketAddr = "127.0.0.1:53".parse().unwrap();
+        let cases = [
+            (SystemdResolved, None, Some(ours), true),
+            (SystemdResolved, Some(ours), Some(ours), true),
+            (SystemdResolved, Some(other), Some(ours), false),
+            (SystemdResolved, Some(ours), None, false),
+            (SystemdResolved, None, Some(other), false),
+            (NetworkManager, None, Some(ours), false),
+        ];
+        for (backend, drop_in, delegate, want) in cases {
+            let targets = BackendTargets {
+                backend,
+                nm_active: false,
+                drop_in,
+                delegate,
+                dnsmasq: None,
+            };
+            assert_eq!(
+                targets.provided_by_system(ours),
+                want,
+                "{drop_in:?} {delegate:?}"
+            );
+        }
+    }
 
     #[test]
     fn drop_in_path_shape() {

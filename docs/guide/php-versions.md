@@ -4,28 +4,28 @@ Yerd runs **any number of PHP versions side by side** and lets you pick which on
 
 ## In the desktop app
 
-The fastest way to manage PHP is the **PHP** page (under the **Environment** group) in the [desktop app](./desktop-app#php). It's a live view of every installed version and the controls to change them, with no commands to remember.
+The fastest way to manage PHP is the **PHP** page in the [desktop app](./desktop-app#php). It's a live view of every installed version and the controls to change them, with no commands to remember.
 
-<ThemedImage light="/images/php-light.png" dark="/images/php-dark.png" alt="The PHP page: Shared defaults and PHP 8.4, 8.3 and 7.4 in the list, an update banner for 8.3, and PHP 8.4's inspector with its settings grid, extra extensions, ini directives and Xdebug switch" />
+<ThemedImage light="/images/php-light.webp" dark="/images/php-dark.webp" alt="The PHP page: Shared defaults and PHP 8.4, 8.3 and 7.4 in the list, an update banner for 8.3, and PHP 8.4's inspector with its settings grid, extra extensions, ini directives and Xdebug switch" />
 
 - The list starts with a **Shared defaults** row, then your installed versions, newest first. Each version shows a **Default** or **Legacy** chip, its patch and live FPM pool state (running, idle or failed), **Xdebug on** when its pool loads [Xdebug](./xdebug), and either an update chip (e.g. `↑ 8.4.15`) or a faint **customised** tag when it has its own configuration. **Install another version** sits at the end. On a narrower window the list becomes a table (patch, FPM, memory (RSS), Xdebug and update columns) and picking a row opens its details in a drawer.
 
-  <ThemedImage light="/images/php-compact-light.png" dark="/images/php-compact-dark.png" alt="The PHP page at a narrower window size: a table with patch, FPM, memory, Xdebug and update columns for each version" />
+  <ThemedImage light="/images/php-compact-light.webp" dark="/images/php-compact-dark.webp" alt="The PHP page at a narrower window size: a table with patch, FPM, memory, Xdebug and update columns for each version" />
 
 - **Check for updates** re-checks for patch updates. When any are pending, a banner under the list offers **Update** (one version) or **Update all** - [updates are notify-only](#updates-are-notify-only).
 - **Install PHP** opens one list of installable versions: supported ones first, then the [legacy minors](#legacy-php-versions) (7.4 / 8.0 / 8.1), with installed versions marked. Picking a legacy version shows an out-of-support warning and an **I understand — install it anyway** checkbox that must be ticked before **Install** is enabled. A progress dialog shows the download; you can close it and Yerd keeps installing in the background (the sidebar shows the install, and a notification says when it's done).
 
-  <ThemedImage light="/images/php-install-light.png" dark="/images/php-install-dark.png" alt="The Install PHP dialog: supported versions 8.5 to 8.2 above the legacy 8.1, 8.0 and 7.4, with legacy 8.1 picked and its out-of-support warning and confirmation checkbox" />
+  <ThemedImage light="/images/php-install-light.webp" dark="/images/php-install-dark.webp" alt="The Install PHP dialog: supported versions 8.5 to 8.2 above the legacy 8.1, 8.0 and 7.4, with legacy 8.1 picked and its out-of-support warning and confirmation checkbox" />
 
 - Picking a version shows its inspector: its status, **Restart pool** (when the pool is running or failed), and a `···` menu with **Make default** (disabled for the default and for legacy versions), **Update to …** (when available) and **Uninstall PHP …**.
 - The inspector's **Settings** grid overrides the [shared defaults](#tuning-php-settings) for that version (empty fields inherit them; see [Per-version configuration](#per-version-configuration)). Changed rows get a blue dot, and **Reset to shared** blanks them all. The grid also holds **FPM workers** (how many PHP workers that version may run at once) and, when the build includes FFI, **FFI in web requests**. **Save changes**, in a bar pinned to the bottom of the inspector, applies the fields you changed (anything set meanwhile from the CLI is kept) and restarts only that version's pool.
 
-  <ThemedImage light="/images/php-version-settings-light.png" dark="/images/php-version-settings-dark.png" alt="PHP 8.3's inspector with two unsaved changes: Memory limit 1G and FPM workers 24 marked with blue dots, the other fields showing the inherited shared values, and the pinned Save changes bar" />
+  <ThemedImage light="/images/php-version-settings-light.webp" dark="/images/php-version-settings-dark.webp" alt="PHP 8.3's inspector with two unsaved changes: Memory limit 1G and FPM workers 24 marked with blue dots, the other fields showing the inherited shared values, and the pinned Save changes bar" />
 
 - Below the grid, **Extra extensions** registers [custom extensions](#custom-extensions) and **Other ini directives** edits free-form directives (e.g. `apc.shm_size = 128M`); both apply as you add, edit or remove. The **Xdebug** section holds the [bundled Xdebug](./xdebug) switch, its modes and its start trigger.
 - The **Shared defaults** pane edits the [global ini defaults](#tuning-php-settings) applied to every version, plus the FFI switch and **Restart all pools**. Leave a field blank to use PHP's built-in default; **Save changes** (pinned at the bottom) applies only the fields you changed and restarts every running pool.
 
-  <ThemedImage light="/images/php-shared-defaults-light.png" dark="/images/php-shared-defaults-dark.png" alt="The Shared defaults pane: memory, upload, execution and error settings applied to every version, the FFI in web requests switch and Restart all pools" />
+  <ThemedImage light="/images/php-shared-defaults-light.webp" dark="/images/php-shared-defaults-dark.webp" alt="The Shared defaults pane: memory, upload, execution and error settings applied to every version, the FFI in web requests switch and Restart all pools" />
 
 - Unsaved edits are marked in the list and survive switching between versions; closing the drawer with unsaved edits asks first.
 
@@ -76,10 +76,11 @@ A legacy version carries hard restrictions once installed:
   disables **Make default** for legacy versions.
 - **No code coverage.** `phpcover`, `php7.4cover` / `php8.0cover` / `php8.1cover`,
   and `yerd coverage` all error rather than run - see [Code Coverage](./code-coverage).
-- **No yerd-dumps capture.** The Dumps view flags legacy rows as unsupported -
-  see [Laravel Dumps](./laravel-dumps).
+- **Insights is timing only.** Requests are still timed, but there are no
+  queries, dumps or cold starts; Insights settings marks legacy rows **TOO OLD:
+  TIMING ONLY** - see [Insights](./laravel-dumps).
 - **No `pcov` or `yerd-dump` `.so` builds.** Neither extension is built for EOL
-  PHP, which is why coverage and dumps don't work on legacy versions.
+  PHP, which is why coverage and Insights' extension data don't work on legacy versions.
 
 A legacy version **can** still be assigned to an individual site
 (`yerd use my-app 7.4`), just not as the global default. See
@@ -260,7 +261,7 @@ Dropped versus the stable builds:
 - **`pcov` and `yerd-dump`** - the external `.so` partners from
   [`forjedio/yerd-php-ext`](https://github.com/forjedio/yerd-php-ext) aren't
   built for EOL PHP, which is why [coverage](./code-coverage) and
-  [dumps](./laravel-dumps) don't work on legacy versions.
+  [Insights](./laravel-dumps) queries and dumps don't work on legacy versions.
 
 </details>
 
@@ -281,7 +282,7 @@ yerd php ext remove 8.5 scrypt
 
 In the desktop app, **Add extension** in a version's inspector does the same: choose the `.so`, optionally name it, and switch on **Load as a Zend extension** for Zend extensions.
 
-<ThemedImage light="/images/php-add-extension-light.png" dark="/images/php-add-extension-dark.png" alt="The Add an extension to PHP 8.4 dialog, with a swoole.so path chosen, the name swoole and the Zend extension switch off" />
+<ThemedImage light="/images/php-add-extension-light.webp" dark="/images/php-add-extension-dark.webp" alt="The Add an extension to PHP 8.4 dialog, with a swoole.so path chosen, the name swoole and the Zend extension switch off" />
 
 - **Extensions are tied to a PHP version.** A native `.so` is compiled against one
   PHP *minor*, so you register it under the version it was built for (`8.5` above);
@@ -366,7 +367,9 @@ Now `my-app.test` runs on 8.3 while every other site follows the global default.
 | Pinned (`yerd use <site> 8.3`) | `8.3` |
 | Not pinned | the global default |
 
-Clearing a pin reverts the site to whatever the global default is at the time.
+Clearing a pin (`yerd use <site> --default`) reverts the site to whatever the global default is at the time. Parked and linked sites behave the same: `yerd link` doesn't pin.
+
+In the desktop app, the **PHP version** row of a site's inspector does the same: pick a version to pin it, or **Default** to clear the pin.
 
 Check what each site resolves to with `yerd sites`, which lists every site with its kind, PHP version, HTTPS state, and document root. See [Sites](./sites) for parking and linking.
 
@@ -404,7 +407,7 @@ $ yerd --json which php
 {"path":"…/php-8.3/bin/php","version":"8.3","site":"my-app","source":"site"}
 ```
 
-`source` is `site` when the version came from a site and `default` otherwise (with `site` then `null`), so scripts can tell the two apart.
+`source` is `site` when the version came from a site and `default` otherwise (with `site` then `null`), so scripts can tell the two apart. A site that follows the global default still reports `site`, with the default's version.
 
 How resolution falls out:
 
@@ -413,24 +416,6 @@ How resolution falls out:
 | Inside a registered site | that site's stored version |
 | Outside every site | the global default |
 | With `--site <name>` | that site's stored version, from anywhere |
-
-::: warning A linked site's version doesn't follow the default
-Every registered site resolves to a concrete version, so `source` is `site` even for one you never ran `yerd use <site> <version>` against - there is no "unpinned" state to report.
-
-The two site kinds get that version differently, which matters when you change the global default:
-
-- **Linked** sites **snapshot** the default at link time. Changing the default later does not move them.
-- **Parked** sites follow the current default, unless you've pinned one explicitly.
-
-```sh
-yerd link my-app      # default is 8.4 → my-app stores 8.4
-yerd use 8.5          # global default moves to 8.5
-php -v                # 8.5 - the bare shim follows the default
-yerd exec php -v      # 8.4 - my-app is still *served* on 8.4
-```
-
-`yerd exec` is right here: it matches how the site actually runs. But it is deliberately not the same as "inherits the default". To move a linked site too, pin it explicitly with `yerd use my-app 8.5`. `yerd sites` shows what each site currently resolves to.
-:::
 
 Two deliberate failure rules:
 

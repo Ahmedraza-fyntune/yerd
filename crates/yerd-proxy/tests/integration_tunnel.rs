@@ -26,7 +26,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};
 
-use yerd_core::{PhpVersion, ResponseHeader, RouterConfig, Site, SiteRouter, Tld};
+use yerd_core::{
+    PhpVersion, ResponseHeader, RouterConfig, Site, SiteRouter, Tld, WebTool, WebToolBackend,
+    WebToolKind,
+};
 use yerd_proxy::{
     Backend, BackendResolver, ProxyClientTls, ProxyError, ProxyServer, SharedTunnelRoutes,
     TunnelBinding, TunnelRoute,
@@ -46,6 +49,7 @@ fn test_client_tls() -> Arc<ProxyClientTls> {
 struct TestResolver {
     backend: Backend,
     wordpress: bool,
+    app_port: Option<u16>,
 }
 
 #[async_trait]
@@ -60,6 +64,10 @@ impl BackendResolver for TestResolver {
 
     async fn is_wordpress(&self, _site: &Site) -> bool {
         self.wordpress
+    }
+
+    async fn app_port(&self, _site: &Site) -> Option<u16> {
+        self.app_port
     }
 }
 
@@ -165,6 +173,8 @@ struct Setup {
     wordpress: bool,
     prepend: Option<PathBuf>,
     headers: Vec<ResponseHeader>,
+    app_port: Option<u16>,
+    web_tools: Vec<WebTool>,
 }
 
 impl Setup {
@@ -182,6 +192,8 @@ impl Setup {
             wordpress: false,
             prepend: Some(PathBuf::from(PREPEND)),
             headers: Vec::new(),
+            app_port: None,
+            web_tools: Vec::new(),
         }
     }
 
@@ -195,11 +207,13 @@ impl Setup {
         let site_name = self.site.name().to_owned();
         router.insert(self.site).unwrap();
         router.set_response_headers(&site_name, self.headers);
+        router.set_web_tools(self.web_tools);
         let router = Arc::new(tokio::sync::RwLock::new(router));
         let route_map: SharedTunnelRoutes = Arc::new(tokio::sync::RwLock::new(self.routes));
         let resolver = Arc::new(TestResolver {
             backend: Backend::PhpFpmTcp { addr: fcgi_addr },
             wordpress: self.wordpress,
+            app_port: self.app_port,
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -341,6 +355,34 @@ async fn mapped_host_whose_site_is_missing_is_404() {
     let reply = get(h.addr, "gone.example.com", "/", None).await;
 
     assert_eq!(reply.status, 404);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_share_route_naming_a_web_tool_is_404() {
+    let mut setup = Setup::new(site("app", PathBuf::from("/srv/www/app")));
+    setup.web_tools = vec![WebTool::new(
+        WebToolKind::Adminer,
+        WebToolKind::Adminer.default_domain(),
+        WebToolBackend::Php {
+            entry: PathBuf::from("/data/web-tools/adminer/index.php"),
+            php: PhpVersion::new(8, 4),
+        },
+    )];
+    setup.routes.insert(
+        "adminer.example.com".to_owned(),
+        TunnelRoute {
+            site: "adminer".to_owned(),
+            password: None,
+        },
+    );
+    let h = setup.start().await;
+
+    for host in ["adminer.example.com", "adminer.test"] {
+        let reply = get(h.addr, host, "/", None).await;
+        assert_eq!(reply.status, 404, "{host}");
+    }
+    assert!(h.captured.lock().await.is_empty());
     h.stop().await;
 }
 
@@ -595,5 +637,221 @@ async fn static_file_under_the_served_root_is_served() {
     assert_eq!(reply.status, 200);
     assert_eq!(reply.body, b"User-agent: *\n");
     assert!(h.captured.lock().await.is_empty());
+    h.stop().await;
+}
+
+/// Issue #340: the share listener runs the same serving chain, so dot-prefixed
+/// paths are refused with `403` there too and never reach PHP-FPM.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dot_paths_are_refused_on_the_tunnel() {
+    let docroot = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(docroot.path().join(".git")).unwrap();
+    std::fs::write(docroot.path().join(".git/config"), b"[core]\n").unwrap();
+    std::fs::write(docroot.path().join(".env"), b"APP_KEY=secret\n").unwrap();
+    let h = Setup::new(site("app", docroot.path().to_path_buf()))
+        .start()
+        .await;
+
+    let config = get(h.addr, PUBLIC_HOST, "/.git/config", None).await;
+    let env = get(h.addr, PUBLIC_HOST, "/.env", None).await;
+
+    assert_eq!(config.status, 403);
+    assert_eq!(env.status, 403);
+    assert!(h.captured.lock().await.is_empty());
+    h.stop().await;
+}
+
+type MakeAdmission = Box<dyn Fn() -> yerd_proxy::Admission + Send + Sync>;
+
+/// A resolver whose `admit` answers with whatever `make` builds, recording
+/// every request it sees.
+struct AdmitResolver {
+    make: MakeAdmission,
+    seen: std::sync::Mutex<Vec<yerd_proxy::AdmitRequest>>,
+}
+
+#[async_trait]
+impl BackendResolver for AdmitResolver {
+    async fn backend_for(&self, _site: &Site) -> Result<Backend, ProxyError> {
+        Ok(Backend::PhpFpmTcp {
+            addr: "127.0.0.1:1".parse().unwrap(),
+        })
+    }
+
+    async fn admit(
+        &self,
+        _site: &Site,
+        request: yerd_proxy::AdmitRequest,
+    ) -> yerd_proxy::Admission {
+        self.seen.lock().unwrap().push(request);
+        (self.make)()
+    }
+
+    async fn gate_log(&self, _site: &Site) -> Option<Vec<String>> {
+        Some(vec!["SQLSTATE secret-dsn".to_owned()])
+    }
+}
+
+async fn start_gated_tunnel(
+    site: Site,
+    resolver: Arc<AdmitResolver>,
+) -> (SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+    let mut router = SiteRouter::new(RouterConfig::with_tld(Tld::new("test").unwrap()));
+    let site_name = site.name().to_owned();
+    router.insert(site).unwrap();
+    let router = Arc::new(tokio::sync::RwLock::new(router));
+    let route_map: SharedTunnelRoutes = Arc::new(tokio::sync::RwLock::new(HashMap::from([(
+        PUBLIC_HOST.to_owned(),
+        TunnelRoute {
+            site: site_name,
+            password: None,
+        },
+    )])));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let binding = TunnelBinding {
+        listener,
+        routes: route_map,
+        public_url_prepend: None,
+    };
+    let (tx, rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let _ = ProxyServer::serve_tunnel(
+            binding,
+            router,
+            resolver,
+            Arc::new(AtomicBool::new(true)),
+            test_client_tls(),
+            async move {
+                let _ = rx.await;
+            },
+        )
+        .await;
+    });
+    (addr, tx, task)
+}
+
+/// Tunnelled requests reach the gate as `RequestOrigin::Tunnel`, and a failed
+/// warm-up answers them with a generic `503` that carries neither the process
+/// name nor any log line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tunnel_gate_uses_tunnel_origin_and_hides_failure_details() {
+    let root = tempfile::tempdir().unwrap();
+    let resolver = Arc::new(AdmitResolver {
+        make: Box::new(|| yerd_proxy::Admission::Failed {
+            process: "horizon-worker".to_owned(),
+            message: "exited with 1".to_owned(),
+            log_tail: vec!["SQLSTATE secret-dsn".to_owned()],
+            retry_after: std::time::Duration::from_secs(10),
+        }),
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let (addr, tx, task) =
+        start_gated_tunnel(site("app", root.path().to_path_buf()), resolver.clone()).await;
+
+    let reply = get(addr, PUBLIC_HOST, "/", None).await;
+    assert_eq!(reply.status, 503);
+    assert_eq!(reply.headers["cache-control"], "no-store");
+    assert_eq!(reply.headers["retry-after"], "10");
+    let body = String::from_utf8_lossy(&reply.body);
+    for secret in ["horizon-worker", "SQLSTATE", "secret-dsn", "exited with 1"] {
+        assert!(!body.contains(secret), "{body}");
+    }
+    let seen = resolver.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].origin,
+        yerd_core::site_process::RequestOrigin::Tunnel
+    );
+
+    let _ = tx.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+}
+
+/// Tunnel requests never get the process output: the output-fetch header is
+/// ignored, so the request goes through the gate like any other, and the
+/// loading page has no output panel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tunnel_never_serves_process_output() {
+    let root = tempfile::tempdir().unwrap();
+    let resolver = Arc::new(AdmitResolver {
+        make: Box::new(|| yerd_proxy::Admission::WarmingUp {
+            retry_after: std::time::Duration::from_secs(2),
+        }),
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let (addr, tx, task) =
+        start_gated_tunnel(site("app", root.path().to_path_buf()), resolver.clone()).await;
+
+    for (accept, log) in [("*/*", true), ("text/html", true), ("text/html", false)] {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(TokioIo::new(stream))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut builder = Request::builder()
+            .method("GET")
+            .uri("/")
+            .header("Host", PUBLIC_HOST)
+            .header("Accept", accept);
+        if log {
+            builder = builder.header("X-Yerd-Gate-Log", "1");
+        }
+        let resp = sender
+            .send_request(builder.body(Empty::<Bytes>::new()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 503);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&body);
+        assert!(!body.contains("secret-dsn"), "{body}");
+        assert!(!body.contains("id=\"output\""), "{body}");
+    }
+    assert_eq!(resolver.seen.lock().unwrap().len(), 3);
+
+    let _ = tx.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+}
+
+/// A shared app site (Laravel Rust) is forwarded to its loopback port through
+/// the tunnel's shared dispatch, with the public host kept and HTTPS reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_site_is_forwarded_to_its_port_over_the_tunnel() {
+    let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = app.local_addr().unwrap().port();
+    let head: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let seen = head.clone();
+    tokio::spawn(async move {
+        let Ok((mut stream, _)) = app.accept().await else {
+            return;
+        };
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        *seen.lock().await = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\napp";
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    });
+    let mut setup = Setup::new(site("app", PathBuf::from("/srv/www/app")));
+    setup.app_port = Some(port);
+    let h = setup.start().await;
+
+    let reply = get(h.addr, PUBLIC_HOST, "/hello", None).await;
+
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body, b"app");
+    let head = head.lock().await.clone();
+    assert!(head.contains("\r\nhost: app.example.com\r\n"), "{head}");
+    assert!(head.contains("\r\nx-forwarded-proto: https\r\n"), "{head}");
+    assert!(h.captured.lock().await.is_empty(), "PHP is never reached");
     h.stop().await;
 }

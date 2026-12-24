@@ -10,17 +10,21 @@ import {
   Pencil,
   Star,
 } from "lucide-vue-next";
-import { computed, nextTick, ref } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
+import { useI18n } from "vue-i18n";
 
+import PhpVersionMenu from "@/components/sites/PhpVersionMenu.vue";
 import Button from "@/components/ui/Button.vue";
 import Spinner from "@/components/ui/Spinner.vue";
-import type { SiteEntry } from "@/ipc/types";
+import type { MigrationTool, SiteEntry } from "@/ipc/types";
+import { toolsLabel } from "@/lib/migration";
 import { formatChord } from "@/lib/shortcuts/format";
 import { isMac } from "@/lib/shortcuts/platform";
 import {
   aliasCount,
   frameworkLabel,
   frameworkRecognised,
+  isAppSite,
   type SiteSection,
   tildify,
   visibleRows,
@@ -38,6 +42,9 @@ import { cn } from "@/lib/utils";
  * copies the URL (only when no text is selected). In the table, Space or → opens
  * the selected site's drawer. The shortcuts act only on a selection the user can
  * see: a site hidden by a filter, a collapsed section or the overflow is ignored.
+ * A visible selection that an update pushes behind its section's overflow, such
+ * as a star toggle re-sorting it, expands that section so it stays visible.
+ * A site another tool has settings for shows a small Import tag.
  */
 const props = defineProps<{
   sections: SiteSection[];
@@ -45,6 +52,8 @@ const props = defineProps<{
   selected: string | null;
   tld: string;
   defaultPhp: string;
+  /** Installed PHP versions, offered by each row's PHP pill. */
+  phpVersions: string[];
   home: string | null;
   /** Each site's effective Node version, by site name (table only). */
   nodeVersions: Record<string, string>;
@@ -53,6 +62,8 @@ const props = defineProps<{
   /** The busy token of an in-flight group operation (`group:<name>`), if any. */
   groupBusy: string | null;
   groupOrder: string[];
+  /** The tools with settings for each site that has no `.yerd.toml`, by site name. */
+  importable?: Record<string, MigrationTool[]>;
 }>();
 
 const emit = defineEmits<{
@@ -67,7 +78,14 @@ const emit = defineEmits<{
   revealDir: [dir: string];
   unparkDir: [dir: string];
   toggleFavourite: [name: string];
+  changePhp: [name: string, version: string];
 }>();
+
+const { t } = useI18n();
+
+function importTools(name: string): MigrationTool[] {
+  return props.importable?.[name] ?? [];
+}
 
 const { isCollapsed, toggle } = useSitesGroupState();
 const expandedOverflow = ref<Set<string>>(new Set());
@@ -94,6 +112,21 @@ const flatRows = computed<SiteEntry[]>(() =>
   props.sections.flatMap((sec) => (expanded(sec) ? rowsOf(sec).rows : [])),
 );
 
+/**
+ * Expands the selected site's section when an update moves the selection from
+ * the visible rows to behind that section's overflow. A selection that was
+ * already hidden is left alone.
+ */
+watch(flatRows, (now, before) => {
+  const name = props.selected;
+  if (name === null || !before.some((r) => r.name === name)) return;
+  if (now.some((r) => r.name === name)) return;
+  const sec = props.sections.find(
+    (s) => expanded(s) && s.sites.some((r) => r.name === name),
+  );
+  if (sec && !rowsOf(sec).rows.some((r) => r.name === name)) showAll(sec);
+});
+
 /** The selected site when it is one of the visible rows, else null. */
 const visibleSelected = computed(() =>
   props.selected !== null && flatRows.value.some((r) => r.name === props.selected)
@@ -116,7 +149,7 @@ function pathLine(site: SiteEntry): string {
 
 function aliasLabel(site: SiteEntry): string {
   const n = aliasCount(site);
-  return n === 1 ? "+1 alias" : `+${n} aliases`;
+  return t("sites.list.aliases", { count: n }, n);
 }
 
 function select(name: string): void {
@@ -182,14 +215,23 @@ function onKeydown(event: KeyboardEvent): void {
 
 const mac = isMac();
 const hints = computed(() => [
-  { keys: "↑↓", label: "navigate" },
-  { keys: "Return", label: "open in browser" },
-  ...(props.layout === "table" ? [{ keys: "Space", label: "details" }] : []),
-  { keys: formatChord({ mod: true, key: "e" }, mac), label: "editor" },
-  { keys: formatChord({ mod: true, key: "t" }, mac), label: "terminal" },
+  { keys: "↑↓", label: t("sites.list.hintNavigate") },
+  { keys: t("sites.list.keyReturn"), label: t("sites.list.hintOpen") },
+  ...(props.layout === "table"
+    ? [{ keys: t("sites.list.keySpace"), label: t("sites.list.hintDetails") }]
+    : []),
+  { keys: formatChord({ mod: true, key: "e" }, mac), label: t("sites.list.hintEditor") },
+  { keys: formatChord({ mod: true, key: "t" }, mac), label: t("sites.list.hintTerminal") },
 ]);
 
 const TABLE_COLS = "grid grid-cols-[minmax(0,1fr)_64px_64px_120px_88px_20px] items-center gap-x-3";
+
+function phpPillClass(site: SiteEntry): string {
+  return cn(
+    "flex h-5 w-9 items-center justify-center rounded bg-muted font-mono text-[11px] font-medium",
+    props.defaultPhp && site.php !== props.defaultPhp ? "text-warning" : "text-muted-foreground",
+  );
+}
 
 function groupIndex(name: string): number {
   return props.groupOrder.indexOf(name);
@@ -203,7 +245,7 @@ function groupIndex(name: string): number {
       class="group/list min-h-0 flex-1 overflow-y-auto pb-3 pr-4 focus:outline-none"
       tabindex="0"
       role="listbox"
-      aria-label="Sites"
+      :aria-label="$t('nav.sites')"
       :aria-activedescendant="visibleSelected ? rowId(visibleSelected) : undefined"
       data-testid="sites-list"
       @keydown="onKeydown"
@@ -213,7 +255,8 @@ function groupIndex(name: string): number {
         :class="cn(TABLE_COLS, 'px-2 pb-1 pt-3 text-[11px] font-medium uppercase tracking-[0.6px] text-faint')"
         aria-hidden="true"
       >
-        <span>Site</span><span>PHP</span><span>Node</span><span>Framework</span><span>TLS</span><span />
+        <span>{{ $t("sites.list.colSite") }}</span><span>PHP</span><span>Node</span>
+        <span>{{ $t("sites.list.colFramework") }}</span><span>TLS</span><span />
       </div>
 
       <section
@@ -258,8 +301,8 @@ function groupIndex(name: string): number {
                 variant="ghost"
                 size="icon-sm"
                 :disabled="groupIndex(sec.groupName) === 0"
-                :aria-label="`Move ${sec.groupName} up`"
-                title="Move up"
+                :aria-label="$t('sites.list.moveUpLabel', { group: sec.groupName })"
+                :title="$t('sites.list.moveUp')"
                 @click="emit('moveGroup', sec.groupName, -1)"
               >
                 <ArrowUp class="size-3.5" />
@@ -268,8 +311,8 @@ function groupIndex(name: string): number {
                 variant="ghost"
                 size="icon-sm"
                 :disabled="groupIndex(sec.groupName) === groupOrder.length - 1"
-                :aria-label="`Move ${sec.groupName} down`"
-                title="Move down"
+                :aria-label="$t('sites.list.moveDownLabel', { group: sec.groupName })"
+                :title="$t('sites.list.moveDown')"
                 @click="emit('moveGroup', sec.groupName, 1)"
               >
                 <ArrowDown class="size-3.5" />
@@ -277,8 +320,8 @@ function groupIndex(name: string): number {
               <Button
                 variant="ghost"
                 size="icon-sm"
-                :aria-label="`Edit ${sec.groupName}`"
-                title="Edit group"
+                :aria-label="$t('sites.list.editLabel', { group: sec.groupName })"
+                :title="$t('sites.view.editGroup')"
                 @click="emit('editGroup', sec.groupName)"
               >
                 <Pencil class="size-3.5" />
@@ -292,8 +335,8 @@ function groupIndex(name: string): number {
             <Button
               variant="ghost"
               size="icon-sm"
-              :aria-label="`Reveal ${sec.dir}`"
-              title="Reveal folder"
+              :aria-label="$t('sites.list.revealLabel', { dir: sec.dir })"
+              :title="$t('sites.list.reveal')"
               @click="emit('revealDir', sec.dir)"
             >
               <FolderOpen class="size-3.5" />
@@ -301,8 +344,8 @@ function groupIndex(name: string): number {
             <Button
               variant="ghost"
               size="icon-sm"
-              :aria-label="`Unpark ${sec.dir}`"
-              title="Unpark folder…"
+              :aria-label="$t('sites.list.unparkLabel', { dir: sec.dir })"
+              :title="$t('sites.list.unpark')"
               @click="emit('unparkDir', sec.dir)"
             >
               <FolderMinus class="size-3.5" />
@@ -315,7 +358,7 @@ function groupIndex(name: string): number {
             v-if="!sec.sites.length"
             class="px-7 py-2 text-xs text-faint"
           >
-            {{ sec.kind === "group" ? "No sites in this group yet." : "No projects in this folder yet." }}
+            {{ sec.kind === "group" ? $t("sites.list.emptyGroup") : $t("sites.list.emptyFolder") }}
           </p>
 
           <template v-for="s in rowsOf(sec).rows" :key="s.name">
@@ -345,8 +388,8 @@ function groupIndex(name: string): number {
                   )
                 "
                 :aria-pressed="s.favourite === true"
-                :aria-label="s.favourite ? `Unstar ${s.name}` : `Star ${s.name}`"
-                :title="s.favourite ? 'Remove from favourites' : 'Add to favourites'"
+                :aria-label="s.favourite ? $t('sites.list.unstar', { name: s.name }) : $t('sites.list.star', { name: s.name })"
+                :title="s.favourite ? $t('sites.list.removeFavourite') : $t('sites.list.addFavourite')"
                 data-testid="row-star"
                 @click.stop="emit('toggleFavourite', s.name)"
               >
@@ -358,27 +401,36 @@ function groupIndex(name: string): number {
                 </p>
                 <p class="truncate text-[11px] leading-tight text-faint">
                   <span v-if="s.apex_shadowed_by" class="text-warning">
-                    served by {{ s.apex_shadowed_by }} ·
+                    {{ $t("sites.list.servedBy", { site: s.apex_shadowed_by }) }} ·
                   </span>
                   {{ pathLine(s) }}
                 </p>
               </div>
+<span
+                v-if="importTools(s.name).length"
+                class="shrink-0 rounded border border-brand/40 px-1.5 text-[10px] font-medium leading-4 text-brand"
+                :title="$t('sites.migration.indicatorTitle', { tools: toolsLabel(importTools(s.name)) })"
+                data-testid="row-import"
+              >
+                {{ $t("sites.migration.indicator") }}
+              </span>
               <span v-if="aliasCount(s) > 0" class="shrink-0 font-mono text-[11px] text-faint">
                 {{ aliasLabel(s) }}
               </span>
               <Lock v-if="s.secure" class="size-3.5 shrink-0 text-success" aria-label="HTTPS" />
               <Spinner v-if="busy(s.name)" class="size-3.5" />
-              <span
-                :class="
-                  cn(
-                    'flex h-5 w-9 shrink-0 items-center justify-center rounded bg-muted font-mono text-[11px] font-medium',
-                    defaultPhp && s.php !== defaultPhp ? 'text-warning' : 'text-muted-foreground',
-                  )
-                "
+              <PhpVersionMenu
+                v-if="!isAppSite(s)"
                 data-testid="row-php"
-              >
-                {{ s.php }}
-              </span>
+                :site="s.name"
+                :php="s.php"
+                :versions="phpVersions"
+                :default-php="defaultPhp"
+                :disabled="busy(s.name)"
+                in-list
+                :class="cn(phpPillClass(s), 'shrink-0')"
+                @select="(v) => emit('changePhp', s.name, v)"
+              />
             </div>
 
             <div
@@ -407,8 +459,8 @@ function groupIndex(name: string): number {
                     )
                   "
                   :aria-pressed="s.favourite === true"
-                  :aria-label="s.favourite ? `Unstar ${s.name}` : `Star ${s.name}`"
-                  :title="s.favourite ? 'Remove from favourites' : 'Add to favourites'"
+                  :aria-label="s.favourite ? $t('sites.list.unstar', { name: s.name }) : $t('sites.list.star', { name: s.name })"
+                  :title="s.favourite ? $t('sites.list.removeFavourite') : $t('sites.list.addFavourite')"
                   data-testid="row-star"
                   @click.stop="emit('toggleFavourite', s.name)"
                 >
@@ -420,24 +472,33 @@ function groupIndex(name: string): number {
                   </p>
                   <p class="truncate text-[11px] leading-tight text-faint">
                     <span v-if="s.apex_shadowed_by" class="text-warning">
-                      served by {{ s.apex_shadowed_by }} ·
+                      {{ $t("sites.list.servedBy", { site: s.apex_shadowed_by }) }} ·
                     </span>
                     {{ tildify(s.document_root, home) }}<template v-if="aliasCount(s) > 0"> · {{ aliasLabel(s) }}</template>
                   </p>
                 </div>
+  <span
+                  v-if="importTools(s.name).length"
+                  class="shrink-0 rounded border border-brand/40 px-1.5 text-[10px] font-medium leading-4 text-brand"
+                  :title="$t('sites.migration.indicatorTitle', { tools: toolsLabel(importTools(s.name)) })"
+                  data-testid="row-import"
+                >
+                  {{ $t("sites.migration.indicator") }}
+                </span>
               </div>
               <span class="flex items-center gap-1.5">
-                <span
-                  :class="
-                    cn(
-                      'flex h-5 w-9 items-center justify-center rounded bg-muted font-mono text-[11px] font-medium',
-                      defaultPhp && s.php !== defaultPhp ? 'text-warning' : 'text-muted-foreground',
-                    )
-                  "
+                <PhpVersionMenu
+                  v-if="!isAppSite(s)"
                   data-testid="row-php"
-                >
-                  {{ s.php }}
-                </span>
+                  :site="s.name"
+                  :php="s.php"
+                  :versions="phpVersions"
+                  :default-php="defaultPhp"
+                  :disabled="busy(s.name)"
+                  in-list
+                  :class="phpPillClass(s)"
+                  @select="(v) => emit('changePhp', s.name, v)"
+                />
                 <Spinner v-if="busy(s.name)" class="size-3.5" />
               </span>
               <span class="font-mono text-xs text-muted-foreground" data-testid="row-node">
@@ -457,7 +518,7 @@ function groupIndex(name: string): number {
                 type="button"
                 tabindex="-1"
                 class="text-faint hover:text-foreground"
-                :aria-label="`Open details for ${s.name}`"
+                :aria-label="$t('sites.list.openDetails', { site: s.name })"
                 @click.stop="select(s.name)"
               >
                 <ChevronRight class="size-4" />
@@ -472,7 +533,7 @@ function groupIndex(name: string): number {
             class="px-2 py-1.5 text-xs text-faint hover:text-foreground"
             @click="showAll(sec)"
           >
-            + {{ rowsOf(sec).hidden }} more in {{ sectionLabel(sec) }}
+            {{ $t("sites.list.moreIn", { count: rowsOf(sec).hidden, section: sectionLabel(sec) }) }}
           </button>
         </template>
       </section>

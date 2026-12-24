@@ -7,15 +7,18 @@
 //! `yerd_config::ProjectFile` rules before the file is sent.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::Duration;
 
+use tokio::sync::mpsc::UnboundedReceiver;
+
 use yerd_config::{ProjectFile, ANY_SERVICE_VERSION, PROJECT_FILE_NAME};
 use yerd_core::{Domain, PhpVersion};
-use yerd_ipc::{JobState, Request, Response};
+use yerd_ipc::{JobState, MigrationNote, MigrationTool, Request, Response, SiteProcessSpec};
 
 use crate::transport;
 
@@ -71,15 +74,27 @@ impl Prompter for StdPrompter {
     }
 
     fn confirm(&mut self, label: &str, default: bool) -> io::Result<bool> {
-        let hint = if default { "Y/n" } else { "y/N" };
+        let hint = if default {
+            crate::t!("cli-prompt-hint-default-yes")
+        } else {
+            crate::t!("cli-prompt-hint-default-no")
+        };
+        let lang = crate::i18n::lang();
         loop {
             let answer = Self::read_answer(&format!("{label} [{hint}]: "))?;
-            match answer.to_ascii_lowercase().as_str() {
-                "" => return Ok(default),
-                "y" | "yes" => return Ok(true),
-                "n" | "no" => return Ok(false),
-                _ => self.say("  please answer y or n")?,
+            if answer.is_empty() {
+                return Ok(default);
             }
+            if crate::i18n::is_affirmative(lang, &answer) {
+                return Ok(true);
+            }
+            if crate::i18n::is_negative(lang, &answer) {
+                return Ok(false);
+            }
+            self.say(&format!(
+                "  {}",
+                crate::t!("cli-commands-init-answer-yes-or-no")
+            ))?;
         }
     }
 
@@ -98,34 +113,57 @@ pub async fn run(json: bool) -> ExitCode {
             return fail(
                 json,
                 &[],
-                &format!("cannot resolve the current directory: {e}"),
+                &crate::t!("cli-commands-init-no-cwd", error = e.to_string()),
                 2,
             )
         }
     };
     let reply = transport::exchange(&Request::ProjectConfigDraft { path: cwd.clone() }).await;
-    let (file, exists, contents) = match draft_reply(reply) {
-        Ok(draft) => draft,
+    let info = match draft_reply(reply) {
+        Ok(info) => info,
         Err((message, code)) => return fail(json, &[], &message, code),
     };
-    if exists {
+    if info.exists {
+        let interactive = !json && io::stdin().is_terminal();
+        let trust_processes = match confirm_processes(&mut StdPrompter, &info, interactive) {
+            Ok(trust) => trust,
+            Err(e) => {
+                eprintln!(
+                    "\nyerd: {}",
+                    crate::t!("cli-commands-init-aborted", error = e.to_string())
+                );
+                return ExitCode::from(1);
+            }
+        };
         if !json {
-            println!("Applying {}", file.display());
+            println!(
+                "{}",
+                crate::t!(
+                    "cli-commands-init-applying",
+                    file = info.file.display().to_string()
+                )
+            );
         }
         return follow(
             Request::ApplyProjectConfig {
                 path: cwd,
                 contents: None,
+                trust_processes,
             },
             json,
+            "apply",
         )
         .await;
     }
+    if let Some(code) = offer_detected_import(&cwd, json).await {
+        return code;
+    }
+    let contents = info.contents;
     if json || !io::stdin().is_terminal() {
         return fail(
             json,
             &[],
-            &format!("no {PROJECT_FILE_NAME} here - run `yerd init` in a terminal to create one"),
+            &crate::t!("cli-commands-init-no-file", file = PROJECT_FILE_NAME),
             2,
         );
     }
@@ -139,40 +177,347 @@ pub async fn run(json: bool) -> ExitCode {
     let note = node_pin_note(&cwd);
     let tld = daemon_tld().await;
     match wizard(&mut StdPrompter, draft, note.as_deref(), tld.as_deref()) {
-        Ok(Some(request)) => follow(request.into_request(cwd), json).await,
+        Ok(Some(request)) => follow(request.into_request(cwd), json, "apply").await,
         Ok(None) => {
-            println!("Nothing written.");
+            println!("{}", crate::t!("cli-commands-init-nothing-written"));
             ExitCode::from(1)
         }
         Err(e) => {
-            eprintln!("\nyerd: aborted ({e})");
+            eprintln!(
+                "\nyerd: {}",
+                crate::t!("cli-commands-init-aborted", error = e.to_string())
+            );
             ExitCode::from(1)
         }
     }
 }
 
-/// The draft's `(file, exists, contents)`, or the failure message and exit
-/// code for a draft request that failed: `1` for a daemon error reply, `69`
-/// daemon down, `74` an unexpected reply or other transport error.
+/// When another tool has settings for `cwd`, offer to import them: `Some`
+/// with the exit code when the import ran or cannot be offered (no terminal or
+/// `--json`), `None` to continue with the wizard.
+async fn offer_detected_import(cwd: &Path, json: bool) -> Option<ExitCode> {
+    let found = preview_reply(
+        transport::exchange(&Request::MigrationPreview {
+            path: cwd.to_path_buf(),
+            tool: None,
+        })
+        .await,
+    )
+    .filter(|preview| !preview.detected.is_empty())?;
+    if json || !io::stdin().is_terminal() {
+        let message = crate::t!(
+            "cli-commands-init-no-file-detected",
+            file = PROJECT_FILE_NAME,
+            tools = crate::migrate_cmd::tools_list(&found.detected)
+        );
+        return Some(fail(json, &[], &message, 2));
+    }
+    import_flow(cwd, found).await
+}
+
+/// The parts of a `MigrationPreview` reply `yerd init` acts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportPreview {
+    /// The `.yerd.toml` path.
+    pub file: PathBuf,
+    /// Every tool with settings for the folder.
+    pub detected: Vec<MigrationTool>,
+    /// The tool translated, when one was chosen.
+    pub tool: Option<MigrationTool>,
+    /// The `.yerd.toml` text the settings translate to.
+    pub contents: Option<String>,
+    /// Settings that are not imported.
+    pub unmapped: Vec<MigrationNote>,
+    /// The translated processes, their digest and whether the site trusts them.
+    pub processes: yerd_ipc::ProjectProcesses,
+}
+
+/// The preview in a `MigrationPreview` reply; `None` for any other reply or a
+/// failed request (an older daemon without the request, say), so `yerd init`
+/// falls back to its usual flow.
+#[must_use]
+pub fn preview_reply(reply: Result<Response, crate::ClientError>) -> Option<ImportPreview> {
+    let Ok(Response::MigrationPreview {
+        file,
+        project_file_exists: false,
+        detected,
+        tool,
+        translation,
+        ..
+    }) = reply
+    else {
+        return None;
+    };
+    let yerd_ipc::MigrationTranslation {
+        contents,
+        unmapped,
+        project_processes,
+    } = *translation;
+    Some(ImportPreview {
+        file,
+        detected,
+        tool,
+        contents,
+        unmapped,
+        processes: project_processes,
+    })
+}
+
+/// Ask which detected tool to import from, by number.
+///
+/// # Errors
+/// The prompter's I/O error, including `UnexpectedEof` when input ends.
+pub fn pick_tool(p: &mut dyn Prompter, detected: &[MigrationTool]) -> io::Result<MigrationTool> {
+    p.say(&crate::t!(
+        "cli-commands-init-import-found",
+        tools = crate::migrate_cmd::tools_list(detected)
+    ))?;
+    for (n, tool) in detected.iter().enumerate() {
+        p.say(&format!(
+            "  {}) {}",
+            n + 1,
+            crate::migrate_cmd::tool_name(*tool)
+        ))?;
+    }
+    loop {
+        let answer = p.ask(&crate::t!("cli-commands-init-import-pick"), "1")?;
+        let answer = if answer.is_empty() { "1" } else { &answer };
+        let chosen = answer
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|n| detected.get(n));
+        if let Some(tool) = chosen {
+            return Ok(*tool);
+        }
+        p.say(&format!(
+            "  {}",
+            crate::t!(
+                "cli-commands-init-import-pick-invalid",
+                count = detected.len()
+            )
+        ))?;
+    }
+}
+
+/// Show the translated `.yerd.toml` and what is not imported, and ask
+/// whether to import it. `Ok(None)` when there is nothing to import or the
+/// user declines (the wizard runs instead); otherwise the contents and the
+/// process digest the user confirmed.
+///
+/// # Errors
+/// The prompter's I/O error, including `UnexpectedEof` when input ends.
+pub fn offer_import(
+    p: &mut dyn Prompter,
+    preview: &ImportPreview,
+) -> io::Result<Option<(String, Option<String>)>> {
+    let Some(tool) = preview.tool else {
+        return Ok(None);
+    };
+    if preview.contents.is_none() && preview.unmapped.is_empty() {
+        return Ok(None);
+    }
+    p.say(&crate::t!(
+        "cli-commands-init-import-found",
+        tools = crate::migrate_cmd::tool_name(tool)
+    ))?;
+    if let Some(contents) = &preview.contents {
+        p.say("")?;
+        p.say(&crate::t!(
+            "cli-commands-init-import-preview",
+            file = PROJECT_FILE_NAME
+        ))?;
+        p.say(contents.trim_end())?;
+    }
+    if !preview.unmapped.is_empty() {
+        p.say("")?;
+        p.say(&crate::t!("cli-commands-migrate-notes-heading"))?;
+        for note in &preview.unmapped {
+            p.say(&format!("  {}", crate::migrate_cmd::note_line(note)))?;
+        }
+    }
+    p.say("")?;
+    let Some(contents) = &preview.contents else {
+        return Ok(None);
+    };
+    if !p.confirm(&crate::t!("cli-commands-init-import-confirm"), true)? {
+        return Ok(None);
+    }
+    let info = DraftInfo {
+        file: preview.file.clone(),
+        exists: false,
+        contents: contents.clone(),
+        processes: preview.processes.processes.clone(),
+        processes_digest: preview.processes.processes_digest.clone(),
+        processes_trusted: preview.processes.processes_trusted,
+    };
+    let trust = confirm_processes(p, &info, true)?;
+    Ok(Some((contents.clone(), trust)))
+}
+
+/// The preview for a tool the user picked. Unlike the first, optional
+/// discovery request, a failure is reported: the message and exit code, `1`
+/// for a daemon error reply, else the transport's code.
 ///
 /// # Errors
 /// The message and exit code to report.
-pub fn draft_reply(
+pub fn picked_preview_reply(
     reply: Result<Response, crate::ClientError>,
-) -> Result<(PathBuf, bool, String), (String, u8)> {
+) -> Result<Option<ImportPreview>, (String, u8)> {
+    match reply {
+        Ok(Response::Error { message, .. }) => Err((message, 1)),
+        Err(e) => Err((e.user_message(), transport_code(&e))),
+        ok => Ok(preview_reply(ok)),
+    }
+}
+
+/// The interactive import: pick a tool when several match, show the preview
+/// and apply it. `None` falls through to the wizard.
+async fn import_flow(cwd: &Path, found: ImportPreview) -> Option<ExitCode> {
+    let mut p = StdPrompter;
+    let preview = if found.tool.is_none() {
+        let tool = match pick_tool(&mut p, &found.detected) {
+            Ok(tool) => tool,
+            Err(e) => return Some(aborted(&e)),
+        };
+        let req = Request::MigrationPreview {
+            path: cwd.to_path_buf(),
+            tool: Some(tool),
+        };
+        match picked_preview_reply(transport::exchange(&req).await) {
+            Ok(preview) => preview?,
+            Err((message, code)) => return Some(fail(false, &[], &message, code)),
+        }
+    } else {
+        found
+    };
+    match offer_import(&mut p, &preview) {
+        Ok(Some((contents, trust_processes))) => {
+            let req = Request::ApplyProjectConfig {
+                path: cwd.to_path_buf(),
+                contents: Some(contents),
+                trust_processes,
+            };
+            Some(follow(req, false, "apply").await)
+        }
+        Ok(None) => None,
+        Err(e) => Some(aborted(&e)),
+    }
+}
+
+fn aborted(e: &io::Error) -> ExitCode {
+    eprintln!(
+        "\nyerd: {}",
+        crate::t!("cli-commands-init-aborted", error = e.to_string())
+    );
+    ExitCode::from(1)
+}
+
+/// The parts of a `ProjectConfigDraft` reply `yerd init` acts on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftInfo {
+    /// The `.yerd.toml` path.
+    pub file: PathBuf,
+    /// Whether the file exists on disk.
+    pub exists: bool,
+    /// The file's TOML text, or a rendered draft.
+    pub contents: String,
+    /// The file's `[[processes]]` definitions, in declaration order.
+    pub processes: Vec<SiteProcessSpec>,
+    /// The digest to echo once the user confirms the processes.
+    pub processes_digest: Option<String>,
+    /// Whether the site already trusts exactly these processes.
+    pub processes_trusted: bool,
+}
+
+/// The draft's [`DraftInfo`], or the failure message and exit code for a
+/// draft request that failed: `1` for a daemon error reply, `69` daemon down,
+/// `74` an unexpected reply or other transport error.
+///
+/// # Errors
+/// The message and exit code to report.
+pub fn draft_reply(reply: Result<Response, crate::ClientError>) -> Result<DraftInfo, (String, u8)> {
     match reply {
         Ok(Response::ProjectConfig {
             file,
             exists,
             contents,
+            project_processes,
             ..
-        }) => Ok((file, exists, contents)),
+        }) => {
+            let yerd_ipc::ProjectProcesses {
+                processes,
+                processes_digest,
+                processes_trusted,
+            } = *project_processes;
+            Ok(DraftInfo {
+                file,
+                exists,
+                contents,
+                processes,
+                processes_digest,
+                processes_trusted,
+            })
+        }
         Ok(Response::Error { message, .. }) => Err((message, 1)),
         Ok(_) => Err((
-            format!("unexpected response reading {PROJECT_FILE_NAME}"),
+            crate::t!(
+                "cli-commands-init-unexpected-reading",
+                file = PROJECT_FILE_NAME
+            ),
             74,
         )),
-        Err(e) => Err((e.to_string(), transport_code(&e))),
+        Err(e) => Err((e.user_message(), transport_code(&e))),
+    }
+}
+
+/// Decide whether this apply may import the file's `[[processes]]`, returning
+/// the digest to send as `trust_processes`. When the file declares processes
+/// the site does not already trust and `interactive` is set, every process is
+/// shown in full (name, kind, mode, working directory and the whole command
+/// on its own line, never truncated) before asking. A decline, a
+/// non-interactive run or an already trusted file returns `None`; the daemon
+/// then applies the rest of the file and, unless trusted, warns that the
+/// processes were skipped.
+///
+/// # Errors
+/// The prompter's I/O error, including `UnexpectedEof` when input ends.
+pub fn confirm_processes(
+    p: &mut dyn Prompter,
+    draft: &DraftInfo,
+    interactive: bool,
+) -> io::Result<Option<String>> {
+    if draft.processes.is_empty() || draft.processes_trusted || !interactive {
+        return Ok(None);
+    }
+    let Some(digest) = &draft.processes_digest else {
+        return Ok(None);
+    };
+    p.say(&crate::t!(
+        "cli-commands-init-processes-intro",
+        file = PROJECT_FILE_NAME,
+        count = draft.processes.len()
+    ))?;
+    let site_root = crate::t!("cli-commands-init-site-root");
+    for process in &draft.processes {
+        p.say("")?;
+        p.say(&format!(
+            "  {}",
+            crate::t!(
+                "cli-commands-init-process-line",
+                name = &process.name,
+                kind = process.kind.as_str(),
+                mode = process.mode.as_str(),
+                cwd = process.cwd.as_deref().unwrap_or(&site_root)
+            )
+        ))?;
+        p.say(&format!("    {}", process.command))?;
+    }
+    p.say("")?;
+    if p.confirm(&crate::t!("cli-commands-init-allow-processes"), false)? {
+        Ok(Some(digest.clone()))
+    } else {
+        Ok(None)
     }
 }
 
@@ -185,10 +530,10 @@ async fn daemon_tld() -> Option<String> {
 
 fn node_pin_note(dir: &Path) -> Option<String> {
     let pinned = yerd_platform::node::project_file(dir, Some(dir)).ok()??;
-    Some(format!(
-        "{} pins Node {}; it wins over a node version set here.",
-        pinned.kind.file_name(),
-        pinned.selector
+    Some(crate::t!(
+        "cli-commands-init-node-pin-note",
+        file = pinned.kind.file_name(),
+        selector = pinned.selector
     ))
 }
 
@@ -206,6 +551,7 @@ impl WizardResult {
         Request::ApplyProjectConfig {
             path: dir,
             contents: Some(self.contents),
+            trust_processes: None,
         }
     }
 }
@@ -224,20 +570,36 @@ pub fn wizard(
     tld: Option<&str>,
 ) -> io::Result<Option<WizardResult>> {
     let mut file = draft;
-    let name = ask_until(p, "Site name", file.name.as_deref().unwrap_or(""), |a| {
-        yerd_core::normalize_site_name(a).ok_or_else(|| format!("{a:?} is not a valid site name"))
-    })?;
+    let name = ask_until(
+        p,
+        &crate::t!("cli-commands-init-ask-site-name"),
+        file.name.as_deref().unwrap_or(""),
+        |a| {
+            yerd_core::normalize_site_name(a).ok_or_else(|| {
+                crate::t!(
+                    "cli-commands-init-invalid-site-name",
+                    name = format!("{a:?}")
+                )
+            })
+        },
+    )?;
     file.name = Some(name);
     let php_default = file.php.map(|v| v.to_string()).unwrap_or_default();
-    let php = ask_until(p, "PHP version", &php_default, |a| {
-        PhpVersion::from_str(a).map_err(|e| e.to_string())
-    })?;
+    let php = ask_until(
+        p,
+        &crate::t!("cli-commands-init-ask-php"),
+        &php_default,
+        |a| PhpVersion::from_str(a).map_err(|e| e.to_string()),
+    )?;
     file.php = Some(php);
-    file.secure = Some(p.confirm("Serve over HTTPS?", file.secure.unwrap_or(false))?);
+    file.secure = Some(p.confirm(
+        &crate::t!("cli-commands-init-ask-https"),
+        file.secure.unwrap_or(false),
+    )?);
     if let Some(note) = node_note {
         p.say(note)?;
     }
-    let node_label = format!("Node version (blank = not managed, `{CLEAR_ANSWER}` clears)");
+    let node_label = crate::t!("cli-commands-init-ask-node", clear = CLEAR_ANSWER);
     file.node = ask_until(p, &node_label, file.node.as_deref().unwrap_or(""), |a| {
         optional(a).map_or(Ok(None), |sel| {
             yerd_core::node::validate_selector(sel).map(|()| Some(sel.to_owned()))
@@ -246,7 +608,7 @@ pub fn wizard(
     let services_default = render_services(&file.services);
     file.services = ask_until(
         p,
-        "Services (comma list of engine[@version], e.g. mysql@8.4, redis)",
+        &crate::t!("cli-commands-init-ask-services"),
         &services_default,
         |a| {
             let services = parse_services(a)?;
@@ -260,7 +622,7 @@ pub fn wizard(
     let domains_default = join(file.domains.iter().map(Domain::as_str));
     file.domains = ask_until(
         p,
-        "Extra domains without the TLD (comma list, e.g. admin.acme, *.acme)",
+        &crate::t!("cli-commands-init-ask-domains"),
         &domains_default,
         |a| {
             let mut domains = list(a)
@@ -274,7 +636,7 @@ pub fn wizard(
     let extensions_default = join(file.extensions.iter().map(String::as_str));
     file.extensions = ask_until(
         p,
-        "Required PHP extensions (comma list, e.g. redis, imagick)",
+        &crate::t!("cli-commands-init-ask-extensions"),
         &extensions_default,
         |a| {
             let mut extensions: Vec<String> = list(a).map(str::to_ascii_lowercase).collect();
@@ -294,7 +656,10 @@ pub fn wizard(
     let contents = file.to_toml();
     p.say("")?;
     p.say(&contents)?;
-    if p.confirm(&format!("Write {PROJECT_FILE_NAME} and apply it?"), true)? {
+    if p.confirm(
+        &crate::t!("cli-commands-init-confirm-write", file = PROJECT_FILE_NAME),
+        true,
+    )? {
         Ok(Some(WizardResult { contents }))
     } else {
         Ok(None)
@@ -304,8 +669,10 @@ pub fn wizard(
 fn extra_domain(answer: &str, tld: Option<&str>) -> Result<Domain, String> {
     let domain = Domain::parse_subpart(answer).map_err(|e| e.to_string())?;
     match tld {
-        Some(tld) if yerd_config::ends_with_tld(&domain, tld) => Err(format!(
-            "{answer} already ends in .{tld}; enter it without the TLD"
+        Some(tld) if yerd_config::ends_with_tld(&domain, tld) => Err(crate::t!(
+            "cli-commands-init-domain-has-tld",
+            domain = answer,
+            tld = tld
         )),
         _ => Ok(domain),
     }
@@ -373,13 +740,16 @@ fn parse_services(answer: &str) -> Result<BTreeMap<String, String>, String> {
             .insert(engine.clone(), version.to_owned())
             .is_some()
         {
-            return Err(format!("{engine} is listed twice"));
+            return Err(crate::t!(
+                "cli-commands-init-service-listed-twice",
+                engine = engine
+            ));
         }
     }
     Ok(services)
 }
 
-fn transport_code(e: &crate::ClientError) -> u8 {
+pub(crate) fn transport_code(e: &crate::ClientError) -> u8 {
     if e.is_daemon_down() {
         69
     } else {
@@ -397,7 +767,7 @@ pub fn failure_output(json: bool, collected: &[String], message: &str) -> (Optio
     )
 }
 
-fn fail(json: bool, collected: &[String], message: &str, code: u8) -> ExitCode {
+pub(crate) fn fail(json: bool, collected: &[String], message: &str, code: u8) -> ExitCode {
     let (stdout, stderr) = failure_output(json, collected, message);
     if let Some(line) = stdout {
         println!("{line}");
@@ -406,25 +776,50 @@ fn fail(json: bool, collected: &[String], message: &str, code: u8) -> ExitCode {
     ExitCode::from(code)
 }
 
-/// Start the apply job with `start` and follow it to the end. Human mode
-/// prints each outcome line as it arrives; `--json` prints one object
+/// Start the job with `start` and follow it to the end. Human mode prints each
+/// log line as it arrives; `--json` prints one object
 /// `{ "state", "log", "error" }` once the job ends, or when starting or
-/// polling it fails.
-async fn follow(start: Request, json: bool) -> ExitCode {
+/// polling it fails. `what` names the job in messages (`apply`, `create`).
+///
+/// The first Ctrl-C asks the daemon to cancel the job and keeps following it;
+/// a second exits `130`. Both are honoured while a request to the daemon is in
+/// flight, not only between polls. The handler is installed before the job is
+/// started, so a Ctrl-C while it starts cancels it once its id is known.
+pub(crate) async fn follow(start: Request, json: bool, what: &str) -> ExitCode {
+    let mut interrupts = ctrl_c_presses().await;
     let job_id = match transport::exchange(&start).await {
         Ok(Response::JobStarted { job_id }) => job_id,
-        Ok(Response::Error { message, .. }) => return fail(json, &[], &message, 1),
-        Ok(_) => return fail(json, &[], "unexpected response starting the apply", 74),
-        Err(e) => return fail(json, &[], &e.to_string(), transport_code(&e)),
+        other => {
+            return reply_failure(json, &[], other, || {
+                crate::t!("cli-commands-init-unexpected-starting", what = what)
+            })
+        }
     };
+    follow_job(&job_id, json, what, &mut interrupts).await
+}
+
+async fn follow_job(
+    job_id: &yerd_ipc::JobId,
+    json: bool,
+    what: &str,
+    interrupts: &mut UnboundedReceiver<()>,
+) -> ExitCode {
     let mut cursor = 0u64;
     let mut collected: Vec<String> = Vec::new();
+    let mut last_line: Option<String> = None;
+    let mut cancel_sent = false;
     loop {
         let poll = Request::JobStatus {
             job_id: job_id.clone(),
             cursor,
         };
-        let (state, log, next_cursor, error) = match transport::exchange(&poll).await {
+        let Some(reply) = interruptible(transport::exchange(&poll), interrupts).await else {
+            if !request_cancel(job_id, what, &mut cancel_sent, interrupts).await {
+                return ExitCode::from(130);
+            }
+            continue;
+        };
+        let (state, log, next_cursor, error) = match reply {
             Ok(Response::JobProgress {
                 state,
                 log,
@@ -432,42 +827,187 @@ async fn follow(start: Request, json: bool) -> ExitCode {
                 error,
                 ..
             }) => (state, log, next_cursor, error),
-            Ok(Response::Error { message, .. }) => return fail(json, &collected, &message, 1),
-            Ok(_) => {
-                return fail(
-                    json,
-                    &collected,
-                    "unexpected response polling the apply",
-                    74,
-                )
+            other => {
+                return reply_failure(json, &collected, other, || {
+                    crate::t!("cli-commands-init-unexpected-polling", what = what)
+                })
             }
-            Err(e) => return fail(json, &collected, &e.to_string(), transport_code(&e)),
         };
         cursor = next_cursor;
-        if json {
-            collected.extend(log);
-        } else {
-            for line in &log {
-                println!("{line}");
-            }
-        }
+        record_log(json, log, &mut collected, &mut last_line);
         if state == JobState::Running {
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            if !wait_before_next_poll(job_id, what, &mut cancel_sent, interrupts).await {
+                return ExitCode::from(130);
+            }
             continue;
         }
-        if json {
-            println!("{}", summary_json(state, &collected, error.as_deref()));
-        } else if let Some(e) = &error {
-            eprintln!("yerd: {e}");
-        } else if state == JobState::Cancelled {
-            eprintln!("yerd: apply cancelled");
-        }
-        return if state == JobState::Succeeded {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::from(1)
-        };
+        return report_job_end(
+            json,
+            state,
+            &collected,
+            error.as_deref(),
+            last_line.as_deref(),
+            what,
+        );
     }
+}
+
+/// The exit for a start or poll reply that is not the expected one: a daemon
+/// error exits `1`, any other reply `74`, and a transport failure its own code.
+fn reply_failure(
+    json: bool,
+    collected: &[String],
+    reply: Result<Response, crate::ClientError>,
+    unexpected: impl FnOnce() -> String,
+) -> ExitCode {
+    match reply {
+        Ok(Response::Error { message, .. }) => fail(json, collected, &message, 1),
+        Ok(_) => fail(json, collected, &unexpected(), 74),
+        Err(e) => fail(json, collected, &e.user_message(), transport_code(&e)),
+    }
+}
+
+fn record_log(
+    json: bool,
+    log: Vec<String>,
+    collected: &mut Vec<String>,
+    last_line: &mut Option<String>,
+) {
+    if json {
+        collected.extend(log);
+        return;
+    }
+    for line in &log {
+        println!("{line}");
+    }
+    if let Some(line) = log.last() {
+        *last_line = Some(line.clone());
+    }
+}
+
+/// Sleep before the next poll. `false` when a Ctrl-C during the pause should
+/// exit `130` (see [`request_cancel`]).
+async fn wait_before_next_poll(
+    job_id: &yerd_ipc::JobId,
+    what: &str,
+    cancel_sent: &mut bool,
+    interrupts: &mut UnboundedReceiver<()>,
+) -> bool {
+    let pause = tokio::time::sleep(Duration::from_millis(400));
+    interruptible(pause, interrupts).await.is_some()
+        || request_cancel(job_id, what, cancel_sent, interrupts).await
+}
+
+fn report_job_end(
+    json: bool,
+    state: JobState,
+    collected: &[String],
+    error: Option<&str>,
+    last_line: Option<&str>,
+    what: &str,
+) -> ExitCode {
+    if json {
+        println!("{}", summary_json(state, collected, error));
+    } else if let Some(e) = error {
+        if !already_logged(last_line, e) {
+            eprintln!("yerd: {e}");
+        }
+    } else if state == JobState::Cancelled {
+        eprintln!(
+            "yerd: {}",
+            crate::t!("cli-commands-init-job-cancelled", what = what)
+        );
+    }
+    if state == JobState::Succeeded {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+/// Every Ctrl-C press from now on, one message each. The channel closes if
+/// the handler can't be installed, which [`interruptible`] treats as a press.
+/// The yield lets the listener (on the CLI's current-thread runtime) reach
+/// `ctrl_c()`, which installs the handler, before this returns.
+async fn ctrl_c_presses() -> UnboundedReceiver<()> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while tokio::signal::ctrl_c().await.is_ok() {
+            if tx.send(()).is_err() {
+                break;
+            }
+        }
+    });
+    tokio::task::yield_now().await;
+    rx
+}
+
+/// `work`'s output, or `None` when a Ctrl-C arrives (or the press channel
+/// closes) first. A finished `work` wins over a pending press, which stays
+/// queued for the next wait.
+async fn interruptible<T>(
+    work: impl Future<Output = T>,
+    interrupts: &mut UnboundedReceiver<()>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        value = work => Some(value),
+        _ = interrupts.recv() => None,
+    }
+}
+
+/// Handle a Ctrl-C: the first sends `JobCancel` and returns `true` to keep
+/// following, reporting a refused or failed cancel; a repeat, or a new Ctrl-C
+/// while the cancel is in flight, returns `false` so the caller exits `130`.
+/// Presses already queued when the cancel starts count as the same press.
+async fn request_cancel(
+    job_id: &yerd_ipc::JobId,
+    what: &str,
+    cancel_sent: &mut bool,
+    interrupts: &mut UnboundedReceiver<()>,
+) -> bool {
+    if *cancel_sent {
+        return false;
+    }
+    *cancel_sent = true;
+    while interrupts.try_recv().is_ok() {}
+    eprintln!(
+        "yerd: {}",
+        crate::t!("cli-commands-init-cancelling", what = what)
+    );
+    let cancel = Request::JobCancel {
+        job_id: job_id.clone(),
+    };
+    let Some(reply) = interruptible(transport::exchange(&cancel), interrupts).await else {
+        return false;
+    };
+    if let Some(problem) = cancel_problem(reply) {
+        eprintln!(
+            "yerd: {}",
+            crate::t!(
+                "cli-commands-init-cancel-failed",
+                what = what,
+                problem = problem
+            )
+        );
+    }
+    true
+}
+
+/// Why a `JobCancel` didn't go through, or `None` when the daemon accepted it.
+fn cancel_problem(reply: Result<Response, crate::ClientError>) -> Option<String> {
+    match reply {
+        Ok(Response::Ok) => None,
+        Ok(Response::Error { message, .. }) => Some(message),
+        Ok(_) => Some(crate::t!("cli-commands-init-unexpected-response")),
+        Err(e) => Some(e.user_message()),
+    }
+}
+
+/// Whether the job log's last line already reported `error`, as jobs push
+/// `error: <message>` before they fail, so it isn't printed twice.
+fn already_logged(last_line: Option<&str>, error: &str) -> bool {
+    last_line.and_then(|l| l.strip_prefix("error: ")) == Some(error)
 }
 
 /// The `--json` summary of a finished apply job.
@@ -601,7 +1141,7 @@ mod tests {
 
     #[test]
     fn unknown_service_is_asked_again() {
-        let (contents, p) = run_wizard(&["", "", "", "", "mongodb", "redis@7", "", "", ""], None);
+        let (contents, p) = run_wizard(&["", "", "", "", "couchdb", "redis@7", "", "", ""], None);
         assert!(contents.unwrap().contains("redis = \"7\""));
         assert_eq!(
             p.asked.iter().filter(|l| l.starts_with("Services")).count(),
@@ -628,6 +1168,7 @@ mod tests {
             ("", &[]),
             ("none", &[]),
             ("mysql@8.4", &[("mysql", "8.4")]),
+            ("mongodb@7", &[("mongodb", "7")]),
             (
                 " Redis , postgres@17 ",
                 &[("postgres", "17"), ("redis", "*")],
@@ -657,8 +1198,83 @@ mod tests {
             Request::ApplyProjectConfig {
                 path: PathBuf::from("/p/acme"),
                 contents: Some("php = \"8.4\"\n".to_owned()),
+                trust_processes: None,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn interruptible_returns_the_work_or_stops_on_a_press() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert_eq!(interruptible(async { 7 }, &mut rx).await, Some(7));
+
+        tx.send(()).unwrap();
+        assert_eq!(
+            interruptible(std::future::pending::<u8>(), &mut rx).await,
+            None
+        );
+
+        drop(tx);
+        assert_eq!(
+            interruptible(std::future::pending::<u8>(), &mut rx).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finished_request_wins_over_a_queued_press() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(()).unwrap();
+        assert_eq!(interruptible(async { 7 }, &mut rx).await, Some(7));
+        assert_eq!(rx.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn cancel_problem_reports_refused_and_failed_cancels() {
+        let cases: Vec<(Result<Response, crate::ClientError>, Option<&str>)> = vec![
+            (Ok(Response::Ok), None),
+            (
+                Ok(Response::Error {
+                    code: yerd_ipc::ErrorCode::NotFound,
+                    message: "no such job".to_owned(),
+                }),
+                Some("no such job"),
+            ),
+            (Ok(Response::Pong), Some("unexpected response")),
+            (
+                Err(crate::ClientError::DaemonUnreachable("refused".to_owned())),
+                Some("daemon not running"),
+            ),
+        ];
+        for (reply, want) in cases {
+            let got = cancel_problem(reply);
+            match want {
+                None => assert_eq!(got, None),
+                Some(want) => assert!(got.as_deref().is_some_and(|g| g.contains(want)), "{got:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repeat_interrupt_stops_following_without_another_cancel() {
+        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut cancel_sent = true;
+        let job_id: yerd_ipc::JobId = "job-1".to_owned();
+        assert!(!request_cancel(&job_id, "create", &mut cancel_sent, &mut rx).await);
+        assert!(cancel_sent);
+    }
+
+    #[test]
+    fn already_logged_matches_only_the_jobs_own_error_line() {
+        let cases: &[(Option<&str>, &str, bool)] = &[
+            (Some("error: boom"), "boom", true),
+            (Some("error: boom"), "other", false),
+            (Some("boom"), "boom", false),
+            (None, "boom", false),
+        ];
+        for (last, error, want) in cases {
+            assert_eq!(already_logged(*last, error), *want, "{last:?} {error}");
+        }
     }
 
     #[test]
@@ -720,6 +1336,111 @@ mod tests {
         );
     }
 
+    fn spec(name: &str, command: &str) -> SiteProcessSpec {
+        SiteProcessSpec {
+            name: name.to_owned(),
+            command: command.to_owned(),
+            cwd: None,
+            kind: yerd_ipc::types::ProcessKind::Daemon,
+            mode: yerd_ipc::types::ProcessMode::OnRequest,
+            readiness: None,
+            stop_signal: yerd_ipc::types::StopSignal::Term,
+            stop_grace_secs: None,
+        }
+    }
+
+    fn info(processes: Vec<SiteProcessSpec>, trusted: bool) -> DraftInfo {
+        DraftInfo {
+            file: PathBuf::from("/p/.yerd.toml"),
+            exists: true,
+            contents: String::new(),
+            processes,
+            processes_digest: Some("sha256:abc".to_owned()),
+            processes_trusted: trusted,
+        }
+    }
+
+    #[test]
+    fn confirm_processes_shows_every_command_in_full() {
+        let long = format!("php artisan {}", "x".repeat(300));
+        let mut migrate = spec("migrate", "php artisan migrate --force");
+        migrate.kind = yerd_ipc::types::ProcessKind::Run;
+        migrate.cwd = Some("backend".to_owned());
+        let draft = info(vec![migrate, spec("long", &long)], false);
+        let mut p = Scripted::new(&["y"]);
+        let got = confirm_processes(&mut p, &draft, true).unwrap();
+        assert_eq!(got.as_deref(), Some("sha256:abc"));
+        assert!(
+            p.said
+                .contains(&"    php artisan migrate --force".to_owned()),
+            "{:?}",
+            p.said
+        );
+        assert!(p.said.contains(&format!("    {long}")), "{:?}", p.said);
+        assert!(
+            p.said
+                .contains(&"  migrate (run, on_request, in backend)".to_owned()),
+            "{:?}",
+            p.said
+        );
+        assert!(
+            p.said
+                .contains(&"  long (daemon, on_request, in the site root)".to_owned()),
+            "{:?}",
+            p.said
+        );
+        assert_eq!(
+            p.asked,
+            vec!["Allow these commands to run for this site?".to_owned()]
+        );
+    }
+
+    #[test]
+    fn confirm_processes_returns_none_without_consent() {
+        let cases: Vec<(DraftInfo, bool, &[&'static str], bool)> = vec![
+            (
+                info(vec![spec("vite", "npm run dev")], false),
+                true,
+                &["n"],
+                true,
+            ),
+            (
+                info(vec![spec("vite", "npm run dev")], false),
+                true,
+                &[""],
+                true,
+            ),
+            (
+                info(vec![spec("vite", "npm run dev")], false),
+                false,
+                &[],
+                false,
+            ),
+            (
+                info(vec![spec("vite", "npm run dev")], true),
+                true,
+                &[],
+                false,
+            ),
+            (info(vec![], false), true, &[], false),
+        ];
+        for (draft, interactive, answers, prompted) in cases {
+            let mut p = Scripted::new(answers);
+            let got = confirm_processes(&mut p, &draft, interactive).unwrap();
+            assert_eq!(got, None, "{draft:?} interactive={interactive}");
+            assert_eq!(!p.asked.is_empty(), prompted, "{draft:?}");
+            assert_eq!(!p.said.is_empty(), prompted, "{draft:?}");
+        }
+    }
+
+    #[test]
+    fn confirm_processes_end_of_input_aborts() {
+        let mut p = Scripted::new(&[]);
+        let draft = info(vec![spec("vite", "npm run dev")], false);
+        let err = confirm_processes(&mut p, &draft, true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
     #[test]
     fn draft_reply_maps_each_failure_to_a_message_and_exit_code() {
         let ok = draft_reply(Ok(Response::ProjectConfig {
@@ -728,14 +1449,22 @@ mod tests {
             site: None,
             name: None,
             contents: "php = \"8.4\"\n".to_owned(),
+            project_processes: Box::new(yerd_ipc::ProjectProcesses {
+                processes: vec![spec("vite", "npm run dev")],
+                processes_digest: Some("sha256:abc".to_owned()),
+                processes_trusted: true,
+            }),
         }));
         assert_eq!(
             ok,
-            Ok((
-                PathBuf::from("/p/.yerd.toml"),
-                true,
-                "php = \"8.4\"\n".to_owned()
-            ))
+            Ok(DraftInfo {
+                file: PathBuf::from("/p/.yerd.toml"),
+                exists: true,
+                contents: "php = \"8.4\"\n".to_owned(),
+                processes: vec![spec("vite", "npm run dev")],
+                processes_digest: Some("sha256:abc".to_owned()),
+                processes_trusted: true,
+            })
         );
         let cases: Vec<(Result<Response, crate::ClientError>, &str, u8)> = vec![
             (
@@ -771,5 +1500,141 @@ mod tests {
             assert_eq!(value["state"], "failed");
             assert_eq!(value["error"], message.as_str());
         }
+    }
+
+    fn import_preview(
+        tool: Option<MigrationTool>,
+        processes: Vec<SiteProcessSpec>,
+    ) -> ImportPreview {
+        let digest = (!processes.is_empty()).then(|| "sha256:aa".to_owned());
+        ImportPreview {
+            file: PathBuf::from("/p/acme/.yerd.toml"),
+            detected: vec![MigrationTool::Herd, MigrationTool::Lerd],
+            tool,
+            contents: Some("php = \"8.3\"\n".into()),
+            unmapped: vec![MigrationNote {
+                setting: "integrations".into(),
+                value: String::new(),
+                reason: "no key".into(),
+            }],
+            processes: yerd_ipc::ProjectProcesses {
+                processes,
+                processes_digest: digest,
+                processes_trusted: false,
+            },
+        }
+    }
+
+    #[test]
+    fn one_tool_accepted_imports_its_contents() {
+        let mut p = Scripted::new(&[""]);
+        let preview = import_preview(Some(MigrationTool::Herd), vec![]);
+        let chosen = offer_import(&mut p, &preview).unwrap();
+        assert_eq!(chosen, Some(("php = \"8.3\"\n".to_owned(), None)));
+        assert!(
+            p.said.iter().any(|l| l.contains("php = \"8.3\"")),
+            "{:?}",
+            p.said
+        );
+        assert!(p.said.iter().any(|l| l.contains("integrations: no key")));
+    }
+
+    #[test]
+    fn two_tools_pick_the_second() {
+        let mut p = Scripted::new(&["9", "2"]);
+        let tool = pick_tool(&mut p, &[MigrationTool::Herd, MigrationTool::Lerd]).unwrap();
+        assert_eq!(tool, MigrationTool::Lerd);
+        assert_eq!(p.asked.len(), 2);
+        assert!(p.said.iter().any(|l| l.contains("2) Lerd")), "{:?}", p.said);
+        let mut p = Scripted::new(&[""]);
+        let tool = pick_tool(&mut p, &[MigrationTool::Herd, MigrationTool::Lerd]).unwrap();
+        assert_eq!(tool, MigrationTool::Herd);
+    }
+
+    #[test]
+    fn declining_the_import_falls_through_to_the_wizard() {
+        let mut p = Scripted::new(&["n"]);
+        let preview = import_preview(Some(MigrationTool::Herd), vec![spec("vite", "npm run dev")]);
+        assert_eq!(offer_import(&mut p, &preview).unwrap(), None);
+        assert!(
+            !p.said.iter().any(|l| l.contains("npm run dev")),
+            "{:?}",
+            p.said
+        );
+        let mut p = Scripted::new(&[]);
+        assert_eq!(
+            offer_import(&mut p, &import_preview(None, vec![])).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn notes_without_contents_offer_no_write() {
+        let mut preview = import_preview(Some(MigrationTool::Herd), vec![]);
+        preview.contents = None;
+        let mut p = Scripted::new(&[]);
+        assert_eq!(offer_import(&mut p, &preview).unwrap(), None);
+        assert!(
+            p.said.iter().any(|l| l.contains("integrations: no key")),
+            "{:?}",
+            p.said
+        );
+        assert!(!p.said.iter().any(|l| l.contains("php =")), "{:?}", p.said);
+    }
+
+    #[test]
+    fn processes_are_shown_and_confirmed_only_on_yes() {
+        let preview = import_preview(Some(MigrationTool::Herd), vec![spec("vite", "npm run dev")]);
+        let mut p = Scripted::new(&["", "y"]);
+        let chosen = offer_import(&mut p, &preview).unwrap().unwrap();
+        assert_eq!(chosen.1.as_deref(), Some("sha256:aa"));
+        assert!(
+            p.said.iter().any(|l| l.contains("npm run dev")),
+            "{:?}",
+            p.said
+        );
+        let mut p = Scripted::new(&["", ""]);
+        let chosen = offer_import(&mut p, &preview).unwrap().unwrap();
+        assert_eq!(chosen.1, None);
+    }
+
+    #[test]
+    fn picked_preview_reply_reports_failures() {
+        let error = Ok(Response::Error {
+            code: yerd_ipc::ErrorCode::Internal,
+            message: "refused".into(),
+        });
+        assert_eq!(picked_preview_reply(error), Err(("refused".to_owned(), 1)));
+        let down = Err(crate::ClientError::DaemonUnreachable("refused".into()));
+        let (_, code) = picked_preview_reply(down).unwrap_err();
+        assert_eq!(code, 69);
+        let found = Ok(Response::MigrationPreview {
+            file: PathBuf::from("/p/.yerd.toml"),
+            project_file_exists: false,
+            site: None,
+            detected: vec![MigrationTool::Herd],
+            tool: Some(MigrationTool::Herd),
+            translation: Box::default(),
+        });
+        let preview = picked_preview_reply(found).unwrap().unwrap();
+        assert_eq!(preview.tool, Some(MigrationTool::Herd));
+    }
+
+    #[test]
+    fn preview_reply_ignores_errors_and_existing_files() {
+        let error = Ok(Response::Error {
+            code: yerd_ipc::ErrorCode::Internal,
+            message: "unknown request".into(),
+        });
+        assert_eq!(preview_reply(error), None);
+        let exists = Ok(Response::MigrationPreview {
+            file: PathBuf::from("/p/.yerd.toml"),
+            project_file_exists: true,
+            site: None,
+            detected: vec![MigrationTool::Herd],
+            tool: None,
+            translation: Box::default(),
+        });
+        assert_eq!(preview_reply(exists), None);
     }
 }

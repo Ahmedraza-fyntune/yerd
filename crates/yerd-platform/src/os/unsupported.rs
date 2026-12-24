@@ -4,19 +4,21 @@
 //! This lets `cargo check --workspace` stay green on every host while the
 //! macOS + Linux impls are the only ones with behaviour.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 use crate::error::ops;
 use crate::ide::{DetectedIde, IdeLauncher};
 use crate::libvips::LibvipsProbe;
+use crate::locale::LocaleSource;
 use crate::metrics::SystemMetrics;
 use crate::opener::SystemOpener;
 use crate::paths::{Paths, PlatformDirs};
 use crate::port_binder::{BoundPort, PortBinder, PortPair};
 use crate::port_redirect::PortRedirector;
 use crate::process_table::ProcessTable;
-use crate::resolver::ResolverInstaller;
+use crate::pure::locale::locale_from_env;
+use crate::resolver::{InstalledResolver, ResolverInstaller};
 use crate::system_proxy::SystemProxySource;
 use crate::terminal::TerminalLauncher;
 use crate::trust_store::{CaFingerprint, NssOutcome, TrustStore};
@@ -180,6 +182,25 @@ impl ResolverInstaller for UnsupportedResolverInstaller {
             operation: ops::IS_INSTALLED_RESOLVER,
         })
     }
+
+    fn resolver_target(&self, _: &str) -> Result<Option<SocketAddr>, PlatformError> {
+        Err(PlatformError::Unsupported {
+            operation: ops::RESOLVER_TARGET,
+        })
+    }
+
+    fn yerd_resolvers(&self, _: SocketAddr) -> Result<Vec<InstalledResolver>, PlatformError> {
+        Err(PlatformError::Unsupported {
+            operation: ops::YERD_RESOLVERS,
+        })
+    }
+
+    /// No system lookup here, so always `None`. The doctor never acts on it:
+    /// `is_installed` is unsupported, so the resolver never counts as
+    /// installed and the not-resolving check is skipped.
+    fn lookup(&self, _: &str) -> Option<Vec<IpAddr>> {
+        None
+    }
 }
 
 /// Stub `PortBinder` for unsupported OSes.
@@ -248,6 +269,10 @@ impl ProcessTable for UnsupportedProcessTable {
     fn is_alive(&self, _: u32) -> bool {
         false
     }
+
+    fn group_alive(&self, _: u32) -> bool {
+        false
+    }
 }
 
 /// Unsupported-OS `PortRedirector`: always `None` (not applicable).
@@ -311,5 +336,34 @@ impl SystemProxySource for UnsupportedSystemProxySource {
 
     fn read(&self) -> Option<SystemProxy> {
         None
+    }
+}
+
+/// The POSIX locale environment of this process (`LC_ALL`, `LC_MESSAGES`,
+/// `LANG`) resolved by [`locale_from_env`].
+fn env_locale() -> Option<String> {
+    let read = |key: &str| std::env::var(key).ok();
+    locale_from_env(
+        read("LC_ALL").as_deref(),
+        read("LC_MESSAGES").as_deref(),
+        read("LANG").as_deref(),
+    )
+}
+
+/// Locale source for unsupported OSes: the POSIX locale environment only.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnsupportedLocaleSource;
+
+impl UnsupportedLocaleSource {
+    /// Construct.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl LocaleSource for UnsupportedLocaleSource {
+    fn preferred_locale(&self) -> Option<String> {
+        env_locale()
     }
 }

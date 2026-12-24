@@ -26,6 +26,7 @@ pub(crate) const KNOWN_SINGLE_SERVICES: &[&str] = &[
     "mysql",
     "mariadb",
     "meilisearch",
+    "mongodb",
     "postgres",
     "redis",
     "versitygw",
@@ -96,6 +97,14 @@ struct Wire {
     // v18: bootstrap endpoint port. `default` is mandatory for the same reason.
     #[serde(default = "default_lan_setup_port")]
     lan_setup_port: u16,
+    // v39: the UI language. Stays absent until the daemon seeds a supported
+    // OS locale, or in a hand-edited file (migration pins pre-v39 files to
+    // `en`), so it defaults to `None`.
+    #[serde(default)]
+    language: Option<yerd_core::Language>,
+    // v40: the global snapshot keep-count. Absent means the default.
+    #[serde(default)]
+    db_snapshot_keep: Option<u32>,
     #[serde(default)]
     ports: PortsWire,
     #[serde(default)]
@@ -160,6 +169,186 @@ struct Wire {
     // the v33→v34 migration sets `baseline_pending`.
     #[serde(default)]
     added: AddedSectionWire,
+    // v35: optional `[insights]` table; absent in v34 and earlier → empty.
+    #[serde(default)]
+    insights: InsightsSectionWire,
+    // v36: optional `[site_processes]` and `[site_process_defaults]` tables;
+    // absent in v35 and earlier → empty / built-in defaults.
+    #[serde(default)]
+    site_processes: SiteProcessesSectionWire,
+    #[serde(default)]
+    site_process_defaults: SiteProcessDefaultsWire,
+    // v37: optional `[laravel_rust]` table; absent in v36 and earlier → empty.
+    #[serde(default)]
+    laravel_rust: LaravelRustSectionWire,
+    // v38: optional `[laravel_go]` table; absent in v37 and earlier → empty.
+    #[serde(default)]
+    laravel_go: LaravelRustSectionWire,
+    // v41: optional `[web_tools]` table; absent in v40 and earlier → empty.
+    #[serde(default)]
+    web_tools: WebToolsSectionWire,
+    // v42: optional `[lan_ports]` table, the same shape; absent in v41 and
+    // earlier → empty.
+    #[serde(default)]
+    lan_ports: LaravelRustSectionWire,
+}
+
+/// The `[web_tools]` table: one sub-table per web tool.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebToolsSectionWire {
+    #[serde(default)]
+    adminer: WebToolSettingsWire,
+}
+
+/// One `[web_tools.<id>]` table. `domain` is the stored sub-part (`db`),
+/// validated into a [`yerd_core::Domain`] in `TryFrom<Wire>`.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebToolSettingsWire {
+    #[serde(default)]
+    domain: Option<String>,
+}
+
+impl TryFrom<WebToolSettingsWire> for crate::schema::WebToolSettings {
+    type Error = ConfigError;
+
+    fn try_from(w: WebToolSettingsWire) -> Result<Self, Self::Error> {
+        Ok(Self {
+            domain: w
+                .domain
+                .as_deref()
+                .map(yerd_core::Domain::parse_subpart)
+                .transpose()?,
+        })
+    }
+}
+
+/// The `[laravel_rust]` (and `[laravel_go]`) table: site key to loopback
+/// port. Both maps default to empty, so an absent table parses to
+/// [`crate::schema::LaravelRustSection::default`].
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LaravelRustSectionWire {
+    #[serde(default)]
+    linked: BTreeMap<String, u16>,
+    #[serde(default)]
+    parked: BTreeMap<String, u16>,
+}
+
+/// The `[site_processes]` table. Both maps default to empty, so an absent
+/// table parses to [`crate::schema::SiteProcessesSection::default`].
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SiteProcessesSectionWire {
+    #[serde(default)]
+    linked: BTreeMap<String, SiteProcessesEntryWire>,
+    #[serde(default)]
+    parked: BTreeMap<String, SiteProcessesEntryWire>,
+}
+
+/// One `[site_processes.linked.<name>]` / `[site_processes.parked."<docroot>"]`
+/// entry: the per-site overrides, the trust digest and the definitions.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SiteProcessesEntryWire {
+    #[serde(default)]
+    idle_timeout: Option<u32>,
+    #[serde(default)]
+    wake_on_shared: Option<bool>,
+    #[serde(default)]
+    project_trust: Option<String>,
+    #[serde(default)]
+    processes: Vec<SiteProcessWire>,
+}
+
+/// One `[[...processes]]` definition, validated through
+/// [`yerd_core::site_process::SiteProcess::new`]. Shared with the project
+/// file's `[[processes]]` block.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SiteProcessWire {
+    pub(crate) name: String,
+    pub(crate) command: String,
+    #[serde(default)]
+    pub(crate) cwd: Option<String>,
+    #[serde(default)]
+    pub(crate) kind: yerd_core::site_process::ProcessKind,
+    #[serde(default)]
+    pub(crate) mode: yerd_core::site_process::ProcessMode,
+    #[serde(default)]
+    pub(crate) ready: Option<yerd_core::site_process::Readiness>,
+    #[serde(default)]
+    pub(crate) stop_signal: Option<String>,
+    #[serde(default)]
+    pub(crate) stop_grace: Option<u32>,
+}
+
+impl SiteProcessWire {
+    /// Validates the definition. `stop_signal` accepts any spelling
+    /// [`yerd_core::site_process::StopSignal`]'s `FromStr` does (`INT`,
+    /// `SIGINT`, `int`).
+    pub(crate) fn into_process(
+        self,
+    ) -> Result<yerd_core::site_process::SiteProcess, yerd_core::CoreError> {
+        let stop_signal = self
+            .stop_signal
+            .as_deref()
+            .map(str::parse)
+            .transpose()?
+            .unwrap_or_default();
+        yerd_core::site_process::SiteProcess::new(
+            &self.name,
+            &self.command,
+            self.cwd.as_deref(),
+            self.kind,
+            self.mode,
+            self.ready,
+            stop_signal,
+            self.stop_grace,
+        )
+    }
+}
+
+/// The `[site_process_defaults]` table. Every key is optional; an absent key
+/// takes the built-in value.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SiteProcessDefaultsWire {
+    #[serde(default)]
+    idle_minutes: Option<u32>,
+    #[serde(default)]
+    hold_secs: Option<u32>,
+    #[serde(default)]
+    failure_cooldown_secs: Option<u32>,
+    #[serde(default)]
+    run_timeout_secs: Option<u32>,
+    #[serde(default)]
+    alive_secs: Option<u32>,
+    #[serde(default)]
+    stop_grace_secs: Option<u32>,
+    #[serde(default)]
+    wake_on_shared: Option<bool>,
+    #[serde(default)]
+    log_max_mb: Option<u32>,
+}
+
+impl From<SiteProcessDefaultsWire> for yerd_core::site_process::SiteProcessDefaults {
+    fn from(w: SiteProcessDefaultsWire) -> Self {
+        let builtin = Self::default();
+        Self {
+            idle_minutes: w.idle_minutes.unwrap_or(builtin.idle_minutes),
+            hold_secs: w.hold_secs.unwrap_or(builtin.hold_secs),
+            failure_cooldown_secs: w
+                .failure_cooldown_secs
+                .unwrap_or(builtin.failure_cooldown_secs),
+            run_timeout_secs: w.run_timeout_secs.unwrap_or(builtin.run_timeout_secs),
+            alive_secs: w.alive_secs.unwrap_or(builtin.alive_secs),
+            stop_grace_secs: w.stop_grace_secs.unwrap_or(builtin.stop_grace_secs),
+            wake_on_shared: w.wake_on_shared.unwrap_or(builtin.wake_on_shared),
+            log_max_mb: w.log_max_mb.unwrap_or(builtin.log_max_mb),
+        }
+    }
 }
 
 /// One `[[proxies]]` table: a whole-host proxy's name, upstream, and HTTPS flag.
@@ -298,6 +487,42 @@ struct AddedSectionWire {
     baseline_pending: BTreeSet<String>,
 }
 
+/// The `[insights]` table. Every key defaults, so an absent table parses to
+/// [`crate::schema::InsightsSection::default`].
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InsightsSectionWire {
+    #[serde(default)]
+    sites: BTreeSet<String>,
+    #[serde(default)]
+    thresholds: InsightsThresholdsWire,
+}
+
+/// The `[insights.thresholds]` table. Each key defaults independently to
+/// [`crate::schema::InsightsThresholds::default`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct InsightsThresholdsWire {
+    n_plus_one_min: u32,
+    duplicate_min: u32,
+    slow_query_ms: u32,
+    large_read_rows: u32,
+    max_queries: u32,
+}
+
+impl Default for InsightsThresholdsWire {
+    fn default() -> Self {
+        let t = crate::schema::InsightsThresholds::default();
+        Self {
+            n_plus_one_min: t.n_plus_one_min,
+            duplicate_min: t.duplicate_min,
+            slow_query_ms: t.slow_query_ms,
+            large_read_rows: t.large_read_rows,
+            max_queries: t.max_queries,
+        }
+    }
+}
+
 /// The `[tunnel]` table. Every key defaults, so an absent table parses
 /// to [`crate::schema::TunnelSection::default`].
 #[derive(Default, Deserialize)]
@@ -330,7 +555,7 @@ struct NgrokWire {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DumpsSectionWire {
-    #[serde(default)]
+    #[serde(default = "default_dumps_enabled")]
     enabled: bool,
     #[serde(default = "default_dump_port")]
     port: u16,
@@ -343,12 +568,16 @@ struct DumpsSectionWire {
 impl Default for DumpsSectionWire {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: default_dumps_enabled(),
             port: crate::schema::DEFAULT_DUMP_PORT,
             persist: false,
             features: BTreeMap::new(),
         }
     }
+}
+
+fn default_dumps_enabled() -> bool {
+    DumpsSection::default().enabled
 }
 
 fn default_dump_port() -> u16 {
@@ -538,7 +767,9 @@ struct SiteWire {
     // Optional; absent in v1 `[[linked]]` tables → empty (serve document root).
     #[serde(default)]
     web_subpath: PathBuf,
-    php: String,
+    // Optional since v43; absent = the site follows `[php] default`.
+    #[serde(default)]
+    php: Option<String>,
     secure: bool,
     kind: yerd_core::SiteKind,
     // Optional; absent in configs written before this field existed.
@@ -692,7 +923,7 @@ impl TryFrom<Wire> for Config {
                 })
                 .collect(),
         };
-        let linked = convert_linked(w.linked)?;
+        let linked = convert_linked(w.linked, php.default)?;
         let mail = MailSection {
             enabled: w.mail.enabled,
             port: w.mail.port,
@@ -737,6 +968,10 @@ impl TryFrom<Wire> for Config {
             proxy: convert_response_headers(w.response_headers.proxy)?,
         };
         let network = convert_network(w.network)?;
+        let site_processes = crate::schema::SiteProcessesSection {
+            linked: convert_site_processes(w.site_processes.linked)?,
+            parked: convert_site_processes(w.site_processes.parked)?,
+        };
         Ok(Config {
             version: crate::CURRENT_VERSION,
             tld,
@@ -746,6 +981,8 @@ impl TryFrom<Wire> for Config {
             mcp_enabled: w.mcp_enabled,
             lan_enabled: w.lan_enabled,
             lan_setup_port: w.lan_setup_port,
+            language: w.language,
+            db_snapshot_keep: w.db_snapshot_keep,
             ports,
             php,
             node: crate::NodeSection {
@@ -780,8 +1017,69 @@ impl TryFrom<Wire> for Config {
                 parked: w.added.parked,
                 baseline_pending: w.added.baseline_pending,
             },
+            insights: crate::schema::InsightsSection {
+                sites: w
+                    .insights
+                    .sites
+                    .into_iter()
+                    .map(|name| name.trim().to_ascii_lowercase())
+                    .filter(|name| !name.is_empty())
+                    .collect(),
+                thresholds: crate::schema::InsightsThresholds {
+                    n_plus_one_min: w.insights.thresholds.n_plus_one_min,
+                    duplicate_min: w.insights.thresholds.duplicate_min,
+                    slow_query_ms: w.insights.thresholds.slow_query_ms,
+                    large_read_rows: w.insights.thresholds.large_read_rows,
+                    max_queries: w.insights.thresholds.max_queries,
+                },
+            },
+            site_processes,
+            site_process_defaults: w.site_process_defaults.into(),
+            laravel_rust: crate::schema::LaravelRustSection {
+                linked: w.laravel_rust.linked,
+                parked: w.laravel_rust.parked,
+            },
+            laravel_go: crate::schema::LaravelRustSection {
+                linked: w.laravel_go.linked,
+                parked: w.laravel_go.parked,
+            },
+            web_tools: crate::schema::WebToolsSection {
+                adminer: w.web_tools.adminer.try_into()?,
+            },
+            lan_ports: crate::schema::LanPortsSection {
+                linked: w.lan_ports.linked,
+                parked: w.lan_ports.parked,
+            },
         })
     }
+}
+
+/// Convert a `[site_processes.*]` wire map into validated entries. A bad
+/// definition or a duplicate name surfaces as [`ConfigError::Core`].
+fn convert_site_processes(
+    wire: BTreeMap<String, SiteProcessesEntryWire>,
+) -> Result<BTreeMap<String, crate::schema::SiteProcessesConfigEntry>, ConfigError> {
+    wire.into_iter()
+        .map(|(key, entry)| {
+            let processes = entry
+                .processes
+                .into_iter()
+                .map(SiteProcessWire::into_process)
+                .collect::<Result<Vec<_>, _>>()?;
+            let set = yerd_core::site_process::SiteProcessSet::new(
+                entry.idle_timeout,
+                entry.wake_on_shared,
+                processes,
+            )?;
+            Ok((
+                key,
+                crate::schema::SiteProcessesConfigEntry {
+                    set,
+                    project_trust: entry.project_trust,
+                },
+            ))
+        })
+        .collect()
 }
 
 /// Convert the `[network]` wire table. A bad proxy URL surfaces as
@@ -927,11 +1225,18 @@ fn parse_domain_list(subs: Vec<String>) -> Result<Vec<yerd_core::Domain>, Config
 }
 
 /// Rebuild the `linked` site list from its wire mirror, surfacing a bad
-/// `PhpVersion` or `Site` name as [`ConfigError::Core`].
-fn convert_linked(wire: Vec<SiteWire>) -> Result<Vec<yerd_core::Site>, ConfigError> {
+/// `PhpVersion` or `Site` name as [`ConfigError::Core`]. An entry without
+/// `php` is unpinned and gets `default_php`.
+fn convert_linked(
+    wire: Vec<SiteWire>,
+    default_php: yerd_core::PhpVersion,
+) -> Result<Vec<yerd_core::Site>, ConfigError> {
     let mut linked = Vec::with_capacity(wire.len());
     for sw in wire {
-        let php_v = yerd_core::PhpVersion::from_str(&sw.php)?;
+        let php_v = match &sw.php {
+            Some(raw) => yerd_core::PhpVersion::from_str(raw)?,
+            None => default_php,
+        };
         let mut s = match sw.kind {
             yerd_core::SiteKind::Linked => {
                 yerd_core::Site::linked(&sw.name, sw.document_root, php_v)?
@@ -945,6 +1250,7 @@ fn convert_linked(wire: Vec<SiteWire>) -> Result<Vec<yerd_core::Site>, ConfigErr
         s.set_wp_auto_login(sw.wp_auto_login);
         s.set_wp_auto_login_user(sw.wp_auto_login_user);
         s.set_front_controller(sw.front_controller);
+        s.set_php_pinned(sw.php.is_some());
         linked.push(s);
     }
     Ok(linked)
@@ -1140,6 +1446,21 @@ pub(crate) fn validate(c: &Config) -> Result<(), ConfigError> {
     validate_proxies(c)?;
     validate_route_rules(c)?;
     validate_response_headers(c)?;
+    if !c.insights.thresholds.is_valid() {
+        return Err(ve(ValidateErrorReason::InsightsThresholdInvalid));
+    }
+    validate_site_processes(c)?;
+    validate_laravel_rust(c)?;
+    validate_lan_ports(c)?;
+    c.site_process_defaults.validate()?;
+    if c.web_tools
+        .adminer
+        .domain
+        .as_ref()
+        .is_some_and(yerd_core::Domain::is_wildcard)
+    {
+        return Err(ve(ValidateErrorReason::WebToolWildcardDomain));
+    }
     if c.network.mode == yerd_core::network::OutboundProxyMode::Manual
         && c.network.http_proxy.is_none()
         && c.network.https_proxy.is_none()
@@ -1211,6 +1532,111 @@ fn validate_route_rules(c: &Config) -> Result<(), ConfigError> {
     }
     for rules in c.route_rules.parked.values() {
         validate_route_rule_set(rules)?;
+    }
+    Ok(())
+}
+
+/// Linked `[site_processes]` keys must name a `[[linked]]` site. Parked entries
+/// key by document-root and can't be checked here, exactly as for
+/// `[route_rules]`. Per-definition rules are enforced at construction.
+fn validate_site_processes(c: &Config) -> Result<(), ConfigError> {
+    let linked_names: BTreeSet<&str> = c.linked.iter().map(yerd_core::Site::name).collect();
+    if c.site_processes
+        .linked
+        .keys()
+        .any(|site| !linked_names.contains(site.as_str()))
+    {
+        return Err(ve(ValidateErrorReason::SiteProcessUnknownSite));
+    }
+    Ok(())
+}
+
+/// `[laravel_rust]` and `[laravel_go]` ports are non-zero and unique across
+/// all four maps, and linked keys name a `[[linked]]` site. Parked keys are
+/// document roots and can't be checked here, exactly as for
+/// `[site_processes]`. The Rust table is checked first, so a Go port that
+/// collides with any other app port reports
+/// [`ValidateErrorReason::LaravelGoDuplicatePort`].
+fn validate_laravel_rust(c: &Config) -> Result<(), ConfigError> {
+    let linked_names: BTreeSet<&str> = c.linked.iter().map(yerd_core::Site::name).collect();
+    let mut seen: BTreeSet<u16> = BTreeSet::new();
+    let tables = [
+        (
+            &c.laravel_rust,
+            ValidateErrorReason::LaravelRustUnknownSite,
+            ValidateErrorReason::LaravelRustPortZero,
+            ValidateErrorReason::LaravelRustDuplicatePort,
+        ),
+        (
+            &c.laravel_go,
+            ValidateErrorReason::LaravelGoUnknownSite,
+            ValidateErrorReason::LaravelGoPortZero,
+            ValidateErrorReason::LaravelGoDuplicatePort,
+        ),
+    ];
+    for (section, unknown, zero, duplicate) in tables {
+        if section
+            .linked
+            .keys()
+            .any(|site| !linked_names.contains(site.as_str()))
+        {
+            return Err(ve(unknown));
+        }
+        for port in section.linked.values().chain(section.parked.values()) {
+            if *port == 0 {
+                return Err(ve(zero));
+            }
+            if !seen.insert(*port) {
+                return Err(ve(duplicate));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `[lan_ports]`: linked keys name a `[[linked]]` site, every port is
+/// unprivileged (the daemon binds it itself, without elevation) and used once,
+/// and no port is one Yerd already listens on for something else: the web,
+/// DNS, remote-setup, mail and dumps ports, a service's explicit port, or a
+/// Laravel Rust or Laravel Go app port. Service default ports live in the
+/// daemon's registry, so the daemon's allocator covers those.
+fn validate_lan_ports(c: &Config) -> Result<(), ConfigError> {
+    let linked_names: BTreeSet<&str> = c.linked.iter().map(yerd_core::Site::name).collect();
+    if c.lan_ports
+        .linked
+        .keys()
+        .any(|site| !linked_names.contains(site.as_str()))
+    {
+        return Err(ve(ValidateErrorReason::LanPortUnknownSite));
+    }
+    let taken: BTreeSet<u16> = [
+        c.ports.http,
+        c.ports.https,
+        c.ports.fallback_http,
+        c.ports.fallback_https,
+        c.dns_port,
+        c.lan_setup_port,
+        c.mail.port,
+        c.dumps.port,
+    ]
+    .into_iter()
+    .chain(c.services.instances.values().filter_map(|i| i.port))
+    .chain(c.laravel_rust.linked.values().copied())
+    .chain(c.laravel_rust.parked.values().copied())
+    .chain(c.laravel_go.linked.values().copied())
+    .chain(c.laravel_go.parked.values().copied())
+    .collect();
+    let mut seen: BTreeSet<u16> = BTreeSet::new();
+    for port in c.lan_ports.ports() {
+        if port < crate::schema::FIRST_UNPRIVILEGED_PORT {
+            return Err(ve(ValidateErrorReason::LanPortPrivileged));
+        }
+        if !seen.insert(port) {
+            return Err(ve(ValidateErrorReason::LanPortDuplicate));
+        }
+        if taken.contains(&port) {
+            return Err(ve(ValidateErrorReason::LanPortConflict));
+        }
     }
     Ok(())
 }
@@ -1317,22 +1743,27 @@ fn validate_domains(c: &Config) -> Result<(), ConfigError> {
         .chain(c.domains.parked.values())
         .chain(c.domains.proxy.values())
     {
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
-        for d in &delta.added {
-            if !seen.insert(d.as_str()) {
-                return Err(ve(ValidateErrorReason::DomainAddedDuplicate));
-            }
+        validate_domain_delta(delta)?;
+    }
+    Ok(())
+}
+
+fn validate_domain_delta(delta: &crate::schema::DomainDelta) -> Result<(), ConfigError> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for d in &delta.added {
+        if !seen.insert(d.as_str()) {
+            return Err(ve(ValidateErrorReason::DomainAddedDuplicate));
         }
-        for s in &delta.suppressed {
-            if seen.contains(s.as_str()) {
-                return Err(ve(ValidateErrorReason::DomainAddedSuppressedOverlap));
-            }
-        }
-        if let Some(p) = &delta.primary {
-            if p.is_wildcard() {
-                return Err(ve(ValidateErrorReason::DomainPrimaryWildcard));
-            }
-        }
+    }
+    if delta.suppressed.iter().any(|s| seen.contains(s.as_str())) {
+        return Err(ve(ValidateErrorReason::DomainAddedSuppressedOverlap));
+    }
+    if delta
+        .primary
+        .as_ref()
+        .is_some_and(yerd_core::Domain::is_wildcard)
+    {
+        return Err(ve(ValidateErrorReason::DomainPrimaryWildcard));
     }
     Ok(())
 }
@@ -1390,6 +1821,13 @@ fn validate_groups(c: &Config) -> Result<(), ConfigError> {
 /// ASCII, no whitespace, no leading `-`) and a domain must look like a DNS
 /// name. Errors never echo either value.
 fn validate_tunnel(c: &Config) -> Result<(), ConfigError> {
+    validate_tunnel_named(c)?;
+    validate_tunnel_sites(c)?;
+    validate_tunnel_passwords(c)?;
+    validate_tunnel_ngrok(c)
+}
+
+fn validate_tunnel_named(c: &Config) -> Result<(), ConfigError> {
     if c.tunnel.named.len() > 1 {
         return Err(ve(ValidateErrorReason::TunnelMultipleNamed));
     }
@@ -1401,6 +1839,10 @@ fn validate_tunnel(c: &Config) -> Result<(), ConfigError> {
             return Err(ve(ValidateErrorReason::TunnelKeyInvalid));
         }
     }
+    Ok(())
+}
+
+fn validate_tunnel_sites(c: &Config) -> Result<(), ConfigError> {
     let mut seen_hostnames = std::collections::BTreeSet::new();
     for (site, hostname) in &c.tunnel.sites {
         if site.is_empty() || hostname.is_empty() {
@@ -1416,6 +1858,10 @@ fn validate_tunnel(c: &Config) -> Result<(), ConfigError> {
             return Err(ve(ValidateErrorReason::TunnelDuplicateHostname));
         }
     }
+    Ok(())
+}
+
+fn validate_tunnel_passwords(c: &Config) -> Result<(), ConfigError> {
     for (site, password) in &c.tunnel.passwords {
         if !is_safe_key(site) {
             return Err(ve(ValidateErrorReason::TunnelKeyInvalid));
@@ -1424,15 +1870,24 @@ fn validate_tunnel(c: &Config) -> Result<(), ConfigError> {
             return Err(ve(ValidateErrorReason::TunnelPasswordInvalid));
         }
     }
-    if let Some(token) = &c.tunnel.ngrok.authtoken {
-        if !yerd_core::tunnel_provider::is_valid_provider_token(token) {
-            return Err(ve(ValidateErrorReason::TunnelNgrokAuthtokenInvalid));
-        }
+    Ok(())
+}
+
+fn validate_tunnel_ngrok(c: &Config) -> Result<(), ConfigError> {
+    let ngrok = &c.tunnel.ngrok;
+    if ngrok
+        .authtoken
+        .as_deref()
+        .is_some_and(|t| !yerd_core::tunnel_provider::is_valid_provider_token(t))
+    {
+        return Err(ve(ValidateErrorReason::TunnelNgrokAuthtokenInvalid));
     }
-    if let Some(domain) = &c.tunnel.ngrok.domain {
-        if !is_plausible_hostname(domain) {
-            return Err(ve(ValidateErrorReason::TunnelNgrokDomainInvalid));
-        }
+    if ngrok
+        .domain
+        .as_deref()
+        .is_some_and(|d| !is_plausible_hostname(d))
+    {
+        return Err(ve(ValidateErrorReason::TunnelNgrokDomainInvalid));
     }
     Ok(())
 }
@@ -1523,6 +1978,9 @@ fn validate_ports(c: &Config) -> Result<(), ConfigError> {
     if c.lan_setup_port < crate::schema::FIRST_UNPRIVILEGED_PORT {
         return Err(ve(ValidateErrorReason::LanSetupPortPrivileged));
     }
+    if c.db_snapshot_keep == Some(0) {
+        return Err(ve(ValidateErrorReason::DbSnapshotKeepZero));
+    }
     // dns_port == 0 is allowed: 0 means ephemeral and must round-trip
     // (toml_byte_shape::dns_port_zero_round_trips); the zero-port guard
     // lives in the daemon's set_dns_port handler.
@@ -1578,25 +2036,24 @@ fn validate_web_roots(c: &Config) -> Result<(), ConfigError> {
 fn validate_known_services(c: &Config) -> Result<(), ConfigError> {
     for (key, inst) in &c.services.instances {
         let (ty, site) = split_wire_id(key);
-        if KNOWN_SINGLE_SERVICES.contains(&ty) {
-            if site.is_some() {
-                return Err(ve(ValidateErrorReason::UnknownService));
-            }
-        } else if KNOWN_PER_SITE_SERVICES.contains(&ty) {
-            match site {
-                Some(s) if is_valid_site_label(s) => {}
-                _ => return Err(ve(ValidateErrorReason::UnknownService)),
-            }
-        } else {
+        let site_mismatch = inst.site.as_deref().is_some_and(|f| Some(f) != site);
+        if !is_known_wire_id(ty, site) || site_mismatch {
             return Err(ve(ValidateErrorReason::UnknownService));
-        }
-        if let Some(field) = inst.site.as_deref() {
-            if Some(field) != site {
-                return Err(ve(ValidateErrorReason::UnknownService));
-            }
         }
     }
     Ok(())
+}
+
+/// A single-instance type takes no site suffix; a per-site type needs a valid
+/// one.
+fn is_known_wire_id(ty: &str, site: Option<&str>) -> bool {
+    if KNOWN_SINGLE_SERVICES.contains(&ty) {
+        return site.is_none();
+    }
+    if KNOWN_PER_SITE_SERVICES.contains(&ty) {
+        return site.is_some_and(is_valid_site_label);
+    }
+    false
 }
 
 /// Checked last (newest invariant): every `php.settings` entry must be a
@@ -1701,7 +2158,7 @@ mod tests {
         match Config::from_toml("version = 99\n") {
             Err(ConfigError::UnsupportedVersion {
                 found: 99,
-                current: 34,
+                current: 43,
             }) => {}
             other => panic!("expected UnsupportedVersion, got {other:?}"),
         }
@@ -1863,6 +2320,83 @@ mod tests {
         );
         let back = Config::from_toml(&c.to_toml().unwrap()).unwrap();
         assert_eq!(back, c);
+    }
+
+    #[test]
+    fn dumps_capture_is_on_by_default() {
+        assert!(Config::default().dumps.enabled);
+        assert!(Config::from_toml("version = 35\n").unwrap().dumps.enabled);
+        assert!(
+            !Config::from_toml("version = 35\n[dumps]\nenabled = false\n")
+                .unwrap()
+                .dumps
+                .enabled
+        );
+    }
+
+    #[test]
+    fn v34_config_upgrades_to_dumps_enabled() {
+        let cases = [
+            "version = 34\n",
+            "version = 34\n[dumps]\nenabled = false\n",
+            "version = 34\n[dumps]\nenabled = true\n",
+        ];
+        for src in cases {
+            assert!(Config::from_toml(src).unwrap().dumps.enabled, "{src}");
+        }
+    }
+
+    #[test]
+    fn insights_absent_table_is_empty() {
+        let c = Config::from_toml("version = 35\n").unwrap();
+        assert!(c.insights.is_empty());
+        assert_eq!(c.insights, crate::InsightsSection::default());
+    }
+
+    #[test]
+    fn insights_section_parses_and_round_trips() {
+        let s = "version = 35\n[insights]\nsites = [\" Blog \", \"api\", \"\"]\n\n[insights.thresholds]\nn_plus_one_min = 8\nslow_query_ms = 250\n";
+        let c = Config::from_toml(s).unwrap();
+        assert_eq!(
+            c.insights
+                .sites
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["api", "blog"]
+        );
+        let t = c.insights.thresholds;
+        assert_eq!(t.n_plus_one_min, 8);
+        assert_eq!(t.slow_query_ms, 250);
+        assert_eq!(t.duplicate_min, 2);
+        assert_eq!(t.large_read_rows, 1000);
+        assert_eq!(t.max_queries, 50);
+        let back = Config::from_toml(&c.to_toml().unwrap()).unwrap();
+        assert_eq!(back, c);
+    }
+
+    #[test]
+    fn insights_thresholds_are_validated() {
+        let cases: &[(&str, bool)] = &[
+            ("duplicate_min = 1", false),
+            ("duplicate_min = 2", true),
+            ("n_plus_one_min = 0", false),
+            ("n_plus_one_min = 1", true),
+            ("slow_query_ms = 0", false),
+            ("large_read_rows = 0", false),
+            ("max_queries = 0", false),
+            ("max_queries = 1", true),
+        ];
+        for (line, ok) in cases {
+            let src = format!("version = 35\n[insights.thresholds]\n{line}\n");
+            match Config::from_toml(&src) {
+                Ok(_) => assert!(ok, "{line} should be rejected"),
+                Err(ConfigError::Validate {
+                    reason: ValidateErrorReason::InsightsThresholdInvalid,
+                }) => assert!(!ok, "{line} should be accepted"),
+                Err(other) => panic!("{line}: unexpected {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -2031,6 +2565,7 @@ mod tests {
                 primary: None,
             },
         );
+        c.language = Some(yerd_core::Language::En);
         let current = c.to_toml().unwrap();
         let v22 = current.replacen(
             &format!("version = {}\n", crate::CURRENT_VERSION),
@@ -2052,6 +2587,7 @@ mod tests {
         c.php
             .settings
             .insert("ffi.enable".to_owned(), "On".to_owned());
+        c.language = Some(yerd_core::Language::En);
         let current = c.to_toml().unwrap();
         let v25 = current.replacen(
             &format!("version = {}\n", crate::CURRENT_VERSION),

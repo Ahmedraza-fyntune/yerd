@@ -10,8 +10,10 @@ use std::sync::atomic::AtomicU64;
 
 use serde::Deserialize;
 use yerd_core::node::{IndexRelease, MajorLine};
+use yerd_core::Language;
+use yerd_i18n::tr;
 
-use yerd_php::{current_os_arch, is_safe_member, Arch, Downloader, Os};
+use yerd_php::{current_os_arch, Arch, Downloader, Os};
 use yerd_platform::PlatformDirs;
 
 use yerd_platform::node::InstalledNode;
@@ -88,7 +90,7 @@ async fn fetch_index(dl: &dyn Downloader) -> Result<Vec<Release>, ToolError> {
 
 /// Install the latest LTS and retain the previous releases.
 pub async fn install(dirs: &PlatformDirs, dl: &dyn Downloader) -> Result<(), ToolError> {
-    let version = install_version(dirs, dl, None, None).await?;
+    let version = install_version(dirs, dl, None, Language::En, None).await?;
     let root = dirs.data.join("tools/node");
     std::fs::create_dir_all(&root).map_err(|e| ToolError::Io(e.to_string()))?;
     std::fs::write(root.join(".default"), version).map_err(|e| ToolError::Io(e.to_string()))
@@ -101,9 +103,10 @@ pub async fn install_version(
     dirs: &PlatformDirs,
     dl: &dyn Downloader,
     selector: Option<&str>,
+    lang: Language,
     progress: Option<&ProgressTx>,
 ) -> Result<String, ToolError> {
-    install_release(dirs, dl, selector, progress)
+    install_release(dirs, dl, selector, lang, progress)
         .await
         .map(|installed| installed.exact)
 }
@@ -122,6 +125,7 @@ pub(crate) async fn install_release(
     dirs: &PlatformDirs,
     dl: &dyn Downloader,
     selector: Option<&str>,
+    lang: Language,
     progress: Option<&ProgressTx>,
 ) -> Result<NodeInstall, ToolError> {
     if let Some(selector) = selector {
@@ -131,7 +135,11 @@ pub(crate) async fn install_release(
     let key = host_index_key().ok_or(ToolError::UnsupportedHost("Node.js"))?;
     note(
         progress,
-        format!("Resolving Node {}", selector.unwrap_or("lts/*")),
+        tr!(
+            lang,
+            "daemon-tools-node-resolving",
+            selector = selector.unwrap_or("lts/*")
+        ),
     );
     let releases: Vec<Release> = fetch_index(dl)
         .await?
@@ -169,45 +177,66 @@ pub(crate) async fn install_release(
     let want_sha = sha_for_asset(&String::from_utf8_lossy(&sums), &asset)
         .ok_or_else(|| ToolError::Download(format!("node: {asset} not in SHASUMS256.txt")))?;
 
-    note(progress, format!("Downloading {asset}"));
-    let bytes = match progress {
+    note(
+        progress,
+        tr!(
+            lang,
+            "daemon-tools-node-downloading",
+            asset = asset.as_str()
+        ),
+    );
+    let downloads = crate::download::downloads_dir(dirs);
+    let archive = match progress {
         Some(tx) => {
             let last = AtomicU64::new(u64::MAX);
             let cb = |done: u64, total: Option<u64>| {
                 crate::php_install::emit_byte_progress(tx, &asset, done, total, &last);
             };
-            dl.download_with_progress(&tarball_url, &cb).await
+            crate::download::fetch(dl, &downloads, &tarball_url, &cb).await
         }
-        None => dl.download(&tarball_url).await,
+        None => {
+            crate::download::fetch(dl, &downloads, &tarball_url, &crate::download::no_progress)
+                .await
+        }
     }
     .map_err(|e| ToolError::Download(format!("{asset}: {e}")))?;
-    note(progress, "Verifying SHA-256");
-    verify_sha256(&bytes, &want_sha, &asset)?;
+    note(progress, tr!(lang, "daemon-tools-node-verifying"));
+    super::go::off_executor(|| verify_sha256(&archive, &want_sha, &asset))?;
 
-    note(progress, "Unpacking");
-    stage_at(
-        &yerd_platform::node::versions_dir(dirs).join(&exact),
-        &exact,
-        |staging| {
-            unpack_tar_gz(&bytes, staging, &asset)?;
-            let bin = super::extract_root_dir(staging)?.join("bin");
-            if ["node", "npm", "npx"]
-                .iter()
-                .any(|name| !bin.join(name).is_file())
-            {
-                return Err(ToolError::Unpack(
-                    "Node archive is missing node/npm/npx".to_owned(),
-                ));
-            }
-            if let Some(codename) = &codename {
-                std::fs::write(staging.join(".lts"), codename)
-                    .map_err(|e| ToolError::Io(e.to_string()))?;
-            }
-            Ok(())
-        },
-    )?;
+    note(progress, tr!(lang, "daemon-tools-node-unpacking"));
+    super::go::off_executor(|| {
+        stage_at(
+            &yerd_platform::node::versions_dir(dirs).join(&exact),
+            &exact,
+            |staging| {
+                super::unpack_tar_gz(super::open_archive(&archive)?, staging, &asset)?;
+                let bin = super::extract_root_dir(staging)?.join("bin");
+                if ["node", "npm", "npx"]
+                    .iter()
+                    .any(|name| !bin.join(name).is_file())
+                {
+                    return Err(ToolError::Unpack(
+                        "Node archive is missing node/npm/npx".to_owned(),
+                    ));
+                }
+                if let Some(codename) = &codename {
+                    std::fs::write(staging.join(".lts"), codename)
+                        .map_err(|e| ToolError::Io(e.to_string()))?;
+                }
+                Ok(())
+            },
+        )
+    })?;
     tracing::info!(version = %version, "installed Node.js");
-    note(progress, format!("Installed Node {exact}"));
+    note(
+        progress,
+        tr!(
+            lang,
+            "daemon-tools-installed-version",
+            tool = "Node",
+            version = exact.as_str()
+        ),
+    );
     Ok(NodeInstall { exact, latest })
 }
 
@@ -334,38 +363,6 @@ pub(crate) fn shim_links(dirs: &PlatformDirs, configured: Option<&str>) -> Vec<(
         .collect()
 }
 
-/// Safely unpack a Node `.tar.gz` full tree into `dest`, preserving permissions
-/// and the internal npm/npx symlinks. Member *names* are validated against
-/// traversal; the sha256 verification above is the integrity boundary.
-fn unpack_tar_gz(gz_bytes: &[u8], dest: &Path, label: &str) -> Result<(), ToolError> {
-    let decoder = flate2::read::GzDecoder::new(gz_bytes);
-    let mut archive = tar::Archive::new(decoder);
-    archive.set_preserve_permissions(true);
-    let entries = archive
-        .entries()
-        .map_err(|e| ToolError::Unpack(format!("{label}: {e}")))?;
-    for entry in entries {
-        let mut entry = entry.map_err(|e| ToolError::Unpack(format!("{label}: {e}")))?;
-        let path = entry
-            .path()
-            .map_err(|e| ToolError::Unpack(format!("{label}: {e}")))?
-            .into_owned();
-        let name = path.to_string_lossy().into_owned();
-        if !is_safe_member(&name) {
-            return Err(ToolError::Unpack(format!("unsafe archive member {name:?}")));
-        }
-        let out = dest.join(&path);
-        if let Some(parent) = out.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| ToolError::Unpack(format!("{}: {e}", parent.display())))?;
-        }
-        entry
-            .unpack(&out)
-            .map_err(|e| ToolError::Unpack(format!("{name}: {e}")))?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
@@ -411,6 +408,45 @@ mod tests {
                 .unwrap();
         }
         tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpack_keeps_npm_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut file = tar::Header::new_gnu();
+        file.set_mode(0o644);
+        file.set_size(3);
+        file.set_cksum();
+        tar.append_data(
+            &mut file,
+            "node-v1/lib/node_modules/npm/bin/npm-cli.js",
+            &b"cli"[..],
+        )
+        .unwrap();
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Symlink);
+        link.set_mode(0o777);
+        link.set_size(0);
+        tar.append_link(
+            &mut link,
+            "node-v1/bin/npm",
+            "../lib/node_modules/npm/bin/npm-cli.js",
+        )
+        .unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &tar.into_inner().unwrap()).unwrap();
+
+        super::super::unpack_tar_gz(gz.finish().unwrap().as_slice(), tmp.path(), "node.tar.gz")
+            .unwrap();
+
+        let npm = tmp.path().join("node-v1/bin/npm");
+        assert_eq!(
+            std::fs::read_link(&npm).unwrap(),
+            Path::new("../lib/node_modules/npm/bin/npm-cli.js")
+        );
+        assert_eq!(std::fs::read(&npm).unwrap(), b"cli");
     }
 
     #[async_trait::async_trait]
@@ -467,7 +503,7 @@ mod tests {
         let dirs = dirs(tmp.path());
         let dl = fake(false);
         assert_eq!(
-            install_version(&dirs, &dl, Some("v22"), None)
+            install_version(&dirs, &dl, Some("v22"), yerd_core::Language::En, None)
                 .await
                 .unwrap(),
             "22.9.0"
@@ -487,23 +523,35 @@ mod tests {
         );
         assert!(versions.iter().all(|v| v.lts));
         assert_eq!(
-            install_version(&dirs, &dl, Some("node"), None)
+            install_version(&dirs, &dl, Some("node"), yerd_core::Language::En, None)
                 .await
                 .unwrap(),
             "25.1.0"
         );
         let bad = fake(true);
-        assert!(install_version(&dirs, &bad, Some("22"), None)
-            .await
-            .is_err());
+        assert!(
+            install_version(&dirs, &bad, Some("22"), yerd_core::Language::En, None)
+                .await
+                .is_err()
+        );
         let old = yerd_platform::node::resolve(&dirs, "22").unwrap();
         assert_eq!(std::fs::read(old.bin.join("node")).unwrap(), b"fake");
         let invalid = fake(false);
-        assert!(install_version(&dirs, &invalid, Some("../24"), None)
-            .await
-            .is_err());
+        assert!(install_version(
+            &dirs,
+            &invalid,
+            Some("../24"),
+            yerd_core::Language::En,
+            None
+        )
+        .await
+        .is_err());
         assert!(invalid.requests.lock().unwrap().is_empty());
-        assert!(install_version(&dirs, &dl, Some("23"), None).await.is_err());
+        assert!(
+            install_version(&dirs, &dl, Some("23"), yerd_core::Language::En, None)
+                .await
+                .is_err()
+        );
         super::super::uninstall(&dirs, super::super::Tool::Node).unwrap();
         assert!(yerd_platform::node::installed(&dirs).is_empty());
     }
@@ -517,11 +565,19 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dirs = dirs(tmp.path());
         let dl = fake(false);
-        assert!(install_version(&dirs, &dl, Some("26"), None).await.is_err());
-        assert!(install_version(&dirs, &dl, Some("8"), None).await.is_err());
+        assert!(
+            install_version(&dirs, &dl, Some("26"), yerd_core::Language::En, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            install_version(&dirs, &dl, Some("8"), yerd_core::Language::En, None)
+                .await
+                .is_err()
+        );
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         assert_eq!(
-            install_version(&dirs, &dl, Some("22"), Some(&tx))
+            install_version(&dirs, &dl, Some("22"), yerd_core::Language::En, Some(&tx))
                 .await
                 .unwrap(),
             "22.9.0"
@@ -539,7 +595,9 @@ mod tests {
         );
         let installed = yerd_platform::node::resolve(&dirs, "22").unwrap();
         assert_eq!(installed.codename.as_deref(), Some("Jod"));
-        install_version(&dirs, &dl, Some("25"), None).await.unwrap();
+        install_version(&dirs, &dl, Some("25"), yerd_core::Language::En, None)
+            .await
+            .unwrap();
         let current = yerd_platform::node::resolve(&dirs, "25").unwrap();
         assert!(!current.lts);
         assert_eq!(current.codename, None);
@@ -552,7 +610,7 @@ mod tests {
         let dl = fake(false);
         for (selector, expected) in [("lts/jod", "22.9.0"), ("lts/KRYPTON", "24.2.0")] {
             assert_eq!(
-                install_version(&dirs, &dl, Some(selector), None)
+                install_version(&dirs, &dl, Some(selector), yerd_core::Language::En, None)
                     .await
                     .unwrap(),
                 expected
@@ -565,9 +623,11 @@ mod tests {
             "24.2.0"
         );
         for selector in ["lts/carbon", "lts/hydrogen", "lts/"] {
-            assert!(install_version(&dirs, &dl, Some(selector), None)
-                .await
-                .is_err());
+            assert!(
+                install_version(&dirs, &dl, Some(selector), yerd_core::Language::En, None)
+                    .await
+                    .is_err()
+            );
         }
     }
 
@@ -605,7 +665,9 @@ mod tests {
         let dirs = dirs(tmp.path());
         let dl = fake(false);
         let listed = latest_by_major(&available(&dl, &[], "2026-11-17").await.unwrap());
-        let installed = install_release(&dirs, &dl, Some("22"), None).await.unwrap();
+        let installed = install_release(&dirs, &dl, Some("22"), yerd_core::Language::En, None)
+            .await
+            .unwrap();
         assert_eq!(installed.exact, "22.9.0");
         assert_eq!(installed.latest, listed);
         assert_eq!(latest_patches(&dl).await.unwrap(), listed);

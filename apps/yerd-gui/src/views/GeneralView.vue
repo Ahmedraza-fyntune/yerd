@@ -11,17 +11,20 @@ import {
   TriangleAlert,
 } from "lucide-vue-next";
 import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { useI18n } from "vue-i18n";
 import { RouterLink } from "vue-router";
 
 import AboutSection from "@/components/AboutSection.vue";
 import NetworkProxyCard from "@/components/NetworkProxyCard.vue";
 import PageHeader from "@/components/PageHeader.vue";
+import SiteProcessDefaultsCard from "@/components/SiteProcessDefaultsCard.vue";
 import ConnectAgentDialog from "@/components/settings/ConnectAgentDialog.vue";
 import DiagnosticsDialog from "@/components/settings/DiagnosticsDialog.vue";
 import GuiLogsDialog from "@/components/settings/GuiLogsDialog.vue";
 import MadeByForjed from "@/components/settings/MadeByForjed.vue";
 import SettingRow from "@/components/settings/SettingRow.vue";
 import SettingsGroup from "@/components/settings/SettingsGroup.vue";
+import TldCard from "@/components/settings/TldCard.vue";
 import Button from "@/components/ui/Button.vue";
 import DialogFrame from "@/components/ui/DialogFrame.vue";
 import Input from "@/components/ui/Input.vue";
@@ -33,13 +36,16 @@ import { useDaemon } from "@/composables/useDaemon";
 import { MIN_PORT, MAX_PORT, useFallbackPorts } from "@/composables/useFallbackPorts";
 import { loadIdes, rescanIdes, useIdes } from "@/composables/useIdes";
 import { loadPlatform, usePlatform } from "@/composables/usePlatform";
+import { useTld } from "@/composables/useTld";
 import { useToast } from "@/composables/useToast";
 import { useAboutRequests, useUpdateCheck } from "@/composables/useUpdateCheck";
 import { useWideLayout } from "@/composables/useWideLayout";
+import { LANGUAGE_OPTIONS, parseLanguage, setLocale } from "@/i18n";
 import {
   cliPathStatus,
   daemonInfo,
   dumpsStatus,
+  getAppLifecycle,
   getAutostart,
   getPreferredIde,
   getTrayIconVariant,
@@ -50,21 +56,32 @@ import {
   setAutostartDaemon,
   setAutostartGui,
   setAutostartGuiMinimized,
+  setLanguage,
   setMcpEnabled,
   setPreferredIde,
+  setStartDaemonWithApp,
+  setStopDaemonOnQuit,
   setSymlinkProtection,
   setTrayIconVariant,
 } from "@/ipc/client";
-import type { AutostartState, CliPathStatus, TitleBarStyle, TrayIconVariant } from "@/ipc/types";
-import { SYSTEM_LABEL } from "@/lib/ideChoice";
+import type {
+  AppLifecycle,
+  AutostartState,
+  CliPathStatus,
+  Language,
+  TitleBarStyle,
+  TrayIconVariant,
+} from "@/ipc/types";
+import { systemLabel } from "@/lib/ideChoice";
 import { portFromAddr, settingsBanners } from "@/lib/settings";
 import { useTheme } from "@/lib/theme";
 import { useTitleBarStyle } from "@/lib/titleBarStyle";
 import { toastOnError } from "@/lib/toastActions";
-import { plural } from "@/lib/utils";
 
 const { connected, report, refresh: refreshStatus } = useDaemon();
+const tld = useTld();
 const toast = useToast();
+const { t, locale } = useI18n();
 const updates = useUpdateCheck();
 useAboutRequests(() => void updates.refreshCached());
 const { pref, setTheme } = useTheme();
@@ -72,6 +89,7 @@ const { style: titleBarStyle, setTitleBarStyle } = useTitleBarStyle();
 
 const busy = ref<string | null>(null);
 const autostart = ref<AutostartState | null>(null);
+const lifecycle = ref<AppLifecycle | null>(null);
 // Host platform - drives macOS-specific daemon copy (on macOS the daemon runs
 // as a background login item registered via SMAppService; see below) and
 // whether the Terminal CLI and Preferred editor rows are shown.
@@ -79,32 +97,51 @@ const { isMac, supportsPathInstall } = usePlatform();
 const { installedIdes } = useIdes();
 const cli = ref<CliPathStatus | null>(null);
 
-const themeOptions = [
-  { value: "system", label: "System" },
-  { value: "light", label: "Light" },
-  { value: "dark", label: "Dark" },
-] as const;
+const themeOptions = computed(() => [
+  { value: "system" as const, label: t("settings.general.theme.system") },
+  { value: "light" as const, label: t("settings.general.theme.light") },
+  { value: "dark" as const, label: t("settings.general.theme.dark") },
+]);
 
 const trayIconVariant = ref<TrayIconVariant>("auto");
-const trayIconOptions = [
-  { value: "auto", label: "Automatic" },
-  { value: "light-y", label: "Light Y" },
-  { value: "dark-y", label: "Dark Y" },
-  { value: "full", label: "Full icon" },
-] as const;
+const trayIconOptions = computed(() => [
+  { value: "auto" as const, label: t("settings.general.automatic") },
+  { value: "light-y" as const, label: t("settings.general.tray.lightY") },
+  { value: "dark-y" as const, label: t("settings.general.tray.darkY") },
+  { value: "full" as const, label: t("settings.general.tray.full") },
+]);
 
-const titleBarStyleOptions = [
-  { value: "auto", label: "Automatic" },
-  { value: "macos", label: "macOS" },
-  { value: "linux", label: "Linux" },
-  { value: "windows", label: "Windows" },
-] as const;
+const titleBarStyleOptions = computed(() => [
+  { value: "auto" as const, label: t("settings.general.automatic") },
+  { value: "macos" as const, label: "macOS" },
+  { value: "linux" as const, label: "Linux" },
+  { value: "windows" as const, label: "Windows" },
+]);
+
+const languageBusy = ref(false);
+const selectedLanguage = computed(() => parseLanguage(locale.value));
+
+/** Persist the language in the daemon, then switch this window at once (the
+ *  bridge also tells the other windows, the tray and the CLI follows the
+ *  config). */
+async function setLanguagePref(next: Language): Promise<void> {
+  languageBusy.value = true;
+  try {
+    await setLanguage(next);
+    setLocale(next);
+    toast.success(t("settings.language.changed"));
+  } catch (e) {
+    toast.error(t("settings.language.failed"), (e as IpcError).message);
+  } finally {
+    languageBusy.value = false;
+  }
+}
 
 async function setTitleBarStylePref(next: TitleBarStyle): Promise<void> {
   try {
     await setTitleBarStyle(next);
   } catch (e) {
-    toast.error("Couldn't change the title bar style", (e as IpcError).message);
+    toast.error(t("settings.general.errors.titleBar"), (e as IpcError).message);
   }
 }
 
@@ -128,7 +165,15 @@ async function loadAutostart(): Promise<void> {
   try {
     autostart.value = await getAutostart();
   } catch (e) {
-    toast.error("Couldn't load startup settings", (e as IpcError).message);
+    toast.error(t("settings.general.errors.loadStartup"), (e as IpcError).message);
+  }
+}
+
+async function loadLifecycle(): Promise<void> {
+  try {
+    lifecycle.value = await getAppLifecycle();
+  } catch (e) {
+    toast.error(t("settings.general.errors.loadStartup"), (e as IpcError).message);
   }
 }
 
@@ -136,7 +181,7 @@ async function loadTrayIconVariant(): Promise<void> {
   try {
     trayIconVariant.value = await getTrayIconVariant();
   } catch (e) {
-    toast.error("Couldn't load the tray icon setting", (e as IpcError).message);
+    toast.error(t("settings.general.errors.loadTray"), (e as IpcError).message);
   }
 }
 
@@ -147,7 +192,7 @@ async function setTrayIconVariantPref(variant: TrayIconVariant): Promise<void> {
     await setTrayIconVariant(variant);
   } catch (e) {
     trayIconVariant.value = previous;
-    toast.error("Couldn't change the tray icon", (e as IpcError).message);
+    toast.error(t("settings.general.errors.tray"), (e as IpcError).message);
   }
 }
 
@@ -157,9 +202,9 @@ async function setTrayIconVariantPref(variant: TrayIconVariant): Promise<void> {
 const preferredIde = ref("auto");
 
 const preferredIdeOptions = computed(() => [
-  { value: "auto", label: "Auto-detect" },
+  { value: "auto", label: t("settings.general.editor.autoDetect") },
   ...installedIdes.value.map((ide) => ({ value: ide.id, label: ide.label })),
-  { value: "system", label: SYSTEM_LABEL },
+  { value: "system", label: systemLabel() },
 ]);
 
 // A native <select> renders blank when its value matches no option, so an
@@ -174,7 +219,7 @@ async function loadPreferredIde(): Promise<void> {
   try {
     preferredIde.value = (await getPreferredIde()) ?? "auto";
   } catch (e) {
-    toast.error("Couldn't load the preferred editor", (e as IpcError).message);
+    toast.error(t("settings.general.errors.loadEditor"), (e as IpcError).message);
   }
 }
 
@@ -185,7 +230,7 @@ async function setPreferredIdePref(next: string): Promise<void> {
     await setPreferredIde(next === "auto" ? null : next);
   } catch (e) {
     preferredIde.value = previous;
-    toast.error("Couldn't change the preferred editor", (e as IpcError).message);
+    toast.error(t("settings.general.errors.editor"), (e as IpcError).message);
   }
 }
 
@@ -200,12 +245,12 @@ async function rescanEditors(): Promise<void> {
   try {
     const found = await rescanIdes();
     toast.success(
-      found === 0 ? "No editors found" : `Found ${plural(found, "editor", "editors")}`,
+      found === 0 ? t("settings.general.editor.noneFound") : t("settings.general.editor.found", found),
       undefined,
       RESCAN_TOAST_MS,
     );
   } catch (e) {
-    toast.error("Couldn't detect installed editors", (e as IpcError).message);
+    toast.error(t("settings.general.errors.detectEditors"), (e as IpcError).message);
   } finally {
     busy.value = null;
   }
@@ -229,7 +274,7 @@ async function toggleCliPath(): Promise<void> {
       await installCliToPath();
     }
   } catch (e) {
-    toast.error("Couldn't update the yerd CLI on PATH", (e as IpcError).message);
+    toast.error(t("settings.general.errors.cliPath"), (e as IpcError).message);
   } finally {
     busy.value = null;
     await loadCli();
@@ -237,11 +282,12 @@ async function toggleCliPath(): Promise<void> {
 }
 
 async function openApproval(): Promise<void> {
-  await toastOnError("Couldn't open Login Items", () => openLoginItems());
+  await toastOnError(t("settings.general.errors.loginItems"), () => openLoginItems());
 }
 
 onMounted(() => {
   loadAutostart();
+  void loadLifecycle();
   void loadPlatform();
   loadCli();
   void loadTrayIconVariant();
@@ -274,12 +320,12 @@ const dumpsPortSaved = ref("");
 const applicationPortsOpen = ref(false);
 
 /** The five port inputs in drawn order; `web` marks the HTTP/HTTPS pair. */
-const portFields = [
+const portFields = computed(() => [
   {
     id: "ap-http",
     label: "HTTP",
     model: fbHttp,
-    aria: "Rootless HTTP port",
+    aria: t("settings.general.ports.httpAria"),
     placeholder: "8080",
     web: true,
   },
@@ -287,7 +333,7 @@ const portFields = [
     id: "ap-https",
     label: "HTTPS",
     model: fbHttps,
-    aria: "Rootless HTTPS port",
+    aria: t("settings.general.ports.httpsAria"),
     placeholder: "8443",
     web: true,
   },
@@ -295,27 +341,27 @@ const portFields = [
     id: "ap-dns",
     label: "DNS",
     model: dnsPort,
-    aria: "DNS responder port",
+    aria: t("settings.general.ports.dnsAria"),
     placeholder: "1053",
     web: false,
   },
   {
     id: "ap-mail",
-    label: "Mail (SMTP)",
+    label: t("settings.general.ports.mail"),
     model: mailPort,
-    aria: "Mail server port",
+    aria: t("settings.general.ports.mailAria"),
     placeholder: "2525",
     web: false,
   },
   {
     id: "ap-dumps",
-    label: "Dumps",
+    label: t("settings.general.ports.dumps"),
     model: dumpsPort,
-    aria: "Dump server port",
+    aria: t("settings.general.ports.dumpsAria"),
     placeholder: "2304",
     web: false,
   },
-];
+]);
 
 /**
  * Loads the five ports and snapshots them as saved. HTTP/HTTPS and DNS come from
@@ -399,19 +445,19 @@ function openApplicationPorts(): void {
   if (!portsElevated.value && webPortsChanged.value) {
     const err = validateFallbackPorts(Number(fbHttp.value), Number(fbHttps.value));
     if (err) {
-      toast.error("Invalid ports", err);
+      toast.error(t("settings.general.ports.invalid"), err);
       return;
     }
   }
   for (const [label, ref_, saved] of [
     ["DNS", dnsPort, dnsPortSaved],
-    ["mail", mailPort, mailPortSaved],
-    ["dumps", dumpsPort, dumpsPortSaved],
+    [t("fallbackPorts.labelMail"), mailPort, mailPortSaved],
+    [t("fallbackPorts.labelDumps"), dumpsPort, dumpsPortSaved],
   ] as const) {
     if (ref_.value !== saved.value) {
       const err = validateLoopback(label, Number(ref_.value));
       if (err) {
-        toast.error("Invalid ports", err);
+        toast.error(t("settings.general.ports.invalid"), err);
         return;
       }
     }
@@ -448,9 +494,12 @@ async function confirmApplicationPorts(): Promise<void> {
       dnsPortSaved.value = dnsPort.value;
       mailPortSaved.value = mailPort.value;
       dumpsPortSaved.value = dumpsPort.value;
-      toast.success("Ports updated", "Yerd restarted with the new ports.");
+      toast.success(t("settings.general.ports.updated"), t("settings.general.ports.updatedBody"));
     } else {
-      toast.error("Couldn't apply the new ports", res.message ?? "The daemon is still degraded.");
+      toast.error(
+        t("settings.general.ports.failed"),
+        res.message ?? t("settings.general.ports.stillDegraded"),
+      );
     }
   } finally {
     busy.value = null;
@@ -490,19 +539,13 @@ async function toggleMcp(on: boolean): Promise<void> {
     await setMcpEnabled(on);
     mcpEnabled.value = on;
     if (on) {
-      toast.success(
-        "AI agents enabled",
-        "Register Yerd with your agent using the command.",
-      );
+      toast.success(t("settings.general.mcp.enabled"), t("settings.general.mcp.enabledBody"));
     } else {
-      toast.info(
-        "AI agents disabled",
-        "Agent sessions started from now on can't use Yerd's tools.",
-      );
+      toast.info(t("settings.general.mcp.disabled"), t("settings.general.mcp.disabledBody"));
     }
     await refreshStatus();
   } catch (e) {
-    toast.error("Couldn't change AI agent access", (e as IpcError).message);
+    toast.error(t("settings.general.errors.mcp"), (e as IpcError).message);
   } finally {
     busy.value = null;
   }
@@ -529,18 +572,18 @@ async function toggleSymlinkProtection(on: boolean): Promise<void> {
     symlinkProtection.value = on;
     if (on) {
       toast.success(
-        "Symlink protection enabled",
-        "Symlinks resolving outside a site's root are blocked again.",
+        t("settings.general.symlink.enabled"),
+        t("settings.general.symlink.enabledBody"),
       );
     } else {
       toast.info(
-        "Symlink protection disabled",
-        "Symlinks resolving outside a site's root are now served for every site.",
+        t("settings.general.symlink.disabled"),
+        t("settings.general.symlink.disabledBody"),
       );
     }
     await refreshStatus();
   } catch (e) {
-    toast.error("Couldn't change symlink protection", (e as IpcError).message);
+    toast.error(t("settings.general.errors.symlink"), (e as IpcError).message);
   } finally {
     busy.value = null;
   }
@@ -557,7 +600,7 @@ async function toggleDaemonLogin(on: boolean): Promise<void> {
   try {
     await setAutostartDaemon(on);
   } catch (e) {
-    toast.error("Couldn't change daemon autostart", (e as IpcError).message);
+    toast.error(t("settings.general.errors.daemonAutostart"), (e as IpcError).message);
   } finally {
     busy.value = null;
     await loadAutostart();
@@ -569,7 +612,7 @@ async function toggleGuiLogin(on: boolean): Promise<void> {
   try {
     await setAutostartGui(on);
   } catch (e) {
-    toast.error("Couldn't change app autostart", (e as IpcError).message);
+    toast.error(t("settings.general.errors.guiAutostart"), (e as IpcError).message);
   } finally {
     busy.value = null;
     await loadAutostart();
@@ -581,17 +624,41 @@ async function toggleGuiMinimized(on: boolean): Promise<void> {
   try {
     await setAutostartGuiMinimized(on);
   } catch (e) {
-    toast.error("Couldn't change the minimized option", (e as IpcError).message);
+    toast.error(t("settings.general.errors.minimized"), (e as IpcError).message);
   } finally {
     busy.value = null;
     await loadAutostart();
+  }
+}
+
+async function toggleStartWithApp(on: boolean): Promise<void> {
+  busy.value = "app:daemon-start";
+  try {
+    await setStartDaemonWithApp(on);
+  } catch (e) {
+    toast.error(t("settings.general.errors.daemonWithApp"), (e as IpcError).message);
+  } finally {
+    busy.value = null;
+    await loadLifecycle();
+  }
+}
+
+async function toggleStopOnQuit(on: boolean): Promise<void> {
+  busy.value = "app:daemon-stop";
+  try {
+    await setStopDaemonOnQuit(on);
+  } catch (e) {
+    toast.error(t("settings.general.errors.daemonStopOnQuit"), (e as IpcError).message);
+  } finally {
+    busy.value = null;
+    await loadLifecycle();
   }
 }
 </script>
 
 <template>
   <div class="flex h-full min-h-0 flex-col">
-    <PageHeader title="Settings" />
+    <PageHeader :title="$t('nav.settings')" />
 
     <div class="flex min-h-0 flex-1" :data-layout="wide ? 'wide' : 'compact'">
       <div
@@ -631,88 +698,128 @@ async function toggleGuiMinimized(on: boolean): Promise<void> {
               class="mt-3"
               @click="openApproval"
             >
-              Open Login Items
+              {{ $t("settings.general.openLoginItems") }}
             </Button>
           </div>
         </div>
 
-        <SettingsGroup label="Startup">
-          <SettingRow label="Run the Yerd daemon at login">
+        <SettingsGroup :label="$t('settings.general.startup.group')">
+          <SettingRow :label="$t('settings.general.startup.daemon')">
             <template #description>
-              {{ autostart?.daemonSupported === false
-                ? "Unavailable - no per-user service manager on this system."
+              {{ autostart?.daemonSystemManaged
+                ? $t("settings.general.startup.daemonSystem")
+                : autostart?.daemonSupported === false
+                ? $t("settings.general.startup.daemonUnsupported")
                 : isMac
-                  ? "Serves your .test sites from login. Listed as “Yerd” in Login Items."
-                  : "Keeps your .test sites served after you log in." }}
+                  ? $t("settings.general.startup.daemonMac", { tld })
+                  : $t("settings.general.startup.daemonLinux", { tld }) }}
             </template>
             <template #control>
               <Switch
+                v-if="!autostart?.daemonSystemManaged"
                 :model-value="autostart?.daemon ?? false"
                 :disabled="busy === 'login:daemon' || autostart?.daemonSupported === false"
-                aria-label="Run the Yerd daemon in the background"
+                :aria-label="$t('settings.general.startup.daemonAria')"
                 @update:model-value="toggleDaemonLogin"
               />
             </template>
           </SettingRow>
-          <SettingRow label="Open the Yerd app at login">
-            <template #description>Show this window when you log in.</template>
+          <SettingRow :label="$t('settings.general.startup.gui')">
+            <template #description>{{ $t("settings.general.startup.guiDescription") }}</template>
             <template #control>
               <Switch
                 :model-value="autostart?.gui ?? false"
                 :disabled="busy === 'login:gui'"
-                aria-label="Start the Yerd app at login"
+                :aria-label="$t('settings.general.startup.guiAria')"
                 @update:model-value="toggleGuiLogin"
               />
             </template>
           </SettingRow>
-          <SettingRow label="Start minimized">
-            <template #description>Launch hidden to the tray instead.</template>
+          <SettingRow :label="$t('settings.general.startup.minimized')">
+            <template #description>{{ $t("settings.general.startup.minimizedDescription") }}</template>
             <template #control>
               <Switch
                 :model-value="autostart?.guiMinimized ?? false"
                 :disabled="busy === 'login:gui-min' || !autostart?.gui"
-                aria-label="Start the Yerd app minimized"
+                :aria-label="$t('settings.general.startup.minimizedAria')"
                 @update:model-value="toggleGuiMinimized"
+              />
+            </template>
+          </SettingRow>
+          <SettingRow :label="$t('settings.general.startup.daemonWithApp')">
+            <template #description>{{ $t("settings.general.startup.daemonWithAppDescription") }}</template>
+            <template #control>
+              <Switch
+                :model-value="lifecycle?.startDaemonWithApp ?? true"
+                :disabled="busy === 'app:daemon-start'"
+                :aria-label="$t('settings.general.startup.daemonWithAppAria')"
+                @update:model-value="toggleStartWithApp"
+              />
+            </template>
+          </SettingRow>
+          <SettingRow :label="$t('settings.general.startup.daemonStopOnQuit')">
+            <template #description>{{ $t("settings.general.startup.daemonStopOnQuitDescription") }}</template>
+            <template #control>
+              <Switch
+                :model-value="lifecycle?.stopDaemonOnQuit ?? false"
+                :disabled="busy === 'app:daemon-stop'"
+                :aria-label="$t('settings.general.startup.daemonStopOnQuitAria')"
+                @update:model-value="toggleStopOnQuit"
               />
             </template>
           </SettingRow>
         </SettingsGroup>
 
-        <SettingsGroup label="Appearance">
-          <SettingRow label="Theme">
-            <template #description>Match your system, or force light or dark.</template>
+        <SettingsGroup :label="$t('settings.general.appearance')">
+          <SettingRow :label="$t('settings.language.label')">
+            <template #description>{{ $t("settings.language.description") }}</template>
+            <template #control>
+              <span :title="running ? undefined : $t('common.daemonNotRunning')">
+                <Select
+                  :model-value="selectedLanguage"
+                  :options="LANGUAGE_OPTIONS"
+                  :disabled="!running || languageBusy"
+                  :aria-label="$t('settings.language.label')"
+                  class="h-[34px] w-[200px]"
+                  @update:model-value="setLanguagePref"
+                />
+              </span>
+            </template>
+          </SettingRow>
+          <SettingRow :label="$t('settings.general.theme.label')">
+            <template #description>{{ $t("settings.general.theme.description") }}</template>
             <template #control>
               <SegmentedControl
                 :model-value="pref"
                 :options="themeOptions"
                 size="md"
                 variant="plain"
-                aria-label="Theme"
+                :aria-label="$t('settings.general.theme.label')"
                 @update:model-value="onThemeChange"
               />
             </template>
           </SettingRow>
-          <SettingRow label="Tray icon">
+          <SettingRow :label="$t('settings.general.tray.label')">
             <template #description>
-              {{ isMac ? "Icon shown in the menu bar." : "Icon shown in the system tray." }}
+              {{ isMac ? $t("settings.general.tray.descriptionMac") : $t("settings.general.tray.description") }}
             </template>
             <template #control>
               <Select
                 :model-value="trayIconVariant"
                 :options="trayIconOptions"
-                aria-label="Tray icon"
+                :aria-label="$t('settings.general.tray.label')"
                 class="h-[34px] w-[200px]"
                 @update:model-value="setTrayIconVariantPref"
               />
             </template>
           </SettingRow>
-          <SettingRow label="Title bar">
-            <template #description>Window control style.</template>
+          <SettingRow :label="$t('settings.general.titleBar.label')">
+            <template #description>{{ $t("settings.general.titleBar.description") }}</template>
             <template #control>
               <Select
                 :model-value="titleBarStyle"
                 :options="titleBarStyleOptions"
-                aria-label="Title bar"
+                :aria-label="$t('settings.general.titleBar.label')"
                 class="h-[34px] w-[200px]"
                 @update:model-value="setTitleBarStylePref"
               />
@@ -720,13 +827,13 @@ async function toggleGuiMinimized(on: boolean): Promise<void> {
           </SettingRow>
           <!-- Same macOS-or-Linux predicate as the PATH install: host editor
                launching has no Windows adapter either. -->
-          <SettingRow v-if="supportsPathInstall" label="Preferred editor">
-            <template #description>Opened by a site's editor button. Sites can override it.</template>
+          <SettingRow v-if="supportsPathInstall" :label="$t('settings.general.editor.label')">
+            <template #description>{{ $t("settings.general.editor.description") }}</template>
             <template #control>
               <Select
                 :model-value="preferredIdeSelection"
                 :options="preferredIdeOptions"
-                aria-label="Preferred editor"
+                :aria-label="$t('settings.general.editor.label')"
                 class="h-[34px] w-[200px]"
                 @update:model-value="setPreferredIdePref"
               />
@@ -735,18 +842,18 @@ async function toggleGuiMinimized(on: boolean): Promise<void> {
                 size="sm"
                 class="h-[34px]"
                 :disabled="busy === 'ide:rescan'"
-                title="Look for installed editors again"
+                :title="$t('settings.general.editor.rescanTitle')"
                 @click="rescanEditors"
               >
                 <Spinner v-if="busy === 'ide:rescan'" class="size-4" />
                 <RefreshCw v-else />
-                Rescan
+                {{ $t("settings.general.editor.rescan") }}
               </Button>
             </template>
           </SettingRow>
         </SettingsGroup>
 
-        <SettingsGroup v-if="running" label="Application ports">
+        <SettingsGroup v-if="running" :label="$t('settings.general.ports.group')">
           <div class="grid grid-cols-5 gap-3 px-[18px] pb-4 pt-4">
             <div
               v-for="field in portFields"
@@ -791,16 +898,16 @@ async function toggleGuiMinimized(on: boolean): Promise<void> {
               data-testid="ports-elevated"
             >
               <Lock class="size-3.5 shrink-0 text-brand" aria-hidden="true" />
-              HTTP and HTTPS are pinned to the 80/443 redirect.
+              {{ $t("settings.general.ports.pinned") }}
               <RouterLink
                 to="/doctor"
                 class="inline-flex items-center gap-1 font-medium text-brand hover:underline"
               >
-                Open Doctor <ArrowRight class="size-3.5" />
+                {{ $t("settings.general.ports.openDoctor") }} <ArrowRight class="size-3.5" />
               </RouterLink>
             </p>
             <p v-else class="min-w-0 text-[12.5px] text-faint">
-              Saving any change restarts the daemon. HTTP and HTTPS must be {{ MIN_PORT }} or above.
+              {{ $t("settings.general.ports.hint", { min: MIN_PORT }) }}
             </p>
             <Button
               size="sm"
@@ -810,17 +917,19 @@ async function toggleGuiMinimized(on: boolean): Promise<void> {
             >
               <Spinner v-if="busy === 'application-ports'" class="size-4" />
               <RotateCw v-else />
-              Save &amp; restart
+              {{ $t("settings.general.ports.saveRestart") }}
             </Button>
           </div>
         </SettingsGroup>
 
-        <SettingsGroup label="Integrations and security">
-          <SettingRow label="AI agents (MCP)" description-id="mcp-enabled-desc">
+        <TldCard v-if="running" />
+
+        <SettingsGroup :label="$t('settings.general.integrations')">
+          <SettingRow :label="$t('settings.general.mcp.label')" description-id="mcp-enabled-desc">
             <template #description>
               {{ mcpEnabled
-                ? "Local agents can manage sites, PHP, proxies, mail and dumps. No tool deletes data."
-                : "Agents can't use Yerd's tools. Turning it on takes effect on a running agent's next tool call." }}
+                ? $t("settings.general.mcp.descriptionOn")
+                : $t("settings.general.mcp.descriptionOff") }}
             </template>
             <template #control>
               <Button
@@ -829,12 +938,12 @@ async function toggleGuiMinimized(on: boolean): Promise<void> {
                 size="sm"
                 @click="connectAgentOpen = true"
               >
-                <Plug /> Connect an agent
+                <Plug /> {{ $t("settings.general.mcp.connect") }}
               </Button>
               <Switch
                 :model-value="mcpEnabled"
                 :disabled="busy === 'mcp' || !connected"
-                aria-label="Enable Yerd's MCP server"
+                :aria-label="$t('settings.general.mcp.aria')"
                 aria-describedby="mcp-enabled-desc"
                 @update:model-value="toggleMcp"
               />
@@ -843,11 +952,11 @@ async function toggleGuiMinimized(on: boolean): Promise<void> {
           <!-- `yerd` itself is already on PATH on a packaged Linux install, but
                this also puts the PHP/tool shims dir on PATH, so it's still
                useful there. -->
-          <SettingRow v-if="supportsPathInstall" label="Terminal CLI">
+          <SettingRow v-if="supportsPathInstall" :label="$t('settings.general.cli.label')">
             <template #description>
               {{ cli?.installed
-                ? "The yerd command is installed on your PATH."
-                : "Adds yerd and your installed tools (php, composer, ...) to your shell PATH." }}
+                ? $t("settings.general.cli.installed")
+                : $t("settings.general.cli.notInstalled") }}
             </template>
             <template #control>
               <Button
@@ -859,21 +968,21 @@ async function toggleGuiMinimized(on: boolean): Promise<void> {
                 <Spinner v-if="busy === 'cli:path'" class="size-4" />
                 <Trash2 v-else-if="cli?.installed" />
                 <Download v-else />
-                {{ cli?.installed ? "Remove" : "Install" }}
+                {{ cli?.installed ? $t("common.remove") : $t("common.install") }}
               </Button>
             </template>
           </SettingRow>
-          <SettingRow label="Symlink protection" description-id="symlink-protection-desc">
+          <SettingRow :label="$t('settings.general.symlink.label')" description-id="symlink-protection-desc">
             <template #description>
               {{ symlinkProtection
-                ? "Block files reached through symlinks that point outside a site's folder."
-                : "The proxy will serve files reached through a symlink even when the target is outside a site's folder (e.g. a shared theme). Only turn this off for directories you trust; combined with a public tunnel it can expose files beyond the site root." }}
+                ? $t("settings.general.symlink.descriptionOn")
+                : $t("settings.general.symlink.descriptionOff") }}
             </template>
             <template #control>
               <Switch
                 :model-value="symlinkProtection"
                 :disabled="busy === 'symlink-protection' || !connected"
-                aria-label="Symlink protection"
+                :aria-label="$t('settings.general.symlink.label')"
                 aria-describedby="symlink-protection-desc"
                 @update:model-value="onSymlinkProtectionToggle"
               />
@@ -882,6 +991,8 @@ async function toggleGuiMinimized(on: boolean): Promise<void> {
         </SettingsGroup>
 
         <NetworkProxyCard v-if="running" />
+
+        <SiteProcessDefaultsCard v-if="running" />
 
         <MadeByForjed v-if="!wide" class="pt-2 text-center" />
       </div>
@@ -906,37 +1017,44 @@ async function toggleGuiMinimized(on: boolean): Promise<void> {
 
     <DialogFrame
       v-model:open="applicationPortsOpen"
-      title="Change application ports?"
+      :title="$t('settings.general.ports.confirmTitle')"
       width="md"
     >
       <p class="text-[13px] text-muted-foreground">
-        Saving applies your port changes and restarts the daemon. This briefly stops all
-        <strong class="text-foreground">.test</strong> sites, DNS, PHP pools and this
-        connection. It returns in a few seconds.
+        <i18n-t scope="global" keypath="settings.general.ports.confirmBody" tag="span">
+          <template #tld><strong class="text-foreground">.{{ tld }}</strong></template>
+        </i18n-t>
       </p>
       <template #footer>
-        <Button variant="outline" @click="applicationPortsOpen = false">Cancel</Button>
-        <Button @click="confirmApplicationPorts"><RotateCw /> Save &amp; restart</Button>
+        <Button variant="outline" @click="applicationPortsOpen = false">{{ $t("common.cancel") }}</Button>
+        <Button @click="confirmApplicationPorts">
+          <RotateCw /> {{ $t("settings.general.ports.saveRestart") }}
+        </Button>
       </template>
     </DialogFrame>
 
     <DialogFrame
       v-model:open="symlinkProtectionOffOpen"
-      title="Turn off symlink protection?"
+      :title="$t('settings.general.symlink.confirmTitle')"
       width="md"
     >
       <p class="text-[13px] text-muted-foreground">
-        This lowers protection for <strong class="text-foreground">every</strong> site, not
-        just one. The proxy will serve any file reached through a symlink whose target sits
-        outside a site's folder.
+        <i18n-t scope="global" keypath="settings.general.symlink.confirmBody" tag="span">
+          <template #every>
+            <strong class="text-foreground">{{ $t("settings.general.symlink.every") }}</strong>
+          </template>
+        </i18n-t>
       </p>
       <p class="mt-3 text-[13px] text-muted-foreground">
-        If a site is shared over a public tunnel, those files become reachable beyond your
-        machine. Only turn this off for directories you trust.
+        {{ $t("settings.general.symlink.confirmTunnel") }}
       </p>
       <template #footer>
-        <Button variant="outline" @click="symlinkProtectionOffOpen = false">Cancel</Button>
-        <Button variant="destructive" @click="confirmDisableSymlinkProtection">Turn off</Button>
+        <Button variant="outline" @click="symlinkProtectionOffOpen = false">
+          {{ $t("common.cancel") }}
+        </Button>
+        <Button variant="destructive" @click="confirmDisableSymlinkProtection">
+          {{ $t("settings.general.symlink.turnOff") }}
+        </Button>
       </template>
     </DialogFrame>
   </div>

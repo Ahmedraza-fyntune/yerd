@@ -1,5 +1,6 @@
 import { computed, onUnmounted, ref } from "vue";
 
+import { t } from "@/i18n";
 import { useOperations } from "@/composables/useOperations";
 import { invalidate } from "@/composables/useResource";
 import type { StarterId } from "@/composables/useSiteStarters";
@@ -30,6 +31,39 @@ export function phaseStatus(
   return "todo";
 }
 
+const PHASE_KEYS: Record<string, string> = {
+  Starting: "siteCreate.progress.phases.starting",
+  Preflight: "siteCreate.progress.phases.preflight",
+  "Provisioning database": "siteCreate.progress.phases.provisioningDatabase",
+  Scaffolding: "siteCreate.progress.phases.scaffolding",
+  "Downloading WordPress": "siteCreate.progress.phases.downloadingWordPress",
+  "Downloading the Laravel CLI": "siteCreate.progress.phases.downloadingLaravelCli",
+  Configuring: "siteCreate.progress.phases.configuring",
+  Installing: "siteCreate.progress.phases.installing",
+  Migrating: "siteCreate.progress.phases.migrating",
+  Registering: "siteCreate.progress.phases.registering",
+};
+
+const INSTALLING_PREFIX = "Installing ";
+
+/**
+ * A create job's phase, worded for display. Phase names are wire tokens
+ * matched against the job's phase, so only their display is translated:
+ * "Installing <tool>" keeps the tool's product name, and a name this list
+ * doesn't know is shown as the daemon sent it. `url` fills the Done row.
+ */
+export function phaseLabel(p: string, url = ""): string {
+  if (p === "Done") return t("siteCreate.progress.phases.readyAt", { url });
+  const key = PHASE_KEYS[p];
+  if (key) return t(key);
+  if (p.startsWith(INSTALLING_PREFIX)) {
+    return t("siteCreate.progress.phases.installingName", {
+      name: p.slice(INSTALLING_PREFIX.length),
+    });
+  }
+  return p;
+}
+
 /**
  * What the dialog needs to redraw a create it didn't start: a remounted New
  * site dialog restores its form from this and shows the job's progress.
@@ -45,6 +79,9 @@ export interface CreateSiteSnapshot {
   domain: string;
   /** The Done screen's one-line summary, as it read when the create started. */
   doneSummary: string;
+  /** The progress phases, as they read when the create started (Laravel
+   *  Rust's depend on the database chosen). */
+  phases: string[];
 }
 
 export interface CreateSiteJobOptions {
@@ -102,15 +139,20 @@ function reset(): void {
 function finish(final: JobState, message: string | null): void {
   if (finishedAt.value === null) finishedAt.value = Date.now();
   useOperations().end(OPERATION_ID);
-  const domain = snapshot.value?.domain ?? "the site";
+  const domain = snapshot.value?.domain ?? t("siteCreate.progress.theSite");
   if (final === "succeeded") {
     if (viewer) viewer.onCreated();
     else void invalidate("sites");
   }
   if (viewer?.isOpen()) return;
   const toast = useToast();
-  if (final === "succeeded") toast.success(`${domain} is ready`);
-  else if (final === "failed") toast.error(`Couldn't create ${domain}`, message ?? "creation failed");
+  if (final === "succeeded") toast.success(t("siteCreate.progress.isReady", { domain }));
+  else if (final === "failed") {
+    toast.error(
+      t("siteCreate.progress.createFailed", { domain }),
+      message ?? t("siteCreate.progress.createFailedDetail"),
+    );
+  }
 }
 
 function poll(): void {
@@ -126,7 +168,7 @@ function poll(): void {
       state.value = r.state;
       error.value = r.error;
       if (r.state === "running") {
-        useOperations().update(OPERATION_ID, { detail: r.phase });
+        useOperations().update(OPERATION_ID, { detail: phaseLabel(r.phase) });
         pollTimer = setTimeout(poll, 600);
         return;
       }
@@ -148,7 +190,11 @@ async function start(spec: CreateSiteSpec, snap: CreateSiteSnapshot): Promise<vo
   started.value = true;
   startedAt.value = Date.now();
   snapshot.value = snap;
-  useOperations().begin({ id: OPERATION_ID, kind: "site-create", label: `Creating ${snap.domain}` });
+  useOperations().begin({
+    id: OPERATION_ID,
+    kind: "site-create",
+    label: t("siteCreate.dialog.creating", { domain: snap.domain }),
+  });
   try {
     const id = await createSite(spec);
     if (gen !== generation) return;

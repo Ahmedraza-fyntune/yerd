@@ -1,3 +1,4 @@
+import { t } from "@/i18n";
 import type { ElevateTarget, StatusReport } from "@/ipc/types";
 
 /**
@@ -63,45 +64,42 @@ export function privilegeItems(
   return [
     {
       key: "trust",
-      label: "Local CA trusted",
+      label: t("elevation.trustLabel"),
       value: r.ca.trusted_system,
       fixable: r.ca.trusted_system !== true,
       unelevatable: r.ca.trusted_system === true && !(isMac && systemTrustRemains),
       target: "trust",
-      yes: "trusted",
-      no: "not trusted",
-      note:
-        isMac && systemTrustRemains
-          ? "Trusted system-wide (via Terminal) - run `sudo yerd unelevate trust` to remove it."
-          : undefined,
+      yes: t("elevation.trusted"),
+      no: t("elevation.notTrusted"),
+      note: isMac && systemTrustRemains ? t("elevation.trustSystemWideNote") : undefined,
     },
     {
       key: "resolver",
-      label: ".test resolver installed",
+      label: t("elevation.resolverLabel", { tld: r.tld }),
       value: r.resolver_installed,
       fixable: r.resolver_installed !== true,
       unelevatable: r.resolver_installed === true,
       target: "resolver",
-      yes: "installed",
-      no: "not installed",
+      yes: t("elevation.installed"),
+      no: t("elevation.notInstalled"),
     },
     {
       key: "ports",
-      label: "Privileged ports 80/443",
+      label: t("elevation.portsLabel"),
       value: r.web_unbound ? false : portsElevated(r),
       fixable: r.web_unbound ? !isMac : !portsElevated(r),
       unelevatable: r.port_redirect === true && isMac,
       target: "ports",
-      yes: r.port_redirect === true && privilegedFallback(r) ? "redirected" : "bound",
+      yes:
+        r.port_redirect === true && privilegedFallback(r)
+          ? t("elevation.redirected")
+          : t("elevation.bound"),
       no: r.web_unbound
         ? isMac
-          ? "not serving - set working ports first"
-          : "not serving - elevate to bind 80/443"
-        : "fell back to high ports",
-      note:
-        r.web_unbound && isMac
-          ? "Yerd couldn't bind its web ports. Set working ports in Settings, then elevate."
-          : undefined,
+          ? t("elevation.notServingMac")
+          : t("elevation.notServingLinux")
+        : t("elevation.fellBack"),
+      note: r.web_unbound && isMac ? t("elevation.webUnboundNote") : undefined,
     },
   ];
 }
@@ -110,10 +108,20 @@ export function privilegeItems(
 export function privilegeStatus(item: PrivilegeItem): string {
   if (item.value === true) return item.yes;
   if (item.value === false) return item.no;
-  return "unknown";
+  return t("elevation.unknown");
 }
 
 /** True when any OS privilege still offers a fix (any `privilegeItems` row is `fixable`). */
 export function needsElevation(r: StatusReport, isMac: boolean): boolean {
   return privilegeItems(r, isMac, false).some((i) => i.fixable);
+}
+
+/**
+ * Whether an elevated run failed because the OS password prompt was dismissed
+ * (or, under pkexec, denied). Matches the bridge's `elevate.rs` messages, which
+ * are fixed English text: "authorization was dismissed" from osascript and
+ * "authorization was dismissed or denied" from pkexec.
+ */
+export function isAuthorizationDismissed(e: unknown): boolean {
+  return e instanceof Error && e.message.startsWith("authorization was dismissed");
 }

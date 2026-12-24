@@ -131,6 +131,13 @@ pub enum CoreError {
         input: String,
     },
 
+    /// A string was not a [`Language`](crate::Language) code.
+    #[error("invalid language {input:?}: expected en, fr, es, nl, de, or zh")]
+    InvalidLanguage {
+        /// The raw input.
+        input: String,
+    },
+
     /// A string failed to parse as an outbound
     /// [`ProxyUrl`](crate::network::ProxyUrl). Carries no input, so the message
     /// can never echo a proxy password.
@@ -139,6 +146,82 @@ pub enum CoreError {
         /// Why it failed.
         reason: ProxyUrlErrorReason,
     },
+
+    /// A site-process definition, setting or global default failed validation
+    /// (see [`crate::site_process`]).
+    #[error("invalid site process {input:?}: {reason}")]
+    InvalidSiteProcess {
+        /// The raw value (or field name) that failed validation.
+        input: String,
+        /// Why it failed.
+        reason: SiteProcessErrorReason,
+    },
+}
+
+/// Specific failure modes for [`crate::site_process`] validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SiteProcessErrorReason {
+    /// The process name was not `[a-z0-9][a-z0-9_-]{0,31}`.
+    InvalidName,
+    /// The command was empty after trimming.
+    EmptyCommand,
+    /// The command held a control, tab or invisible formatting character.
+    CommandHiddenCharacter,
+    /// The working directory was empty, not a safe relative path, or held a
+    /// control or invisible formatting character.
+    InvalidCwd,
+    /// A `run` process carried a readiness check (only `daemon` may).
+    ReadinessOnRun,
+    /// A `tcp` readiness check named port 0.
+    ZeroPort,
+    /// A `file` readiness check was empty, not a safe relative path, or held a
+    /// control or invisible formatting character.
+    InvalidReadyFile,
+    /// A `delay` readiness check was zero seconds.
+    ZeroDelay,
+    /// A stop grace period was zero seconds.
+    ZeroStopGrace,
+    /// An idle timeout was zero minutes.
+    ZeroIdleTimeout,
+    /// Two processes on one site share a name.
+    DuplicateName,
+    /// A stop signal was not `TERM`, `INT` or `QUIT`.
+    UnknownStopSignal,
+    /// A global default was zero.
+    ZeroDefault,
+    /// A global-default field name was not recognised.
+    UnknownDefaultField,
+}
+
+impl fmt::Display for SiteProcessErrorReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::InvalidName => {
+                "name must be 1-32 characters of a-z, 0-9, '_' or '-', starting with a letter or digit"
+            }
+            Self::EmptyCommand => "command must not be empty",
+            Self::CommandHiddenCharacter => {
+                "command must not contain control, tab or invisible formatting characters"
+            }
+            Self::InvalidCwd => {
+                "working directory must be a relative path inside the site with no '..' component"
+            }
+            Self::ReadinessOnRun => "only daemon processes can have a readiness check",
+            Self::ZeroPort => "readiness port must be in 1..=65535",
+            Self::InvalidReadyFile => {
+                "readiness file must be a relative path with no '..' component"
+            }
+            Self::ZeroDelay => "readiness delay must be greater than zero",
+            Self::ZeroStopGrace => "stop grace must be greater than zero",
+            Self::ZeroIdleTimeout => "idle timeout must be greater than zero",
+            Self::DuplicateName => "a process with this name already exists on the site",
+            Self::UnknownStopSignal => "stop signal must be TERM, INT or QUIT",
+            Self::ZeroDefault => "value must be greater than zero",
+            Self::UnknownDefaultField => "unknown site-process default",
+        };
+        f.write_str(msg)
+    }
 }
 
 /// Specific failure modes for outbound [`ProxyUrl`](crate::network::ProxyUrl)
@@ -396,6 +479,19 @@ pub enum TldErrorReason {
     LeadingOrTrailingHyphen,
     /// Total input length exceeded 253 bytes (RFC 1035).
     TooLong,
+    /// A selectable TLD must be a single DNS label.
+    MultiLabel,
+    /// The label is reserved for other uses (`local`, `localhost`).
+    Reserved,
+    /// The label is a live public (ICANN) TLD.
+    PublicSuffix,
+    /// The label looks like a number (all digits, or `0x` plus hex digits),
+    /// so URL parsers would read names under it as IPv4 addresses.
+    Numeric,
+    /// The label starts with the IDNA `xn--` prefix. Yerd has no Punycode
+    /// decoder, and browsers refuse such a label unless it decodes, so every
+    /// `xn--` label is refused for selection.
+    Punycode,
 }
 
 impl fmt::Display for TldErrorReason {
@@ -410,6 +506,11 @@ impl fmt::Display for TldErrorReason {
             Self::LabelTooLong => "tld label exceeds 63 bytes",
             Self::LeadingOrTrailingHyphen => "tld labels must not start or end with '-'",
             Self::TooLong => "tld exceeds 253 bytes",
+            Self::MultiLabel => "tld must be a single label",
+            Self::Reserved => "tld is reserved (local, localhost)",
+            Self::PublicSuffix => "tld is a public top-level domain",
+            Self::Numeric => "tld must not look like a number",
+            Self::Punycode => "tld must not be an xn-- (Punycode) label",
         };
         f.write_str(msg)
     }
@@ -534,6 +635,7 @@ mod tests {
     /// Acts as a tripwire: when a new variant is added without updating this
     /// test, coverage drops and the omission becomes visible.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn construct_every_error_variant() {
         let _ = CoreError::InvalidPhpVersion {
             input: "x".into(),
@@ -581,6 +683,11 @@ mod tests {
             TldErrorReason::LabelTooLong,
             TldErrorReason::LeadingOrTrailingHyphen,
             TldErrorReason::TooLong,
+            TldErrorReason::MultiLabel,
+            TldErrorReason::Reserved,
+            TldErrorReason::PublicSuffix,
+            TldErrorReason::Numeric,
+            TldErrorReason::Punycode,
         ] {
             assert!(!r.to_string().is_empty());
             let _debug = format!("{r:?}");
@@ -613,6 +720,7 @@ mod tests {
         }
 
         let _ = CoreError::InvalidProxyMode { input: "x".into() };
+        let _ = CoreError::InvalidLanguage { input: "x".into() };
         let _ = CoreError::InvalidProxyUrl {
             reason: ProxyUrlErrorReason::Empty,
         };
@@ -625,6 +733,30 @@ mod tests {
             ProxyUrlErrorReason::InvalidHost,
             ProxyUrlErrorReason::InvalidPort,
             ProxyUrlErrorReason::RedactedPasswordChanged,
+        ] {
+            assert!(!r.to_string().is_empty());
+            let _debug = format!("{r:?}");
+        }
+
+        let _ = CoreError::InvalidSiteProcess {
+            input: "x".into(),
+            reason: SiteProcessErrorReason::InvalidName,
+        };
+        for r in [
+            SiteProcessErrorReason::InvalidName,
+            SiteProcessErrorReason::EmptyCommand,
+            SiteProcessErrorReason::CommandHiddenCharacter,
+            SiteProcessErrorReason::InvalidCwd,
+            SiteProcessErrorReason::ReadinessOnRun,
+            SiteProcessErrorReason::ZeroPort,
+            SiteProcessErrorReason::InvalidReadyFile,
+            SiteProcessErrorReason::ZeroDelay,
+            SiteProcessErrorReason::ZeroStopGrace,
+            SiteProcessErrorReason::ZeroIdleTimeout,
+            SiteProcessErrorReason::DuplicateName,
+            SiteProcessErrorReason::UnknownStopSignal,
+            SiteProcessErrorReason::ZeroDefault,
+            SiteProcessErrorReason::UnknownDefaultField,
         ] {
             assert!(!r.to_string().is_empty());
             let _debug = format!("{r:?}");

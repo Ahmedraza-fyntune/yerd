@@ -244,7 +244,10 @@ pub fn run(
         return ExitCode::from(1);
     }
     if let Err(e) = reverify(staged) {
-        eprintln!("yerd: update verification failed: {e}");
+        eprintln!(
+            "yerd: {}",
+            crate::t!("cli-system-update-verification-failed", error = e)
+        );
         return ExitCode::from(1);
     }
     if kind == StagedArtifact::HeadlessTarGz {
@@ -255,15 +258,18 @@ pub fn run(
         StagedArtifact::Deb => apply_linux(staged, relaunch_gui),
         StagedArtifact::Pacman => apply_linux_pacman(staged, relaunch_gui),
         StagedArtifact::Rpm => apply_linux_rpm(staged, relaunch_gui),
-        _ => Err("unknown staged artifact kind from the daemon".to_owned()),
+        _ => Err(crate::t!("cli-system-update-unknown-kind")),
     };
     match result {
         Ok(()) => {
-            println!("yerd: update applied; Yerd is restarting");
+            println!(
+                "yerd: {}",
+                crate::t!("cli-system-update-applied-restarting")
+            );
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("yerd: update failed: {e}");
+            eprintln!("yerd: {}", crate::t!("cli-system-update-failed", error = e));
             if relaunch_gui {
                 let _ = relaunch_gui_app();
             }
@@ -283,22 +289,16 @@ fn preflight(kind: StagedArtifact, mode: Result<InstallMode, ReceiptError>) -> R
 /// mismatch means the CLI and the daemon belong to different installs.
 fn check_kind(kind: StagedArtifact, mode: InstallMode) -> Result<(), String> {
     match (kind, mode) {
-        (StagedArtifact::HeadlessTarGz, InstallMode::Package) => Err(
-            "this yerd belongs to a different install than the daemon (a headless install); \
-             run the headless install's `yerd update --yes` instead"
-                .to_owned(),
-        ),
+        (StagedArtifact::HeadlessTarGz, InstallMode::Package) => {
+            Err(crate::t!("cli-system-update-kind-headless-daemon"))
+        }
         (
             StagedArtifact::AppTarGz
             | StagedArtifact::Deb
             | StagedArtifact::Pacman
             | StagedArtifact::Rpm,
             InstallMode::Headless,
-        ) => Err(
-            "this yerd is a headless install but the daemon belongs to the desktop app; \
-             use the desktop app's updater instead"
-                .to_owned(),
-        ),
+        ) => Err(crate::t!("cli-system-update-kind-desktop-daemon")),
         _ => Ok(()),
     }
 }
@@ -333,11 +333,9 @@ fn ensure_package_location() -> Result<(), String> {
     if is_package_location(&exe) {
         Ok(())
     } else {
-        Err(format!(
-            "{} is not a package install (expected under /usr/bin); refusing to install a \
-             system package from here. If this is a headless install, reinstall it with the \
-             install script",
-            exe.display()
+        Err(crate::t!(
+            "cli-system-update-not-package-install",
+            path = exe.display().to_string()
         ))
     }
 }
@@ -390,7 +388,13 @@ fn restart_daemon() {
     if let Some(yerdd) = sibling_yerdd() {
         let ctl = yerd_service_ctl::ServiceCtl::new(yerdd);
         if let Err(e) = ctl.restart() {
-            eprintln!("yerd: daemon restart reported: {e} (it may auto-start)");
+            eprintln!(
+                "yerd: {}",
+                crate::t!(
+                    "cli-system-update-daemon-restart-reported",
+                    error = e.to_string()
+                )
+            );
         }
     }
 }
@@ -481,9 +485,9 @@ fn apply_macos(staged: &Path, relaunch_gui: bool, gui_owns_daemon: bool) -> Resu
         .to_path_buf();
 
     if !bundle.starts_with("/Applications/") {
-        return Err(format!(
-            "Yerd must be in /Applications to self-update (it is at {}); move it there first",
-            bundle.display()
+        return Err(crate::t!(
+            "cli-system-update-not-in-applications",
+            path = bundle.display().to_string()
         ));
     }
     let parent = bundle
@@ -491,10 +495,9 @@ fn apply_macos(staged: &Path, relaunch_gui: bool, gui_owns_daemon: bool) -> Resu
         .ok_or_else(|| "bundle has no parent dir".to_owned())?
         .to_path_buf();
     if !dir_is_writable(&parent) {
-        return Err(format!(
-            "{} is not writable by you; elevated self-update is not yet wired — \
-             reinstall from the .dmg",
-            parent.display()
+        return Err(crate::t!(
+            "cli-system-update-dir-not-writable",
+            path = parent.display().to_string()
         ));
     }
 
@@ -667,7 +670,7 @@ fn apply_linux(staged: &Path, relaunch_gui: bool) -> Result<(), String> {
         .status()
         .map_err(|e| format!("spawning pkexec: {e}"))?;
     if !status.success() {
-        return Err("privileged install (pkexec) failed or was cancelled".to_owned());
+        return Err(crate::t!("cli-system-update-pkexec-failed"));
     }
     restart_services(relaunch_gui);
     Ok(())
@@ -731,7 +734,7 @@ fn apply_linux_pacman(staged: &Path, relaunch_gui: bool) -> Result<(), String> {
         .status()
         .map_err(|e| format!("spawning pkexec: {e}"))?;
     if !status.success() {
-        return Err("privileged install (pkexec) failed or was cancelled".to_owned());
+        return Err(crate::t!("cli-system-update-pkexec-failed"));
     }
     restart_services(relaunch_gui);
     Ok(())
@@ -816,7 +819,7 @@ fn apply_linux_rpm(staged: &Path, relaunch_gui: bool) -> Result<(), String> {
         .status()
         .map_err(|e| format!("spawning pkexec: {e}"))?;
     if !status.success() {
-        return Err("privileged install (pkexec) failed or was cancelled".to_owned());
+        return Err(crate::t!("cli-system-update-pkexec-failed"));
     }
     restart_services(relaunch_gui);
     Ok(())
@@ -1196,25 +1199,28 @@ const UPDATE_LOCK: &str = "yerd-update.lock";
 fn finish_headless(result: Result<HeadlessRestart, String>) -> ExitCode {
     match result {
         Ok(HeadlessRestart::Restarted) => {
-            println!("yerd: update applied; the daemon restarted on the new version");
+            println!(
+                "yerd: {}",
+                crate::t!("cli-system-update-applied-daemon-restarted")
+            );
             ExitCode::SUCCESS
         }
         Ok(HeadlessRestart::NotRunning) => {
             println!(
-                "yerd: update applied; the daemon isn't running and will use the new version \
-                 when it next starts"
+                "yerd: {}",
+                crate::t!("cli-system-update-applied-daemon-stopped")
             );
             ExitCode::SUCCESS
         }
         Ok(HeadlessRestart::Failed(e)) => {
             eprintln!(
-                "yerd: the update is installed, but restarting the daemon failed: {e}. \
-                 Run `yerd restart daemon` to load the new version"
+                "yerd: {}",
+                crate::t!("cli-system-update-installed-restart-failed", error = e)
             );
             ExitCode::from(1)
         }
         Err(e) => {
-            eprintln!("yerd: update failed: {e}");
+            eprintln!("yerd: {}", crate::t!("cli-system-update-failed", error = e));
             ExitCode::from(1)
         }
     }
@@ -1249,42 +1255,82 @@ pub(crate) fn check_daemon_dir(
     if Path::new(daemon_dir) == own_dir {
         return Ok(());
     }
-    Err(format!(
-        "the running daemon is from {daemon_dir}, a different install than this yerd ({}); \
-         run that install's `yerd update --yes` instead. Nothing was changed",
-        own_dir.display()
+    Err(crate::t!(
+        "cli-system-update-daemon-dir-mismatch",
+        daemon_dir = daemon_dir,
+        own_dir = own_dir.display().to_string()
     ))
 }
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 /// Refuse when the registered daemon service runs a `yerdd` from another
 /// directory: swapping this install's files would leave that daemon on its
-/// old version. No registration (a hand-started daemon) passes.
+/// old version. No registration (a hand-started daemon) passes, and so does a
+/// registered path that is a symlink to this install's `yerdd`.
 fn check_registered_dir(registered: Option<&Path>, dir: &Path) -> Result<(), String> {
     let Some(yerdd) = registered else {
         return Ok(());
     };
     let registered_dir = yerdd.parent().unwrap_or(yerdd);
     let same = registered_dir == dir
-        || std::fs::canonicalize(registered_dir).is_ok_and(|canon| canon == dir);
+        || std::fs::canonicalize(registered_dir).is_ok_and(|canon| canon == dir)
+        || std::fs::canonicalize(yerdd).is_ok_and(|canon| canon == dir.join("yerdd"));
     if same {
         Ok(())
     } else {
-        Err(format!(
-            "the daemon service runs {}, from a different install than this yerd ({}); run \
-             that install's `yerd update --yes` instead. Nothing was changed",
-            yerdd.display(),
-            dir.display()
+        Err(crate::t!(
+            "cli-system-update-service-dir-mismatch",
+            yerdd = yerdd.display().to_string(),
+            dir = dir.display().to_string()
         ))
     }
 }
 
-/// The `yerdd` the registered daemon service runs: the systemd user unit's
+/// The `yerdd` the registered daemon service runs: the systemd unit's
 /// `ExecStart=` on Linux, the program of the system launchd daemon on macOS.
 #[cfg(target_os = "linux")]
 fn registered_service_yerdd() -> Option<PathBuf> {
-    let unit = std::fs::read_to_string(yerd_service_ctl::systemd_unit_path()?).ok()?;
-    yerd_service_ctl::unit_exec_start(&unit).map(PathBuf::from)
+    let user_unit = yerd_service_ctl::systemd_unit_path()
+        .filter(|path| path.exists())
+        .map(|path| std::fs::read_to_string(path).unwrap_or_default());
+    let system_exec = || {
+        Path::new(yerd_service_ctl::SYSTEM_UNIT_PATH)
+            .is_file()
+            .then(loaded_exec_start)
+            .flatten()
+    };
+    effective_unit_yerdd(user_unit, system_exec)
+}
+
+/// The `ExecStart=` that systemd has loaded for `yerd.service`, with drop-ins
+/// applied. `None` when no user manager answers or the unit isn't loaded.
+#[cfg(target_os = "linux")]
+fn loaded_exec_start() -> Option<String> {
+    let out = std::process::Command::new("systemctl")
+        .args(["--user", "show", "yerd", "--property=ExecStart"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    yerd_service_ctl::shown_exec_start(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Pure: the `yerdd` that systemd runs for `yerd.service`. A user unit
+/// (`user_unit`, present even when unreadable) shadows the system
+/// configuration's unit. The system unit counts only through the command that
+/// systemd has loaded (`system_exec`), never through its file, since a drop-in
+/// can replace the file's `ExecStart=`. Without a loaded command it passes as
+/// unregistered: when no user manager answers, the restart after an update
+/// starts this install's `yerdd` directly. The command must be a plain absolute
+/// path, since a wrapper can't be compared with the install dir.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn effective_unit_yerdd(
+    user_unit: Option<String>,
+    system_exec: impl FnOnce() -> Option<String>,
+) -> Option<PathBuf> {
+    if let Some(unit) = user_unit {
+        return yerd_service_ctl::unit_exec_start(&unit).map(PathBuf::from);
+    }
+    yerd_service_ctl::plain_exec_path(&system_exec()?).map(PathBuf::from)
 }
 
 #[cfg(target_os = "macos")]
@@ -1308,9 +1354,9 @@ fn lock_install_dir(dir: &Path) -> Result<std::fs::File, String> {
         .map_err(|e| format!("opening {}: {e}", path.display()))?;
     match file.try_lock_exclusive() {
         Ok(true) => Ok(file),
-        Ok(false) => Err(format!(
-            "another update of {} is in progress; nothing was changed",
-            dir.display()
+        Ok(false) => Err(crate::t!(
+            "cli-system-update-in-progress",
+            path = dir.display().to_string()
         )),
         Err(e) => Err(format!("locking {}: {e}", path.display())),
     }
@@ -1417,9 +1463,11 @@ fn restart_after_headless_swap(dir: &Path, had_port_cap: bool) -> HeadlessRestar
     };
     if had_port_cap {
         println!(
-            "yerd: the update reset the port capability on yerdd; to bind 80/443 again, run \
-             `sudo {0}/yerd elevate ports`, then `{0}/yerd restart daemon`",
-            dir.display()
+            "yerd: {}",
+            crate::t!(
+                "cli-system-update-port-capability-reset",
+                dir = dir.display().to_string()
+            )
         );
     }
     outcome
@@ -1446,11 +1494,7 @@ fn restart_after_headless_swap(_dir: &Path, _had_port_cap: bool) -> HeadlessRest
     }
     let before = match rt.block_on(crate::fetch_boot_id()) {
         Ok(Some(id)) => id,
-        Ok(None) => {
-            return HeadlessRestart::Failed(
-                "the daemon did not report a boot id, so the restart can't be confirmed".to_owned(),
-            )
-        }
+        Ok(None) => return HeadlessRestart::Failed(crate::t!("cli-system-update-no-boot-id")),
         Err(e) => return HeadlessRestart::Failed(format!("reading the daemon's boot id: {e}")),
     };
     match rt.block_on(crate::restart_and_await_boot_change(Some(before))) {
@@ -1789,6 +1833,51 @@ mod tests {
         let err = check_daemon_dir(Some("/opt/yerd"), Some(own)).unwrap_err();
         assert!(err.contains("/opt/yerd"), "{err}");
         assert!(err.contains("Nothing was changed"), "{err}");
+    }
+
+    #[test]
+    fn effective_unit_yerdd_table() {
+        let user = "[Service]\nExecStart=/home/u/.yerd/bin/yerdd serve\n";
+        let system = "/opt/yerd/yerdd";
+        let cases = [
+            (None, None, None),
+            (Some(user), None, Some("/home/u/.yerd/bin/yerdd")),
+            (Some(user), Some(system), Some("/home/u/.yerd/bin/yerdd")),
+            (None, Some(system), Some("/opt/yerd/yerdd")),
+            (Some(""), Some(system), None),
+            (None, Some("/usr/bin/env A=1 /opt/yerd/yerdd"), None),
+        ];
+        for (user_unit, system_exec, want) in cases {
+            let got = effective_unit_yerdd(user_unit.map(str::to_owned), || {
+                system_exec.map(str::to_owned)
+            });
+            assert_eq!(
+                got.as_deref(),
+                want.map(Path::new),
+                "{user_unit:?} {system_exec:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_registered_dir_follows_a_symlink_to_this_installs_yerdd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap().join("bin");
+        let links = tmp.path().join("links");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&links).unwrap();
+        std::fs::write(dir.join("yerdd"), b"").unwrap();
+        std::fs::write(links.join("other-yerdd"), b"").unwrap();
+        std::fs::write(dir.join("yerdd.previous"), b"").unwrap();
+        std::os::unix::fs::symlink(dir.join("yerdd"), links.join("yerdd")).unwrap();
+        std::os::unix::fs::symlink(dir.join("yerdd.previous"), links.join("old-yerdd")).unwrap();
+        assert_eq!(
+            check_registered_dir(Some(&links.join("yerdd")), &dir),
+            Ok(())
+        );
+        assert!(check_registered_dir(Some(&links.join("other-yerdd")), &dir).is_err());
+        assert!(check_registered_dir(Some(&links.join("old-yerdd")), &dir).is_err());
     }
 
     #[test]

@@ -1,13 +1,16 @@
 import { flushPromises, mount, type VueWrapper } from "@vue/test-utils";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from "vitest";
 import { createMemoryHistory, createRouter, type Router } from "vue-router";
 
 import type {
   Contributor,
+  NodeRelease,
+  PhpPoolStatus,
   ReleaseNotesEntry,
   ServiceStatus,
   SiteEntry,
   StatusReport,
+  ToolStatus,
 } from "@/ipc/types";
 
 const mocks = vi.hoisted(() => ({
@@ -21,10 +24,13 @@ const mocks = vi.hoisted(() => ({
   pickDirectory: vi.fn(),
   park: vi.fn(),
   setSiteFavourite: vi.fn(),
+  setPhp: vi.fn(),
   tunnelStatus: vi.fn(),
   startService: vi.fn(),
-  stopService: vi.fn(),
   restartService: vi.fn(),
+  restartPhp: vi.fn(),
+  listTools: vi.fn(),
+  listNode: vi.fn(),
   checkUpdates: vi.fn(),
   refresh: vi.fn(),
 }));
@@ -63,10 +69,13 @@ vi.mock("@/ipc/client", () => ({
   pickDirectory: mocks.pickDirectory,
   park: mocks.park,
   setSiteFavourite: mocks.setSiteFavourite,
+  setPhp: mocks.setPhp,
   tunnelStatus: mocks.tunnelStatus,
   startService: mocks.startService,
-  stopService: mocks.stopService,
   restartService: mocks.restartService,
+  restartPhp: mocks.restartPhp,
+  listTools: mocks.listTools,
+  listNode: mocks.listNode,
   checkUpdates: mocks.checkUpdates,
   cachedUpdateStatus: vi.fn(async () => null),
   applyUpdate: vi.fn(),
@@ -92,8 +101,14 @@ vi.mock("@tauri-apps/api/event", () => ({
 import * as daemonModule from "@/composables/useDaemon";
 import { useOnboarding } from "@/composables/useOnboarding";
 import { resetResourceCache } from "@/composables/useResource";
-import { servicesIntent } from "@/lib/shortcuts/servicesIntent";
+import { resetStoredExpanded } from "@/composables/useStoredExpanded";
+import { useToast } from "@/composables/useToast";
+import { phpSelectIntent } from "@/lib/shortcuts/phpIntent";
+import { servicesIntent, servicesSelectIntent } from "@/lib/shortcuts/servicesIntent";
 import { sitesIntent, sitesSelectIntent } from "@/lib/shortcuts/sitesIntent";
+
+import PhpVersionMenu from "@/components/sites/PhpVersionMenu.vue";
+import { router as appRouter } from "@/router";
 
 import OverviewView from "./OverviewView.vue";
 
@@ -186,7 +201,7 @@ let router: Router;
 async function mountView(): Promise<VueWrapper> {
   router = createRouter({
     history: createMemoryHistory(),
-    routes: ["/overview", "/sites", "/services", "/doctor", "/general", "/php"].map((path) => ({
+    routes: ["/overview", "/sites", "/services", "/doctor", "/general", "/php", "/node", "/tooling", "/mail"].map((path) => ({
       path,
       component: { template: "<div />" },
     })),
@@ -214,8 +229,24 @@ function bodyButton(text: string): HTMLElement {
   return found;
 }
 
+/** Minimal in-memory localStorage, as the jsdom unit env doesn't provide one. */
+function stubLocalStorage(): Map<string, string> {
+  const store = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => void store.set(k, v),
+    removeItem: (k: string) => void store.delete(k),
+    clear: () => store.clear(),
+  });
+  return store;
+}
+
+let storage: Map<string, string>;
+
 beforeEach(() => {
   vi.clearAllMocks();
+  storage = stubLocalStorage();
+  resetStoredExpanded();
   resetResourceCache();
   useOnboarding().needsOnboarding.value = false;
   daemon.connected.value = true;
@@ -239,13 +270,17 @@ beforeEach(() => {
   mocks.refresh.mockResolvedValue(undefined);
   mocks.tunnelStatus.mockResolvedValue({ type: "tunnels", tunnels: [], cloudflared: { installed: false } });
   mocks.startService.mockResolvedValue(undefined);
-  mocks.stopService.mockResolvedValue(undefined);
   mocks.restartService.mockResolvedValue(undefined);
+  mocks.restartPhp.mockResolvedValue(undefined);
+  mocks.listTools.mockResolvedValue([]);
+  mocks.listNode.mockResolvedValue([]);
   mocks.checkUpdates.mockResolvedValue({ available: false, channel: "stable", source: "live" });
   mocks.setSiteFavourite.mockResolvedValue(undefined);
   sitesIntent.value = null;
   sitesSelectIntent.value = null;
   servicesIntent.value = null;
+  servicesSelectIntent.value = null;
+  phpSelectIntent.value = null;
   Object.defineProperty(navigator, "clipboard", {
     configurable: true,
     value: { writeText: vi.fn().mockResolvedValue(undefined) },
@@ -257,6 +292,7 @@ afterEach(() => {
   wrapper = null;
   document.body.innerHTML = "";
   Reflect.deleteProperty(globalThis, "matchMedia");
+  vi.unstubAllGlobals();
 });
 
 function rowDomains(w: VueWrapper, scope = ""): string[] {
@@ -310,13 +346,15 @@ describe("OverviewView states", () => {
     expect(w.text()).toContain("Your sites and services come back once Yerd is running.");
     expect(w.text()).toContain("Release notes appear once Yerd is running.");
     expect(w.text()).toContain("Contributors appear once Yerd is running.");
-    expect(w.find('[data-testid="services-card"]').exists()).toBe(false);
+    expect(w.find('[data-testid="runtimes-card"]').exists()).toBe(false);
     expect(buttonByText(w, "New site").attributes("disabled")).toBeDefined();
     expect(buttonByText(w, "Add service").attributes("disabled")).toBeDefined();
     expect(mocks.releaseNotes).not.toHaveBeenCalled();
     expect(mocks.contributors).not.toHaveBeenCalled();
     expect(mocks.sitesAndParked).not.toHaveBeenCalled();
     expect(mocks.tunnelStatus).not.toHaveBeenCalled();
+    expect(mocks.listTools).not.toHaveBeenCalled();
+    expect(mocks.listNode).not.toHaveBeenCalled();
   });
 
   it("shows the serving environment strip", async () => {
@@ -422,6 +460,43 @@ describe("OverviewView action bar", () => {
     await w.get('[aria-label="GitHub"]').trigger("click");
     expect(mocks.openInBrowser).toHaveBeenCalledWith("https://github.com/forjedio/yerd");
   });
+
+  describe("with an update available", () => {
+    let push: MockInstance<typeof appRouter.push> | undefined;
+    let timeout: MockInstance<typeof globalThis.setTimeout> | undefined;
+
+    afterEach(() => {
+      push?.mockRestore();
+      timeout?.mockRestore();
+      const { toasts, dismiss } = useToast();
+      for (const t of [...toasts.value]) dismiss(t.id);
+    });
+
+    it("toasts a View update action that opens About and lingers 10s", async () => {
+      mocks.checkUpdates.mockResolvedValue({
+        available: true,
+        target: "2.1.0",
+        channel: "stable",
+        source: "live",
+      });
+      push = vi.spyOn(appRouter, "push").mockResolvedValue(undefined);
+      timeout = vi.spyOn(globalThis, "setTimeout");
+      const w = await mountView();
+      timeout.mockClear();
+
+      await w.get('[aria-label="Check for updates"]').trigger("click");
+      await flushPromises();
+
+      const toasts = useToast().toasts.value;
+      const toast = toasts[toasts.length - 1];
+      expect(toast?.title).toBe("Update available");
+      expect(toast?.action?.label).toBe("View update");
+      expect(timeout).toHaveBeenCalledWith(expect.any(Function), 10000);
+      toast?.action?.run();
+      expect(push).toHaveBeenCalledOnce();
+      expect(push).toHaveBeenCalledWith("/about");
+    });
+  });
 });
 
 describe("OverviewView pinned sites", () => {
@@ -479,9 +554,16 @@ describe("OverviewView pinned sites", () => {
     await flushPromises();
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith("/Users/me/Herd/alpha");
 
-    await row?.get('[data-testid="site-open"]').trigger("click");
+    expect(row?.find('[data-testid="site-open"]').exists()).toBe(false);
+    expect(row?.get('[data-testid="site-domain"]').element.tagName).toBe("BUTTON");
+    expect(row?.get('[data-testid="site-domain"]').attributes("aria-label")).toBe("Open alpha.test");
+    await row?.get('[data-testid="site-domain"]').trigger("click");
     await flushPromises();
     expect(mocks.openInBrowser).toHaveBeenCalledWith("https://alpha.test");
+
+    row?.get('[data-testid="site-domain"]').element.dispatchEvent(new MouseEvent("click", { detail: 2 }));
+    await flushPromises();
+    expect(mocks.openInBrowser).toHaveBeenCalledTimes(1);
 
     await row?.get('[data-testid="site-edit"]').trigger("click");
     await flushPromises();
@@ -503,6 +585,22 @@ describe("OverviewView pinned sites", () => {
 
     expect(mocks.setSiteFavourite).toHaveBeenCalledWith("alpha", false);
     expect(mocks.openInBrowser).not.toHaveBeenCalled();
+    expect(mocks.sitesAndParked.mock.calls.length).toBeGreaterThan(loads);
+  });
+
+  it("switches a site's PHP version from its pill, then reloads", async () => {
+    mocks.sitesAndParked.mockResolvedValue({
+      sites: sitesList(3, [site("alpha", { favourite: true })]),
+      parked: [],
+      groups: NO_GROUPS,
+    });
+    const w = await mountView();
+    const loads = mocks.sitesAndParked.mock.calls.length;
+
+    w.getComponent(PhpVersionMenu).vm.$emit("select", "8.4");
+    await flushPromises();
+
+    expect(mocks.setPhp).toHaveBeenCalledWith("alpha", "8.4");
     expect(mocks.sitesAndParked.mock.calls.length).toBeGreaterThan(loads);
   });
 
@@ -614,7 +712,32 @@ describe("OverviewView banner and dialogs", () => {
   });
 });
 
-describe("OverviewView services card", () => {
+function pool(version: string, overrides: Partial<PhpPoolStatus> = {}): PhpPoolStatus {
+  return {
+    version,
+    installed_patch: `${version}.1`,
+    state: "running",
+    pid: null,
+    listen: null,
+    rss_bytes: null,
+    update_available: null,
+    ...overrides,
+  };
+}
+
+function tool(id: string, overrides: Partial<ToolStatus> = {}): ToolStatus {
+  return { id, display_name: id, installed: false, version: null, binaries: [], ...overrides } as ToolStatus;
+}
+
+function nodeRelease(version: string, isDefault = false): NodeRelease {
+  return { version, lts: true, default: isDefault, uninstall_blocked: false } as NodeRelease;
+}
+
+function runtimeKeys(w: VueWrapper): string[] {
+  return w.findAll('[data-testid="runtime-row"]').map((r) => r.attributes("data-runtime") ?? "");
+}
+
+describe("OverviewView runtimes card", () => {
   beforeEach(() => {
     daemon.report.value = makeReport({
       services: [
@@ -627,45 +750,155 @@ describe("OverviewView services card", () => {
 
   it("lists installed services with their state", async () => {
     const w = await mountView();
-    const card = w.get('[data-testid="services-card"]');
+    const card = w.get('[data-testid="runtimes-card"]');
 
-    expect(card.get('[data-testid="services-summary"]').text()).toBe("1 of 2 running");
+    expect(card.get('[data-testid="runtimes-summary"]').text()).toBe("1 running · 1 stopped");
     const rows = card.findAll('[data-testid="service-row"]');
     expect(rows.map((r) => r.attributes("data-service"))).toEqual(["mysql", "s3"]);
     expect(rows[0]?.text()).toContain(":3306");
     expect(rows[1]?.text()).toContain("stopped");
-    expect(card.get('a[href="/services"]').text()).toContain("Manage");
+    expect(card.find('a[href="/services"]').exists()).toBe(false);
   });
 
-  it("restarts, stops and starts a service, then refreshes", async () => {
+  it("restarts and starts a service, then refreshes, and opens a stopped one", async () => {
     const w = await mountView();
 
+    expect(w.find('[aria-label="Stop MySQL"]').exists()).toBe(false);
     await w.get('[aria-label="Restart MySQL"]').trigger("click");
     await flushPromises();
     expect(mocks.restartService).toHaveBeenCalledWith("mysql");
-    await w.get('[aria-label="Stop MySQL"]').trigger("click");
-    await flushPromises();
-    expect(mocks.stopService).toHaveBeenCalledWith("mysql");
     await w.get('[aria-label="Start S3 storage"]').trigger("click");
     await flushPromises();
     expect(mocks.startService).toHaveBeenCalledWith("s3");
-    expect(mocks.refresh).toHaveBeenCalledTimes(3);
+    expect(mocks.refresh).toHaveBeenCalledTimes(2);
+    await w.get('[aria-label="Open S3 storage"]').trigger("click");
+    await flushPromises();
+    expect(servicesSelectIntent.value).toBe("s3");
+    expect(router.currentRoute.value.path).toBe("/services");
   });
 
-  it("names each per-site instance by its site's domain", async () => {
+  it("puts each per-site instance's domain behind a help tooltip", async () => {
     daemon.report.value = makeReport({
       services: [
+        service("mysql", "MySQL", "running", 3306),
         { ...service("reverb:blog", "Reverb", "running", 8080), site: "blog" },
         { ...service("reverb:shop", "Reverb", "running", 8081), site: "shop" },
       ],
     });
     const w = await mountView();
 
-    const sites = w.findAll('[data-testid="service-site"]').map((s) => s.text());
-    expect(sites).toEqual(["blog.test", "shop.test"]);
+    const hints = w.findAll('[data-testid="service-site-help"]').map((b) => b.attributes("aria-label"));
+    expect(hints).toEqual(["Runs for blog.test", "Runs for shop.test"]);
+    expect(w.find('[data-testid="service-site"]').exists()).toBe(false);
+    expect(w.get('[data-service="mysql"]').find('[data-testid="service-site-help"]').exists()).toBe(false);
     await w.get('[aria-label="Restart Reverb shop.test"]').trigger("click");
     await flushPromises();
     expect(mocks.restartService).toHaveBeenCalledWith("reverb:shop");
+  });
+
+  it("lists PHP versions with default, site counts and the update hint", async () => {
+    daemon.report.value = makeReport({
+      default_php: "8.5",
+      php: [pool("8.4", { state: "stopped" }), pool("8.5"), pool("8.3", { update_available: "8.3.30" })],
+    });
+    mocks.sitesAndParked.mockResolvedValue({
+      sites: [site("a"), site("b"), site("c", { php: "8.3" })],
+      parked: ["/Users/me/Herd"],
+      groups: NO_GROUPS,
+    });
+    const w = await mountView();
+
+    expect(runtimeKeys(w)).toEqual(["php:8.5", "php:8.4", "php:8.3"]);
+    const states = w.findAll('[data-testid="runtime-state"]');
+    expect(states.map((s) => s.text())).toEqual(["default · 2 sites", "no sites", "1 site · update"]);
+    expect(states[2]?.classes()).toContain("text-warning");
+    expect(w.find('[aria-label="Restart PHP 8.4"]').exists()).toBe(false);
+    await w.get('[aria-label="Restart PHP 8.5"]').trigger("click");
+    await flushPromises();
+    expect(mocks.restartPhp).toHaveBeenCalledWith("8.5");
+    expect(mocks.restartPhp).toHaveBeenCalledOnce();
+    expect(mocks.refresh).toHaveBeenCalled();
+  });
+
+  it("lists Node, Bun, Go and Rust but never other tools", async () => {
+    mocks.listTools.mockResolvedValue([
+      tool("composer", { installed: true, version: "2.8.0" }),
+      tool("pnpm", { installed: true, version: "10.2.1" }),
+      tool("node"),
+      tool("bun", { installed: true, version: "1.2.3" }),
+      tool("go", { external: true, external_version: "1.27.2" }),
+      tool("rustup", { installed: true, components: [{ name: "rustc", version: "1.96.0" }] }),
+    ]);
+    mocks.listNode.mockResolvedValue([nodeRelease("22.11.0", true), nodeRelease("20.9.0")]);
+    const w = await mountView();
+
+    expect(runtimeKeys(w)).toEqual(["php:8.5", "node", "bun", "go", "rustup"]);
+    const node = w.get('[data-runtime="node"]');
+    expect(node.text()).toContain("22.11.0");
+    expect(node.text()).toContain("default · 1 more");
+    expect(w.get('[data-runtime="go"]').text()).toContain("external");
+    expect(w.get('[data-runtime="rustup"]').text()).toContain("1.96.0");
+    expect(w.get('[aria-label="Open Node"]').attributes("href")).toBe("/node");
+    expect(w.get('[aria-label="Open Bun"]').attributes("href")).toBe("/tooling");
+  });
+
+  it("shows mail capture only while it is on", async () => {
+    let w = await mountView();
+    expect(w.find('[data-testid="mail-row"]').exists()).toBe(false);
+    w.unmount();
+
+    daemon.report.value = makeReport({
+      mail: { enabled: true, port: 2525, listening: true, count: 6, unread: 4 },
+    });
+    w = await mountView();
+    const row = w.get('[data-testid="mail-row"]');
+    expect(row.text()).toContain("Mail capture");
+    expect(row.text()).toContain(":2525 · 4 unread");
+    expect(row.get('[aria-label="Open Mail capture"]').attributes("href")).toBe("/mail");
+  });
+
+  it("opens the PHP page on the row's version", async () => {
+    daemon.report.value = makeReport({ php: [pool("8.5"), pool("8.4")] });
+    const w = await mountView();
+
+    await w.get('[aria-label="Open PHP 8.4"]').trigger("click");
+    await flushPromises();
+    expect(phpSelectIntent.value).toBe("8.4");
+    expect(router.currentRoute.value.path).toBe("/php");
+  });
+
+  it("opens the Services page on the row's service", async () => {
+    const w = await mountView();
+
+    await w.get('[aria-label="Open MySQL"]').trigger("click");
+    await flushPromises();
+    expect(servicesSelectIntent.value).toBe("mysql");
+    expect(router.currentRoute.value.path).toBe("/services");
+  });
+
+  it("opens the Node page from the Node row", async () => {
+    mocks.listNode.mockResolvedValue([nodeRelease("22.11.0", true)]);
+    const w = await mountView();
+
+    await w.get('[aria-label="Open Node"]').trigger("click");
+    await flushPromises();
+    expect(router.currentRoute.value.path).toBe("/node");
+  });
+
+  it("loads the tool list on mount but not on the 5 s poll", async () => {
+    vi.useFakeTimers();
+    try {
+      await mountView();
+      expect(mocks.listTools).toHaveBeenCalledOnce();
+      expect(mocks.listNode).toHaveBeenCalledOnce();
+      const sitesCalls = mocks.sitesAndParked.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(mocks.sitesAndParked.mock.calls.length).toBeGreaterThan(sitesCalls);
+      expect(mocks.listTools).toHaveBeenCalledOnce();
+      expect(mocks.listNode).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -686,6 +919,22 @@ describe("OverviewView contributors", () => {
     await card.get('[data-testid="contributors-toggle"]').trigger("click");
     expect(card.get('[data-testid="contributors-toggle"]').attributes("aria-expanded")).toBe("false");
     expect(card.findAll('[data-testid="contributor"]')).toHaveLength(0);
+  });
+
+  it("remembers that it was collapsed", async () => {
+    const w = await mountView();
+
+    await w.get('[data-testid="contributors-toggle"]').trigger("click");
+    await flushPromises();
+    expect(storage.get("yerd.overview.contributors.expanded")).toBe("false");
+  });
+
+  it("starts collapsed when that was stored", async () => {
+    storage.set("yerd.overview.contributors.expanded", "false");
+    const w = await mountView();
+
+    expect(w.get('[data-testid="contributors-toggle"]').attributes("aria-expanded")).toBe("false");
+    expect(w.findAll('[data-testid="contributor"]')).toHaveLength(0);
   });
 
   it("shows three tiles on a wide window", async () => {
@@ -772,6 +1021,68 @@ describe("OverviewView what's new", () => {
     expect(left.text()).toContain("v2.0.4");
     expect(left.text()).not.toContain("Installed");
     expect(left.get('[data-testid="release-summary"]').text()).toBe("Feature in v2.0.4");
+  });
+
+  it("starts expanded when that was stored", async () => {
+    storage.set("yerd.overview.releases.expanded", "true");
+    const w = await mountView();
+
+    expect(w.find('[data-testid="release-new"]').exists()).toBe(true);
+    expect(w.findAll('[data-testid="release-row"]')).toHaveLength(6);
+  });
+
+  it("expands and collapses by clicking the selected release row", async () => {
+    const w = await mountView();
+
+    await w.get('[data-testid="release-row"]').trigger("click");
+    expect(w.find('[data-testid="release-new"]').exists()).toBe(true);
+    const rows = w.findAll('[data-testid="release-row"]');
+    expect(rows).toHaveLength(6);
+    expect(rows[0]?.attributes("aria-pressed")).toBe("true");
+    expect(rows[0]?.attributes("aria-expanded")).toBeUndefined();
+    expect(w.get('[data-testid="release-toggle"]').attributes("aria-expanded")).toBe("true");
+    await flushPromises();
+    expect(storage.get("yerd.overview.releases.expanded")).toBe("true");
+
+    await w.get('[data-testid="release-row"]').trigger("click");
+    expect(w.findAll('[data-testid="release-row"]')).toHaveLength(1);
+    expect(w.get('[data-testid="release-toggle"]').attributes("aria-expanded")).toBe("false");
+    await flushPromises();
+    expect(storage.get("yerd.overview.releases.expanded")).toBe("false");
+  });
+
+  it("ignores the second click of a double-click on a release row", async () => {
+    const w = await mountView();
+
+    const row = w.get('[data-testid="release-row"]').element;
+    row.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+    row.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 2 }));
+    await flushPromises();
+    expect(w.findAll('[data-testid="release-row"]')).toHaveLength(6);
+    expect(w.get('[data-testid="release-toggle"]').attributes("aria-expanded")).toBe("true");
+  });
+
+  it("remembers the state set by the release toggle", async () => {
+    const w = await mountView();
+
+    await w.get('[data-testid="release-toggle"]').trigger("click");
+    await flushPromises();
+    expect(storage.get("yerd.overview.releases.expanded")).toBe("true");
+    await w.get('[data-testid="release-toggle"]').trigger("click");
+    await flushPromises();
+    expect(storage.get("yerd.overview.releases.expanded")).toBe("false");
+  });
+
+  it("selects and expands an unselected release row", async () => {
+    mocks.releaseNotes.mockResolvedValue({
+      type: "release_notes",
+      earlier: [release("v2.0.4"), release("v2.0.3")],
+    });
+    const w = await mountView();
+
+    await w.findAll('[data-testid="release-row"]')[1]?.trigger("click");
+    expect(w.get('[data-testid="release-current"]').text()).toContain("v2.0.3");
+    expect(w.get('[data-testid="release-toggle"]').attributes("aria-expanded")).toBe("true");
   });
 
   it("says so when no notes are published for the running version", async () => {

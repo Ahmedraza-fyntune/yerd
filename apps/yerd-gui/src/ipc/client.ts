@@ -8,7 +8,9 @@
  */
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 
+import { t } from "@/i18n";
 import type {
+  AppLifecycle,
   AutostartState,
   CliPathStatus,
   AvailablePhpResponse,
@@ -16,6 +18,7 @@ import type {
   DaemonDiagnostics,
   BucketStats,
   DatabaseSummary,
+  DbSnapshotsResponse,
   Diagnosis,
   DoctorFixResponse,
   DumpCounts,
@@ -25,17 +28,31 @@ import type {
   GroupsState,
   GuiLogs,
   IdeOption,
+  InsightsOverview,
+  InsightsRange,
+  InsightsRequestDetail,
+  InsightsRequestSummary,
+  InsightsSort,
+  InsightsStatusResponse,
+  InsightsThresholds,
   InfoResponse,
   JobProgressResponse,
+  Language,
+  LanSite,
   MailDetail,
   MailSummary,
   MajorLine,
+  MigrationCandidates,
+  MigrationPlan,
+  MigrationPreview,
+  MigrationTool,
   NetworkSettings,
   NetworkTestResult,
   NodeRelease,
   NodeSiteEntry,
   NodeSiteResponse,
   ReleaseNotesResponse,
+  RemoteSetupCode,
   ContributorsResponse,
   OutboundProxyMode,
   AddableServiceType,
@@ -43,11 +60,18 @@ import type {
   PhpExtInfo,
   PhpVersion,
   PhpVersionsResponse,
+  LaravelRustStatus,
+  LaravelGoStatus,
   ProjectConfig,
   ProxyEntry,
   ProxyRuleEntry,
   Response,
   ResponseHeaderEntry,
+  SiteProcessDefaultField,
+  SiteProcessDefaults,
+  SiteProcessDefaultsState,
+  SiteProcessesEntry,
+  SiteProcessSpec,
   RouteRuleEntry,
   ServiceAvailability,
   ServiceStatus,
@@ -219,6 +243,11 @@ export async function setPhp(name: string, version: PhpVersion): Promise<void> {
   ensureOk(await call<Response>("set_php", { name, version }));
 }
 
+/** Clears a site's PHP pin so it follows the global default again. */
+export async function clearPhp(name: string): Promise<void> {
+  ensureOk(await call<Response>("clear_php", { name }));
+}
+
 export async function setSecure(name: string, secure: boolean): Promise<void> {
   ensureOk(await call<Response>("set_secure", { name, secure }));
 }
@@ -344,7 +373,16 @@ export async function removeResponseHeader(site: string, name: string): Promise<
 
 function projectConfigOf(r: Response, cmd: string): ProjectConfig {
   if (r.type !== "project_config") throw new IpcError(`unexpected response to ${cmd}`);
-  return { file: r.file, exists: r.exists, site: r.site, name: r.name, contents: r.contents };
+  return {
+    file: r.file,
+    exists: r.exists,
+    site: r.site,
+    name: r.name,
+    contents: r.contents,
+    processes: r.processes ?? [],
+    processes_digest: r.processes_digest ?? null,
+    processes_trusted: r.processes_trusted ?? false,
+  };
 }
 
 /** The site name Yerd derives from a project folder name (public suffix
@@ -364,10 +402,71 @@ export async function projectConfigDraft(path: string): Promise<ProjectConfig> {
 }
 
 /** Start applying the existing `.yerd.toml` in `path`; returns the job id to
- *  poll. A folder without one throws `not_found`. */
-export async function applyProjectConfig(path: string): Promise<string> {
-  const r = ensureOk(await call<Response>("apply_project_config", { path }));
+ *  poll. A folder without one throws `not_found`. `trustProcesses` is the
+ *  draft's `processes_digest` once the user confirmed its commands; without
+ *  it the file's processes are skipped unless the site already trusts them. */
+export async function applyProjectConfig(
+  path: string,
+  trustProcesses?: string,
+  contents?: string,
+): Promise<string> {
+  const args: { path: string; trustProcesses?: string; contents?: string } = { path };
+  if (trustProcesses !== undefined) args.trustProcesses = trustProcesses;
+  if (contents !== undefined) args.contents = contents;
+  const r = ensureOk(await call<Response>("apply_project_config", args));
   if (r.type !== "job_started") throw new IpcError("unexpected response to apply_project_config");
+  return r.job_id;
+}
+
+// ── settings import from other tools ─────────────────────────────────────────
+
+/** Another tool's settings for the folder at `path`, translated to a
+ *  `.yerd.toml`; `tool` picks one when several match. Accepting it is
+ *  {@link applyProjectConfig} with the preview's `contents`. */
+export async function migrationPreview(path: string, tool?: MigrationTool): Promise<MigrationPreview> {
+  const args = tool === undefined ? { path } : { path, tool };
+  const r = ensureOk(await call<Response>("migration_preview", args));
+  if (r.type !== "migration_preview") throw new IpcError("unexpected response to migration_preview");
+  return {
+    file: r.file,
+    project_file_exists: r.project_file_exists,
+    site: r.site,
+    detected: r.detected,
+    tool: r.tool,
+    contents: r.contents,
+    unmapped: r.unmapped,
+    processes: r.processes ?? [],
+    processes_digest: r.processes_digest ?? null,
+    processes_trusted: r.processes_trusted ?? false,
+  };
+}
+
+/** The sites (all, or only those under `root`) whose settings another tool
+ *  can import, and the tools a bulk import is offered for. */
+export async function migrationCandidates(root?: string): Promise<MigrationCandidates> {
+  const args = root === undefined ? {} : { root };
+  const r = ensureOk(await call<Response>("migration_candidates", args));
+  if (r.type !== "migration_candidates") {
+    throw new IpcError("unexpected response to migration_candidates");
+  }
+  return { candidates: r.candidates, bulk_available: r.bulk_available };
+}
+
+/** A dry run of importing every site `tool` knows on this machine. */
+export async function migrationPlan(tool: MigrationTool): Promise<MigrationPlan> {
+  const r = ensureOk(await call<Response>("migration_plan", { tool }));
+  if (r.type !== "migration_plan") throw new IpcError("unexpected response to migration_plan");
+  return r.plan;
+}
+
+/** Start the bulk import for `tool`; returns the job id to poll.
+ *  `trustProcesses` maps each folder to the process digest the user allowed. */
+export async function applyMigration(
+  tool: MigrationTool,
+  trustProcesses: Record<string, string> = {},
+): Promise<string> {
+  const r = ensureOk(await call<Response>("apply_migration", { tool, trustProcesses }));
+  if (r.type !== "job_started") throw new IpcError("unexpected response to apply_migration");
   return r.job_id;
 }
 
@@ -377,6 +476,151 @@ export async function exportProjectConfig(site: string): Promise<ProjectConfig> 
     ensureOk(await call<Response>("export_project_config", { site })),
     "export_project_config",
   );
+}
+
+// ── site processes ───────────────────────────────────────────────────────────
+
+/** Every site with process definitions or overrides; callers filter by site. */
+export async function listSiteProcesses(): Promise<SiteProcessesEntry[]> {
+  const r = ensureOk(await call<Response>("list_site_processes"));
+  return r.type === "site_processes" ? r.sites : [];
+}
+
+/** Start one process, or warm the whole site when `name` is omitted. The
+ *  daemon replies once they are ready or failed, which can take minutes. */
+export async function startSiteProcesses(site: string, name?: string): Promise<void> {
+  ensureOk(await call<Response>("start_site_processes", { site, name: name ?? null }));
+}
+
+/** Stop one process, or every running one on the site when `name` is omitted. */
+export async function stopSiteProcesses(site: string, name?: string): Promise<void> {
+  ensureOk(await call<Response>("stop_site_processes", { site, name: name ?? null }));
+}
+
+/** Restart one running process on its own, leaving the rest of the site
+ *  running. The daemon replies once the new process is ready or failed. */
+export async function restartSiteProcess(site: string, name: string): Promise<void> {
+  ensureOk(await call<Response>("restart_site_process", { site, name }));
+}
+
+/** The last `lines` lines of one process's log, oldest first. */
+export async function siteProcessLogs(site: string, name: string, lines: number): Promise<string[]> {
+  const r = ensureOk(await call<Response>("site_process_logs", { site, name, lines }));
+  return r.type === "site_process_logs" ? r.lines : [];
+}
+
+/** Add a process definition to a site. The daemon validates it. */
+export async function addSiteProcess(site: string, process: SiteProcessSpec): Promise<void> {
+  ensureOk(await call<Response>("add_site_process", { site, process }));
+}
+
+/** Replace the site's process `name` with `process`, which may rename it. */
+export async function updateSiteProcess(
+  site: string,
+  name: string,
+  process: SiteProcessSpec,
+): Promise<void> {
+  ensureOk(await call<Response>("update_site_process", { site, name, process }));
+}
+
+/** Remove a process definition, stopping it first. */
+export async function removeSiteProcess(site: string, name: string): Promise<void> {
+  ensureOk(await call<Response>("remove_site_process", { site, name }));
+}
+
+/** A change to a site's process overrides. An omitted value keeps the
+ *  current override; a reset flag clears it so the global default applies. */
+export interface SiteProcessSettingsPatch {
+  idleTimeoutMinutes?: number;
+  wakeOnShared?: boolean;
+  resetIdleTimeout?: boolean;
+  resetWakeOnShared?: boolean;
+}
+
+/** Change a site's idle timeout and wake overrides. */
+export async function setSiteProcessSettings(
+  site: string,
+  patch: SiteProcessSettingsPatch,
+): Promise<void> {
+  ensureOk(
+    await call<Response>("set_site_process_settings", {
+      site,
+      idleTimeoutMinutes: patch.idleTimeoutMinutes ?? null,
+      wakeOnShared: patch.wakeOnShared ?? null,
+      resetIdleTimeout: patch.resetIdleTimeout ?? false,
+      resetWakeOnShared: patch.resetWakeOnShared ?? false,
+    }),
+  );
+}
+
+function siteProcessDefaultsOf(r: Response, cmd: string): SiteProcessDefaultsState {
+  if (r.type !== "site_process_defaults") throw new IpcError(`unexpected response to ${cmd}`);
+  return { defaults: r.defaults, built_in: r.built_in };
+}
+
+/** The global site-process defaults and their built-in values. */
+export async function getSiteProcessDefaults(): Promise<SiteProcessDefaultsState> {
+  return siteProcessDefaultsOf(
+    ensureOk(await call<Response>("get_site_process_defaults")),
+    "get_site_process_defaults",
+  );
+}
+
+/** Change the global defaults: fields in `reset` go back to their built-in
+ *  values first, then every provided value is applied. */
+export async function setSiteProcessDefaults(
+  patch: Partial<SiteProcessDefaults>,
+  reset: SiteProcessDefaultField[] = [],
+): Promise<SiteProcessDefaultsState> {
+  return siteProcessDefaultsOf(
+    ensureOk(
+      await call<Response>("set_site_process_defaults", {
+        idleMinutes: patch.idle_minutes ?? null,
+        holdSecs: patch.hold_secs ?? null,
+        failureCooldownSecs: patch.failure_cooldown_secs ?? null,
+        runTimeoutSecs: patch.run_timeout_secs ?? null,
+        aliveSecs: patch.alive_secs ?? null,
+        stopGraceSecs: patch.stop_grace_secs ?? null,
+        wakeOnShared: patch.wake_on_shared ?? null,
+        logMaxMb: patch.log_max_mb ?? null,
+        reset,
+      }),
+    ),
+    "set_site_process_defaults",
+  );
+}
+
+// ── laravel rust ─────────────────────────────────────────────────────────────
+
+/** Turn Yerd-managed serving of a Laravel Rust site on or off. Throws
+ *  `not_found` for a site that isn't Laravel Rust, and `invalid_path` when
+ *  turning on while another process already waits on the site's port. */
+export async function setLaravelRustServer(site: string, enabled: boolean): Promise<void> {
+  ensureOk(await call<Response>("set_laravel_rust_server", { site, enabled }));
+}
+
+/** A Laravel Rust site's port, managed state, manual command and hint. */
+export async function laravelRustStatus(site: string): Promise<LaravelRustStatus> {
+  const r = ensureOk(await call<Response>("laravel_rust_status", { site }));
+  if (r.type !== "laravel_rust_status") throw new IpcError("unexpected response to laravel_rust_status");
+  return r.status;
+}
+
+// ── laravel go ───────────────────────────────────────────────────────────────
+
+/** Turn Yerd-managed serving of a Laravel Go site on or off. Throws
+ *  `not_found` for a site that isn't Laravel Go, and `invalid_path` when
+ *  turning on while another process already waits on the site's port. */
+export async function setLaravelGoServer(site: string, enabled: boolean): Promise<void> {
+  ensureOk(await call<Response>("set_laravel_go_server", { site, enabled }));
+}
+
+/** A Laravel Go site's port, managed state, manual command, hint and any Go
+ *  problem. */
+export async function laravelGoStatus(site: string): Promise<LaravelGoStatus> {
+  const r = ensureOk(await call<Response>("laravel_go_status", { site }));
+  if (r.type !== "laravel_go_status") throw new IpcError("unexpected response to laravel_go_status");
+  return r.status;
 }
 
 // ── php versions ───────────────────────────────────────────────────────────
@@ -441,7 +685,8 @@ export async function updatePhp(version: PhpVersion | null): Promise<void> {
 /**
  * Check for a Yerd self-update. `channel` overrides the saved preference for
  * this check only; omit (undefined) to use the saved default. Tolerant of
- * network failure - the daemon serves its cache (`source: "cached"`).
+ * network failure - the daemon serves its cache (`source: "cached"`), or
+ * `source: "unverified"` when the manifest failed its signature check.
  */
 export async function checkUpdates(channel?: UpdateChannel): Promise<UpdateStatusResponse> {
   return ensureOk(
@@ -486,6 +731,51 @@ export async function restartAllPhp(): Promise<void> {
  */
 export async function restartDaemon(): Promise<void> {
   ensureOk(await call<Response>("restart_daemon"));
+}
+
+// ── LAN ──────────────────────────────────────────────────────────────────────
+
+/** Persist LAN mode. It takes effect when the daemon restarts. */
+export async function setLanEnabled(enabled: boolean): Promise<void> {
+  ensureOk(await call<Response>("set_lan_enabled", { enabled }));
+}
+
+/** Mint a one-time remote-setup code for another device on the LAN. */
+export async function mintRemoteSetupCode(): Promise<RemoteSetupCode> {
+  const r = ensureOk(await call<Response>("mint_remote_setup_code"));
+  if (r.type !== "remote_setup") throw new IpcError("unexpected response to mint_remote_setup_code");
+  return {
+    code: r.code,
+    url: r.url,
+    script_sha256: r.script_sha256,
+    expires_in_secs: r.expires_in_secs,
+  };
+}
+
+/** The sites open on the LAN, whether LAN mode is serving them now, and
+ *  whether the daemon is running in LAN mode at all (even with no address). */
+export async function listLanSites(): Promise<{ active: boolean; running: boolean; sites: LanSite[] }> {
+  const r = ensureOk(await call<Response>("list_lan_sites"));
+  return r.type === "lan_sites"
+    ? { active: r.active, running: r.running, sites: r.sites }
+    : { active: false, running: false, sites: [] };
+}
+
+/** Open a site on its own LAN port. Resolves to its URL, port and warnings. */
+export async function openSiteOnLan(site: string): Promise<LanSite> {
+  const r = ensureOk(await call<Response>("set_site_lan", { site, open: true }));
+  if (r.type !== "lan_site") throw new IpcError("unexpected response to set_site_lan");
+  return r.site;
+}
+
+/** Stop serving a site on the LAN and forget its port. */
+export async function closeSiteOnLan(site: string): Promise<void> {
+  ensureOk(await call<Response>("set_site_lan", { site, open: false }));
+}
+
+/** An SVG QR code (markup) for `text`, rendered by the bridge. */
+export async function qrSvg(text: string): Promise<string> {
+  return call<string>("qr_svg", { text });
 }
 
 /**
@@ -640,6 +930,14 @@ export async function listTools(): Promise<ToolStatus[]> {
   return r.tools;
 }
 
+/** Ask the daemon to check every installed tool for a newer release now, and
+ *  return the refreshed tool list. */
+export async function checkToolUpdates(): Promise<ToolStatus[]> {
+  const r = ensureOk(await call<Response>("check_tool_updates"));
+  if (r.type !== "tools") throw new IpcError("unexpected response", "internal");
+  return r.tools;
+}
+
 /** Install (or update to latest) a dev tool by id. Slow - downloads + verifies. */
 export async function installTool(tool: string): Promise<void> {
   ensureOk(await call<Response>("install_tool", { tool }));
@@ -697,8 +995,8 @@ export async function availableNode(): Promise<MajorLine[]> {
 
 /**
  * Start a streamed Node install of `version` (a major, or an exact version) and
- * return the job id. `update` moves the global default onto the new patch when
- * it currently resolves to an older patch of the same major.
+ * return the job id. `update` replaces the older patches of that major, moving
+ * the global default and site preferences that named them onto the new patch.
  */
 export async function installNodeStreamed(version: string, update: boolean): Promise<string> {
   const r = ensureOk(await call<Response>("install_node_streamed", { version, update }));
@@ -930,6 +1228,16 @@ export async function jobCancel(jobId: string): Promise<void> {
   ensureOk(await call<Response>("job_cancel", { jobId }));
 }
 
+/**
+ * Run PHP `code` once in a Laravel site's application context (Tinker);
+ * returns the job id to poll with {@link jobStatus}.
+ */
+export async function runTinker(site: string, code: string): Promise<string> {
+  const r = ensureOk(await call<Response>("run_tinker", { site, code }));
+  if (r.type !== "job_started") throw new IpcError("unexpected response to run_tinker");
+  return r.job_id;
+}
+
 /** Installable vs installed versions per service. Fetches the listing on demand. */
 export async function availableServices(): Promise<ServiceAvailability[]> {
   const r = ensureOk(await call<Response>("available_services"));
@@ -981,6 +1289,11 @@ export async function wordpressAdminUsers(site: string): Promise<WordPressAdminU
 
 export async function changeServiceVersion(service: string, version: string): Promise<void> {
   ensureOk(await call<Response>("change_service_version", { service, version }));
+}
+
+/** Move an installed engine to the newest patch label on its release line. */
+export async function updateService(service: string): Promise<void> {
+  ensureOk(await call<Response>("update_service", { service }));
 }
 
 export async function uninstallService(
@@ -1040,6 +1353,12 @@ export async function serviceLogs(service: string, lines: number): Promise<strin
   return r.type === "service_logs" ? r.lines : [];
 }
 
+/** The last `lines` lines of a PHP version's FPM log for this daemon run. */
+export async function phpLogs(version: string, lines: number): Promise<string[]> {
+  const r = ensureOk(await call<Response>("php_logs", { version, lines }));
+  return r.type === "php_logs" ? r.lines : [];
+}
+
 /** The installable service types for the "Add Service" dialog. */
 export async function addableServiceTypes(): Promise<AddableServiceType[]> {
   const r = ensureOk(await call<Response>("addable_service_types"));
@@ -1093,11 +1412,31 @@ export async function listDatabases(service: string): Promise<DatabaseSummary[]>
   return r.type === "databases" ? r.databases : [];
 }
 
+/** Mint a single-use, 30-second Adminer login URL for a running SQL service,
+ *  optionally landing in `database`. The caller opens it in the browser. */
+export async function openAdminer(
+  service: string,
+  database: string | null,
+): Promise<string> {
+  const r = ensureOk(await call<Response>("open_adminer", { service, database }));
+  if (r.type !== "adminer_url") {
+    throw new IpcError("unexpected response to open_adminer");
+  }
+  return r.url;
+}
+
+/** Move a web tool (only `adminer` today) to another `.test` domain. Setting
+ *  its default domain restores it. */
+export async function setWebToolDomain(tool: string, domain: string): Promise<void> {
+  ensureOk(await call<Response>("set_web_tool_domain", { tool, domain }));
+}
+
 export async function dropDatabase(service: string, name: string): Promise<void> {
   ensureOk(await call<Response>("drop_database", { service, name }));
 }
 
-/** Dump a database to a plain-SQL file (the daemon streams the bundled dump tool). */
+/** Dump a database to a SQL file (the daemon streams the bundled dump tool);
+ *  gzip-compressed when the path ends in `.gz`. */
 export async function backupDatabase(
   service: string,
   name: string,
@@ -1106,13 +1445,63 @@ export async function backupDatabase(
   ensureOk(await call<Response>("backup_database", { service, name, path }));
 }
 
-/** Restore a database from a plain-SQL file (the database must already exist). */
+/** Restore a database from a `.sql` or `.sql.gz` file. The daemon drops and
+ *  recreates the database first, or creates it when missing. */
 export async function restoreDatabase(
   service: string,
   name: string,
   path: string,
 ): Promise<void> {
   ensureOk(await call<Response>("restore_database", { service, name, path }));
+}
+
+function jobId(r: Response, command: string): string {
+  if (r.type !== "job_started") throw new IpcError(`unexpected response to ${command}`);
+  return r.job_id;
+}
+
+/** Start a gzip snapshot of a database; returns the job id. Named snapshots
+ *  are never pruned. */
+export async function createDbSnapshot(
+  service: string,
+  name: string,
+  snapshotName?: string,
+): Promise<string> {
+  const r = ensureOk(
+    await call<Response>("create_db_snapshot", { service, name, snapshotName: snapshotName ?? null }),
+  );
+  return jobId(r, "create_db_snapshot");
+}
+
+/** A database's snapshots, newest first, plus the global keep-count. */
+export async function listDbSnapshots(
+  service: string,
+  name: string,
+): Promise<Pick<DbSnapshotsResponse, "snapshots" | "keep">> {
+  const r = ensureOk(await call<Response>("list_db_snapshots", { service, name }));
+  if (r.type !== "db_snapshots") throw new IpcError("unexpected response to list_db_snapshots");
+  return { snapshots: r.snapshots, keep: r.keep };
+}
+
+/** Restore a snapshot (drop, recreate, replay); returns the job id. */
+export async function restoreDbSnapshot(service: string, name: string, id: string): Promise<string> {
+  return jobId(ensureOk(await call<Response>("restore_db_snapshot", { service, name, id })), "restore_db_snapshot");
+}
+
+/** Delete one snapshot. */
+export async function deleteDbSnapshot(service: string, name: string, id: string): Promise<void> {
+  ensureOk(await call<Response>("delete_db_snapshot", { service, name, id }));
+}
+
+/** Import a `.sql` or `.sql.gz` file into a database, creating it when
+ *  missing (an existing one is never dropped); returns the job id. */
+export async function importDatabase(service: string, name: string, path: string): Promise<string> {
+  return jobId(ensureOk(await call<Response>("import_database", { service, name, path })), "import_database");
+}
+
+/** Set how many unnamed snapshots to keep per database (1 or more). */
+export async function setDbSnapshotKeep(keep: number): Promise<void> {
+  ensureOk(await call<Response>("set_db_snapshot_keep", { keep }));
 }
 
 // ── S3 storage (versitygw) ───────────────────────────────────────────────────
@@ -1216,6 +1605,25 @@ export async function setMcpEnabled(enabled: boolean): Promise<void> {
   ensureOk(await call<Response>("set_mcp_enabled", { enabled }));
 }
 
+/** Persist a new interface language in the daemon. The bridge then switches
+ *  the tray, the native menus and every window to it. */
+export async function setLanguage(language: Language): Promise<void> {
+  ensureOk(await call<Response>("set_language", { language }));
+}
+
+/** Pick the interface language during first-run onboarding. Unlike
+ *  {@link setLanguage} it also works before the daemon is running: the app
+ *  switches at once and the bridge saves the choice when the daemon comes up. */
+export async function chooseLanguage(language: Language): Promise<void> {
+  await call<null>("choose_language", { language });
+}
+
+/** The language the desktop app is rendering in (from the daemon's config, or
+ *  the OS locale before the daemon has ever run). */
+export async function clientLanguage(): Promise<string> {
+  return call<string>("client_language");
+}
+
 /** Read the outbound-proxy settings and the proxy they resolve to (redacted). */
 export async function getNetworkSettings(): Promise<NetworkSettings> {
   const r = ensureOk(await call<Response>("get_network_settings"));
@@ -1251,6 +1659,16 @@ export async function testNetwork(): Promise<NetworkTestResult> {
 /** Open (or focus) the separate Mails viewer window. Host command, not daemon IPC. */
 export async function showMailsWindow(): Promise<void> {
   await call<void>("show_mails_window");
+}
+
+/** Hide the tray quick panel. Host command, not daemon IPC. */
+export async function hideTrayPanel(): Promise<void> {
+  await call<void>("hide_tray_panel");
+}
+
+/** Hide the tray quick panel and show the main window, on `route` if given. Host command, not daemon IPC. */
+export async function openMainFromPanel(route?: string): Promise<void> {
+  await call<void>("open_main_from_panel", { route: route ?? null });
 }
 
 // ── status / doctor ────────────────────────────────────────────────────────
@@ -1374,7 +1792,7 @@ export async function pickExtensionFile(): Promise<string | null> {
   const picked = await open({
     directory: false,
     multiple: false,
-    filters: [{ name: "PHP extension", extensions: ["so"] }],
+    filters: [{ name: t("dialogs.phpExtensionFilter"), extensions: ["so"] }],
   });
   return typeof picked === "string" ? picked : null;
 }
@@ -1401,6 +1819,26 @@ export async function elevateAll(): Promise<void> {
  */
 export async function elevateResolverPorts(): Promise<void> {
   await call<void>("elevate_resolver_ports");
+}
+
+/**
+ * Ask the daemon whether the TLD could change to `tld`, with no side effects.
+ * Rejects with the daemon's reason (`invalid_setting`, `tld_elevation_required`,
+ * or `internal` where the daemon's platform can't change the TLD).
+ */
+export async function checkTld(tld: string): Promise<void> {
+  ensureOk(await call<Response>("check_tld", { tld }));
+}
+
+/**
+ * Change the TLD by running `yerd tld set <tld>` under OS elevation. Resolves
+ * once the elevated CLI exits; the daemon has restarted onto the new TLD by then.
+ * Rejects with `invalid_setting` for a name that can't be selected, and with
+ * `internal` when the elevated CLI fails, including a daemon that couldn't
+ * save the new TLD.
+ */
+export async function changeTld(tld: string): Promise<void> {
+  await call<void>("change_tld", { tld });
 }
 
 /**
@@ -1480,6 +1918,19 @@ export async function setAutostartGui(on: boolean, nudge = true): Promise<void> 
 
 export async function setAutostartGuiMinimized(on: boolean): Promise<void> {
   await call<void>("set_gui_minimized", { on });
+}
+
+/** The daemon start/stop-with-the-app preferences (no service-manager probe). */
+export async function getAppLifecycle(): Promise<AppLifecycle> {
+  return call<AppLifecycle>("get_app_lifecycle");
+}
+
+export async function setStartDaemonWithApp(on: boolean): Promise<void> {
+  await call<void>("set_start_daemon_with_app", { on });
+}
+
+export async function setStopDaemonOnQuit(on: boolean): Promise<void> {
+  await call<void>("set_stop_daemon_on_quit", { on });
 }
 
 export async function setGuiMaximized(maximized: boolean): Promise<void> {
@@ -1643,6 +2094,67 @@ export async function showDumpsWindow(): Promise<void> {
 
 function emptyDumpCounts(): DumpCounts {
   return { dumps: 0, queries: 0, jobs: 0, views: 0, requests: 0, logs: 0, cache: 0, http: 0 };
+}
+
+// ── insights (per-site request performance) ─────────────────────────────────
+
+function expectInsights<T extends Response["type"]>(r: Response, type: T): Extract<Response, { type: T }> {
+  const ok = ensureOk(r);
+  if (ok.type !== type) throw new IpcError(`unexpected response, wanted ${type}`, "internal");
+  return ok as Extract<Response, { type: T }>;
+}
+
+/** Recording sites, thresholds, the global capture switch and the open-issue count. */
+export async function insightsStatus(): Promise<InsightsStatusResponse> {
+  return expectInsights(await call<Response>("insights_status"), "insights_status");
+}
+
+/** Turn Insights recording on or off for one site. */
+export async function setInsightsEnabled(site: string, enabled: boolean): Promise<void> {
+  ensureOk(await call<Response>("set_insights_enabled", { site, enabled }));
+}
+
+/** Replace the issue-detection thresholds. */
+export async function setInsightsThresholds(thresholds: InsightsThresholds): Promise<void> {
+  ensureOk(await call<Response>("set_insights_thresholds", { thresholds }));
+}
+
+/** The Overview tab for one site and range. */
+export async function insightsOverview(site: string, range: InsightsRange): Promise<InsightsOverview> {
+  return expectInsights(await call<Response>("insights_overview", { site, range }), "insights_overview").overview;
+}
+
+/** Recorded requests for one site, newest or slowest first. A blank query is not sent. */
+export async function listInsightsRequests(
+  site: string,
+  range: InsightsRange,
+  sort: InsightsSort,
+  limit: number,
+  query?: string,
+): Promise<InsightsRequestSummary[]> {
+  const q = query?.trim() || null;
+  return expectInsights(
+    await call<Response>("list_insights_requests", { site, range, query: q, sort, limit }),
+    "insights_requests",
+  ).requests;
+}
+
+/** One recorded request's drill-in; `tsMs` is its start, which picks the hour file. */
+export async function getInsightsRequest(site: string, id: string, tsMs: number): Promise<InsightsRequestDetail> {
+  return expectInsights(
+    await call<Response>("get_insights_request", { site, requestId: id, tsMs }),
+    "insights_request",
+  ).request;
+}
+
+/** Dismiss or restore one detected issue. */
+export async function dismissInsightsIssue(site: string, key: string, dismissed: boolean): Promise<void> {
+  ensureOk(await call<Response>("dismiss_insights_issue", { site, key, dismissed }));
+}
+
+/** Delete everything recorded for one site. */
+export async function clearInsights(site: string): Promise<void> {
+  ensureOk(await call<Response>("clear_insights", { site }));
 }
 
 // ── GUI diagnostic logs (host-only; no daemon IPC) ──────────────────────────

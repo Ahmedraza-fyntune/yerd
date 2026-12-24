@@ -239,9 +239,9 @@ Each op lives in one file with its per-OS branches behind `#[cfg(target_os = ...
 
 ### install-resolver / uninstall-resolver
 
-**Linux.** The helper prefers systemd-resolved, detected from `/etc/resolv.conf` or `/run/systemd/resolve`; it writes `/etc/systemd/resolved.conf.d/yerd-<tld>.conf` and reloads resolved. Otherwise it supports NetworkManager only when `/etc/resolv.conf` positively identifies NetworkManager as its generator. It requires `dnsmasq` and `nmcli`, then atomically writes `/etc/NetworkManager/conf.d/yerd-dnsmasq.conf` plus `/etc/NetworkManager/dnsmasq.d/yerd-<tld>.conf`. After `nmcli general reload conf,dns-full`, the helper polls for up to five seconds until resolv.conf points to `127.0.0.1` and a loopback DNS query for Yerd's TLD returns `127.0.0.1`; command success without that post-condition triggers rollback. Rollback failures are reported. Uninstall removes all Yerd-owned artifacts regardless of which manager is currently active and reloads only managers whose files changed.
+**Linux.** The helper prefers systemd-resolved, detected from `/etc/resolv.conf` or `/run/systemd/resolve`; it writes `/etc/systemd/resolved.conf.d/yerd-<tld>.conf` and reloads resolved. Otherwise it supports NetworkManager only when `/etc/resolv.conf` positively identifies NetworkManager as its generator. It requires `dnsmasq` and `nmcli`, then atomically writes `/etc/NetworkManager/conf.d/yerd-dnsmasq.conf` plus `/etc/NetworkManager/dnsmasq.d/yerd-<tld>.conf`. After `nmcli general reload conf,dns-full`, the helper polls for up to five seconds until resolv.conf points to `127.0.0.1` and a loopback DNS query for Yerd's TLD returns `127.0.0.1`; command success without that post-condition triggers rollback. Rollback failures are reported. Uninstall removes the TLD's files for both managers, whichever is currently active, keeps the shared `yerd-dnsmasq.conf` switch while another `yerd-<tld>.conf` remains in `dnsmasq.d`, and reloads only managers whose files changed.
 
-**macOS.** Writes `/etc/resolver/<tld>`. If a foreign file already exists there (Valet/Herd/an older Yerd) and does not already point at our responder, it is backed up best-effort into the system backups dir as `<tld>-<unixsecs>.conf` before being overwritten; a backup failure is logged and swallowed, never fatal. No reload is needed - macOS picks up the new file on the next query.
+**macOS.** Writes `/etc/resolver/<tld>`, starting with the `# Managed by Yerd.` marker. If a foreign file already exists there (Valet/Herd, anything without the marker) and does not already point at our responder, it is backed up best-effort into the system backups dir as `<tld>-<unixsecs>.conf` before being overwritten; a backup failure is logged and swallowed, never fatal. No reload is needed - macOS picks up the new file on the next query.
 
 `uninstall-resolver` on macOS is a **restore**, not a bare delete: it puts the newest backup back over `/etc/resolver/<tld>` (then clears all of that tld's backups), falling back to a plain removal when there's nothing to restore. Because the helper runs as root and the backups dir is world-traversable (`0755`), restore is **guarded** - the dir and chosen file must be root-owned, the file a non-symlink regular file with no group/other write bit, and its bytes must pass `resolver_file::restorable` (parse as a real resolver file). The destination is replaced atomically; on a write failure the live file and backups are left intact. This closes a local DNS-hijack vector (a planted future-stamped backup) and never restores empty/garbage content.
 
@@ -261,18 +261,20 @@ macOS has no `setcap`, so the rootless daemon cannot bind 80/443 directly. Inste
 
 | Op | Jobs | Bind |
 |---|---|---|
-| `install-port-redirect` | `dev.yerd.ports.http`, `dev.yerd.ports.https` | `127.0.0.1:80` / `:443` |
-| `install-lan-port-redirect` | `dev.yerd.lan.ports.http`, `dev.yerd.lan.ports.https` | `0.0.0.0:80` / `:443` |
+| `install-port-redirect` | `dev.yerd.forward.http`, `dev.yerd.forward.https` | `127.0.0.1:80` / `:443` |
+| `install-lan-port-redirect` | `dev.yerd.lan.forward.http`, `dev.yerd.lan.forward.https` | `0.0.0.0:80` / `:443` |
 
 Both take `--http-from`, `--http-to`, `--https-from`, `--https-to`, and `--uid <n>` (the user who invoked `sudo`). The LAN op takes no LAN IP: the wildcard bind loads at boot before DHCP and survives IP changes, and the forwarder filters LAN traffic itself. Install is ordered so nothing half-done survives and a failed first install never costs the user a working legacy pf redirect:
 
 1. Validate before any I/O: no zero port (`ValidationReason::PortInvalid`); both privileged ports `< 1024` and distinct (`ForwardSourceInvalid`); each rootless target `>= 1024`, distinct from both privileged ports and from the other target (`ForwardTargetInvalid`).
 2. Resolve the account name **from the uid**, never from a string: uid `0`, an unknown uid, or a name that resolves to root is `ValidationReason::UidInvalid`.
 3. Locate `yerd-forward` next to the helper's own canonicalised `current_exe`. It must be a regular file with no group/world write bit, and not under `AppTranslocation` or `/Volumes` (an app run from its disk image) (`ValidationReason::ForwarderInvalid`).
-4. For each job: atomically write the plist (XML-escaped values), `chown root:wheel` (mode `0644`), `launchctl bootout` for idempotency, then `launchctl bootstrap system` (retried briefly while launchd finishes the bootout). If either job fails, both of the scope's jobs are booted out and deleted again, and any legacy pf redirect is left working. On a reinstall this also removes the scope's previously working jobs, so the scope has no forwarder until `elevate` succeeds. Jobs are unloaded by service target (`system/<label>`) rather than plist path, so a job whose plist is already gone can still be unloaded.
-5. Only once both jobs have loaded, remove all legacy pf state (below).
+4. Boot out the scope's pre-#387 jobs (`dev.yerd.ports.*` / `dev.yerd.lan.ports.*`, best effort) so the new jobs can bind the same ports. Their plists stay on disk for now. The jobs moved to new labels because Background Task Management keeps a Login Items record's parent for the life of a label, so jobs first registered without `AssociatedBundleIdentifiers` stayed listed under the certificate holder's name however their plist was rewritten (#387).
+5. For each new job: atomically write the plist (XML-escaped values), `chown root:wheel` (mode `0644`), `launchctl bootout` for idempotency, then `launchctl bootstrap system` (retried briefly while launchd finishes the bootout). If either job fails, both of the scope's new jobs are booted out and deleted again, the old-label jobs are reloaded from their plists (best effort), and any legacy pf redirect is left working. Jobs are unloaded by service target (`system/<label>`) rather than plist path, so a job whose plist is already gone can still be unloaded.
+6. Only once both new jobs have loaded, delete the old-label plists. A failed delete is reported as an error but not rolled back: the new jobs stay loaded, since they already serve the ports, and re-running `elevate` finishes the cleanup.
+7. Then remove all legacy pf state (below).
 
-Uninstall boots out and deletes the scope's two plists (absent is fine), then runs the same legacy pf removal.
+Uninstall boots out and deletes the scope's plists under both the current and the pre-#387 labels (absent is fine), then runs the same legacy pf removal.
 
 #### Legacy pf removal (`ops/legacy_pf.rs`)
 

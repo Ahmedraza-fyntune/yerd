@@ -66,6 +66,11 @@ pub enum Request {
         /// The new PHP version.
         version: PhpVersion,
     },
+    /// Clear a site's PHP pin so it follows the global default again.
+    ClearPhp {
+        /// The site name.
+        name: String,
+    },
     /// Toggle whether a site is served over HTTPS.
     SetSecure {
         /// The site name.
@@ -295,6 +300,15 @@ pub enum Request {
         /// The version whose pool to restart.
         version: PhpVersion,
     },
+    /// Fetch the last `lines` lines of a version's PHP-FPM log for the running
+    /// daemon: FPM's own messages plus worker output such as fatal errors.
+    /// Reply is [`crate::Response::PhpLogs`].
+    PhpLogs {
+        /// The installed version whose log to read.
+        version: PhpVersion,
+        /// How many trailing lines to return.
+        lines: u32,
+    },
     /// Restart every started FPM pool (running or failed).
     RestartAllPhp,
     /// Uninstall an installed PHP version. Blocked when the version is in use by
@@ -354,8 +368,8 @@ pub enum Request {
     },
     /// Download + install a prebuilt service version into yerd's data dir.
     InstallService {
-        /// Service id (`"redis"`, `"mysql"`, `"mariadb"`, `"postgres"`, `"meilisearch"`,
-        /// `"versitygw"`).
+        /// Service id (`"redis"`, `"mysql"`, `"mariadb"`, `"postgres"`, `"mongodb"`,
+        /// `"meilisearch"`, `"versitygw"`).
         service: String,
         /// The version to install.
         version: String,
@@ -370,7 +384,8 @@ pub enum Request {
         /// When true, also delete the engine's datadir (destructive).
         purge: bool,
     },
-    /// Start (and enable) a service instance.
+    /// Start a service instance. Keeps its autostart preference, except that a
+    /// missing entry is created with it on (see [`Request::SetServiceAutostart`]).
     StartService {
         /// Service id.
         service: String,
@@ -487,7 +502,8 @@ pub enum Request {
         /// The database name to drop (validated; system databases refused).
         name: String,
     },
-    /// Back a database up to a plain-SQL file (streamed from the bundled dump tool).
+    /// Back a database up to a SQL file (streamed from the bundled dump tool). The
+    /// file is gzip-compressed when the path ends in `.gz`, plain SQL otherwise.
     BackupDatabase {
         /// Service id (must be a SQL engine).
         service: String,
@@ -498,16 +514,89 @@ pub enum Request {
         /// differs); the path never reaches the dump tool's argv.
         path: PathBuf,
     },
-    /// Restore a database from a plain-SQL file (streamed into the bundled client's
-    /// stdin). The target database must already exist.
+    /// Restore a database from a SQL file (streamed into the bundled client's
+    /// stdin); a `.gz` source is gunzipped. With `replace` the target database is
+    /// dropped and recreated first, or created when missing; without it the file is
+    /// replayed into the existing database as is.
     RestoreDatabase {
         /// Service id (must be a SQL engine).
         service: String,
         /// The database name to restore into (validated; system databases refused).
         name: String,
         /// Absolute source file the daemon reads the dump from. The client
-        /// canonicalises this before sending; the path never reaches the client's argv.
+        /// absolutises this before sending; the path never reaches the client's argv.
         path: PathBuf,
+        /// Drop and recreate the database before replaying. Additive: absent (older
+        /// clients) means `false`, the original replay-into-existing behaviour.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replace: bool,
+        /// With `replace`, skip the unnamed safety snapshot of the database's
+        /// current state that is otherwise taken before it is dropped. Additive:
+        /// absent means `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        skip_snapshot: bool,
+    },
+    /// Start a gzip snapshot of a database as a job. Additive. Replies
+    /// [`crate::Response::JobStarted`]; after a successful snapshot, unnamed
+    /// snapshots beyond the configured keep-count are pruned.
+    CreateDbSnapshot {
+        /// Service id (must be a SQL engine).
+        service: String,
+        /// The database to snapshot.
+        name: String,
+        /// Optional snapshot name (`[A-Za-z0-9_-]`, starting alphanumeric). Named
+        /// snapshots are never pruned.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot_name: Option<String>,
+    },
+    /// List a database's snapshots, newest first. Additive. Replies
+    /// [`crate::Response::DbSnapshots`].
+    ListDbSnapshots {
+        /// Service id (must be a SQL engine).
+        service: String,
+        /// The database whose snapshots to list.
+        name: String,
+    },
+    /// Restore a snapshot as a job: take an unnamed safety snapshot of the
+    /// database's current state when it exists, then drop and recreate it and
+    /// replay. Additive. Replies [`crate::Response::JobStarted`].
+    RestoreDbSnapshot {
+        /// Service id (must be a SQL engine).
+        service: String,
+        /// The database to restore (system databases refused).
+        name: String,
+        /// The snapshot id from [`crate::Response::DbSnapshots`].
+        id: String,
+        /// Skip the safety snapshot. Additive: absent means `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        skip_snapshot: bool,
+    },
+    /// Delete one snapshot. Additive. Replies [`crate::Response::Ok`].
+    DeleteDbSnapshot {
+        /// Service id (must be a SQL engine).
+        service: String,
+        /// The database the snapshot belongs to.
+        name: String,
+        /// The snapshot id from [`crate::Response::DbSnapshots`].
+        id: String,
+    },
+    /// Import a `.sql` or `.sql.gz` file into a database as a job, creating the
+    /// database when missing (an existing one is kept). Additive. Replies
+    /// [`crate::Response::JobStarted`].
+    ImportDatabase {
+        /// Service id (must be a SQL engine).
+        service: String,
+        /// The database to import into (system databases refused).
+        name: String,
+        /// Absolute source file. The client canonicalises this before sending.
+        path: PathBuf,
+    },
+    /// Set the global keep-count for unnamed database snapshots. Additive.
+    /// Replies [`crate::Response::Ok`]; `0` is refused with
+    /// [`crate::ErrorCode::InvalidSetting`].
+    SetDbSnapshotKeep {
+        /// How many unnamed snapshots to keep per database (1 or more).
+        keep: u32,
     },
     /// List the buckets in the running S3 gateway (versitygw). Additive. See
     /// [`crate::Response::Buckets`].
@@ -546,6 +635,13 @@ pub enum Request {
         service: String,
         /// The version to switch to.
         version: String,
+    },
+    /// Move an installed engine to the newest patch label on its release line.
+    /// Patch-only: never crosses a release line, keeps the datadir, and
+    /// restarts the engine only if it was running. Replies [`crate::Response::Ok`].
+    UpdateService {
+        /// Service id.
+        service: String,
     },
     /// Page the buffered dump-telemetry events newer than `since_id` (0 = all),
     /// plus the ids removed since then and the current per-category counts.
@@ -588,6 +684,65 @@ pub enum Request {
     /// Fetch dump-server status (enabled, port, running, per-version extension
     /// presence, current counts).
     DumpsStatus,
+    /// Fetch the Insights settings: recording sites, thresholds, the global
+    /// capture switch and the open-issue count.
+    InsightsStatus,
+    /// Turn Insights recording on or off for one site.
+    SetInsightsEnabled {
+        /// Site name.
+        site: String,
+        /// Desired recording state.
+        enabled: bool,
+    },
+    /// Replace the issue-detection thresholds. Applies to new requests only.
+    SetInsightsThresholds {
+        /// The new thresholds.
+        thresholds: crate::InsightsThresholds,
+    },
+    /// Fetch the Overview tab for one site and range.
+    InsightsOverview {
+        /// Site name.
+        site: String,
+        /// The time range.
+        range: crate::InsightsRange,
+    },
+    /// List recorded requests for one site, newest or slowest first.
+    ListInsightsRequests {
+        /// Site name.
+        site: String,
+        /// The time range.
+        range: crate::InsightsRange,
+        /// Case-insensitive substring filter over method, path and route.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        /// Ordering.
+        sort: crate::InsightsSort,
+        /// Maximum rows; the daemon clamps it to 500.
+        limit: u32,
+    },
+    /// Fetch one recorded request's drill-in.
+    GetInsightsRequest {
+        /// Site name.
+        site: String,
+        /// The request id.
+        request_id: String,
+        /// The request's start, Unix epoch milliseconds; selects the hour file.
+        ts_ms: u64,
+    },
+    /// Dismiss or restore one detected issue.
+    DismissInsightsIssue {
+        /// Site name.
+        site: String,
+        /// The issue key (16 lowercase hex chars).
+        key: String,
+        /// `true` to dismiss, `false` to restore.
+        dismissed: bool,
+    },
+    /// Delete every recorded request, rollup and dismissal for one site.
+    ClearInsights {
+        /// Site name.
+        site: String,
+    },
     /// List captured emails (metadata only), newest first.
     ListMails,
     /// Fetch one captured email's full decoded content by id.
@@ -639,6 +794,9 @@ pub enum Request {
     },
     /// List the installable dev tools (Composer, Node, Bun, pnpm) with install status.
     ListTools,
+    /// Poll every installed tool for a newer release now (the same poll as the
+    /// 12-hour tick), then reply `Response::Tools`. Additive.
+    CheckToolUpdates,
     /// Install a Node release selector alongside existing releases.
     InstallNode {
         /// Major, minor, exact numeric selector, `node`, `lts/*`, or
@@ -664,8 +822,9 @@ pub enum Request {
         /// Major, minor, exact numeric selector, `node`, `lts/*`, or
         /// `lts/<codename>`.
         version: String,
-        /// An Update: move the global default to the new patch when it is on an
-        /// older patch of the same major. A plain install never moves it.
+        /// An Update: replace the older installed patches of the new patch's
+        /// major, moving the global default and site preferences that named
+        /// them to the new patch. A plain install never removes or moves anything.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         update: bool,
     },
@@ -697,6 +856,8 @@ pub enum Request {
     Contributors,
     /// Download + install a dev tool's latest release into yerd's data dir and
     /// expose its commands on `PATH`. Idempotent (reinstalls/updates to latest).
+    /// For a usable rustup already on the machine this runs
+    /// `rustup update stable --no-self-update` instead of `rustup-init`.
     InstallTool {
         /// Tool id (`"composer"`, `"node"`, `"bun"`, `"pnpm"`).
         tool: String,
@@ -717,7 +878,7 @@ pub enum Request {
     /// Install a dev tool, streaming its output as a background job. Returns
     /// [`super::Response::JobStarted`] immediately; progress (and the install's
     /// stdout/stderr) is polled via [`Self::JobStatus`]. The streaming sibling of
-    /// [`Self::InstallTool`].
+    /// [`Self::InstallTool`], with the same rustup behaviour.
     InstallToolStreamed {
         /// Tool id (`"composer"`, `"node"`, `"bun"`, `"pnpm"`, `"laravel"`).
         tool: String,
@@ -743,6 +904,28 @@ pub enum Request {
     JobCancel {
         /// The job to cancel.
         job_id: crate::JobId,
+    },
+    /// [`Self::JobStatus`] for an AI agent (`yerd mcp`): a private job, such as
+    /// a [`Self::RunTinker`] run whose output can hold secrets, is reported as
+    /// [`crate::ErrorCode::NotFound`] exactly like an unknown id. A separate
+    /// variant rather than a flag, so a daemon that predates it rejects the
+    /// request instead of ignoring the restriction.
+    AgentJobStatus {
+        /// The job to poll.
+        job_id: crate::JobId,
+        /// How many log lines the client already holds.
+        cursor: u64,
+    },
+    /// Run a PHP snippet once in a Laravel site's application context, through
+    /// `php artisan tinker` with the site's PHP version. The code reaches the
+    /// child on stdin, never its argv. Returns [`super::Response::JobStarted`];
+    /// output and the outcome are polled via [`Self::JobStatus`]. The job is
+    /// private: [`Self::AgentJobStatus`] never reports it.
+    RunTinker {
+        /// Site name.
+        site: String,
+        /// The PHP code to run, without an opening `<?php` tag.
+        code: String,
     },
     /// Check for an available Yerd self-update. Returns
     /// [`super::Response::UpdateStatus`] reporting the latest stable and edge
@@ -1086,6 +1269,11 @@ pub enum Request {
         /// file already exists. `None` applies the existing file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         contents: Option<String>,
+        /// The `[[processes]]` digest the user confirmed (the draft's
+        /// `processes_digest`). The file's processes are imported only when
+        /// it matches the file being applied or the site's stored trust.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trust_processes: Option<String>,
     },
     /// Write a site's current settings to `.yerd.toml` in its directory,
     /// keeping the file's `name`, services and extensions. Replies
@@ -1094,6 +1282,289 @@ pub enum Request {
         /// Site name.
         site: String,
     },
+    /// Enumerate every site's processes with their status. Replies
+    /// [`crate::Response::SiteProcesses`]; clients filter by site.
+    ListSiteProcesses,
+    /// Start a site's processes: one by name, or with `None` warm the site's
+    /// `on_request` set (as a first request would) and start its `always`
+    /// processes. Replies [`crate::Response::Ok`].
+    StartSiteProcesses {
+        /// Site name.
+        site: String,
+        /// The process to start; `None` for the whole site.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Stop a site's processes: one by name, or with `None` every running
+    /// process on the site. Replies [`crate::Response::Ok`].
+    StopSiteProcesses {
+        /// Site name.
+        site: String,
+        /// The process to stop; `None` for the whole site.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Restart one running `daemon` process on its own, without stopping the
+    /// rest of the site's set (for a worker such as Horizon that must reload
+    /// changed code). A process that is not running is started instead.
+    /// Replies [`crate::Response::Ok`] once the new process is ready.
+    RestartSiteProcess {
+        /// Site name.
+        site: String,
+        /// Process name.
+        name: String,
+    },
+    /// [`Request::StartSiteProcesses`] for an AI agent (`yerd mcp`): a named
+    /// `manual` process is refused with [`crate::ErrorCode::ProcessRefused`],
+    /// and with `None` only the `on_request` and `always` processes start. A
+    /// `manual` process is an arbitrary user command an agent must not run. A
+    /// separate variant rather than a flag, so a daemon that predates it
+    /// rejects the request instead of ignoring the restriction.
+    AgentStartSiteProcesses {
+        /// Site name.
+        site: String,
+        /// The process to start; `None` for the site's non-`manual` processes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// [`Request::RestartSiteProcess`] for an AI agent (`yerd mcp`): a `manual`
+    /// process is refused with [`crate::ErrorCode::ProcessRefused`], for the
+    /// same reason as [`Request::AgentStartSiteProcesses`].
+    AgentRestartSiteProcess {
+        /// Site name.
+        site: String,
+        /// Process name.
+        name: String,
+    },
+    /// Read the tail of one process's log. Replies
+    /// [`crate::Response::SiteProcessLogs`].
+    SiteProcessLogs {
+        /// Site name.
+        site: String,
+        /// Process name.
+        name: String,
+        /// How many trailing lines to return.
+        lines: u32,
+    },
+    /// Add a process definition to a site. Replies [`crate::Response::Ok`].
+    AddSiteProcess {
+        /// Site name.
+        site: String,
+        /// The new definition.
+        process: crate::SiteProcessSpec,
+    },
+    /// Replace a site's process definition, keeping its position; the new
+    /// definition may rename it. Replies [`crate::Response::Ok`].
+    UpdateSiteProcess {
+        /// Site name.
+        site: String,
+        /// The current process name.
+        name: String,
+        /// The full replacement definition.
+        process: crate::SiteProcessSpec,
+    },
+    /// Remove a process definition from a site, stopping it first. Replies
+    /// [`crate::Response::Ok`].
+    RemoveSiteProcess {
+        /// Site name.
+        site: String,
+        /// Process name.
+        name: String,
+    },
+    /// Change a site's process overrides. A `None` value keeps the current
+    /// override; a `reset_*` flag clears it so the global default applies
+    /// (the flag wins over a value sent with it). Replies
+    /// [`crate::Response::Ok`].
+    SetSiteProcessSettings {
+        /// Site name.
+        site: String,
+        /// New idle timeout override, in minutes (greater than zero).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idle_timeout_minutes: Option<u32>,
+        /// New `wake_on_shared` override.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake_on_shared: Option<bool>,
+        /// Clear the idle timeout override.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reset_idle_timeout: bool,
+        /// Clear the `wake_on_shared` override.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reset_wake_on_shared: bool,
+    },
+    /// Read the global site-process defaults. Replies
+    /// [`crate::Response::SiteProcessDefaults`].
+    GetSiteProcessDefaults,
+    /// Change the global site-process defaults. Fields in `reset` go back to
+    /// their built-in values first, then every provided value is applied; a
+    /// `None` value keeps the current setting. Numeric values must be greater
+    /// than zero. Replies [`crate::Response::SiteProcessDefaults`].
+    SetSiteProcessDefaults {
+        /// Idle minutes before `on_request` processes stop.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idle_minutes: Option<u32>,
+        /// Seconds a non-navigation request is held during warm-up.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold_secs: Option<u32>,
+        /// Seconds a failed warm-up shows its error before a retry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_cooldown_secs: Option<u32>,
+        /// Seconds one `run` process may take.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_timeout_secs: Option<u32>,
+        /// Seconds a `daemon` without a readiness check must stay alive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alive_secs: Option<u32>,
+        /// Seconds between the stop signal and a group SIGKILL.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_grace_secs: Option<u32>,
+        /// Whether tunnel and LAN traffic may start processes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake_on_shared: Option<bool>,
+        /// MiB a process log may reach before it is rotated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        log_max_mb: Option<u32>,
+        /// Fields to restore to their built-in values.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reset: Vec<crate::SiteProcessDefaultField>,
+    },
+    /// Turn Yerd-managed serving of a Laravel Rust site on or off. On writes
+    /// the site's `laravel-rust` process (`npm run dev` on the site's port,
+    /// started on the first request); off removes it. Replies
+    /// [`crate::Response::Ok`], or `not_found` for a site that is not a
+    /// Laravel Rust site.
+    SetLaravelRustServer {
+        /// Site name.
+        site: String,
+        /// Whether Yerd runs the app's dev server.
+        enabled: bool,
+    },
+    /// Read a Laravel Rust site's port, whether Yerd runs it, the manual
+    /// command and any `trust_proxies` hint. Replies
+    /// [`crate::Response::LaravelRustStatus`].
+    LaravelRustStatus {
+        /// Site name.
+        site: String,
+    },
+    /// Turn Yerd-managed serving of a Laravel Go site on or off. On writes the
+    /// site's `laravel-go` process (`npm run dev` on the site's port, started
+    /// on the first request); off removes it. Replies [`crate::Response::Ok`],
+    /// or `not_found` for a site that is not a Laravel Go site.
+    SetLaravelGoServer {
+        /// Site name.
+        site: String,
+        /// Whether Yerd runs the app's dev server.
+        enabled: bool,
+    },
+    /// Read a Laravel Go site's port, whether Yerd runs it, the manual
+    /// command, any `m.Proxies` hint and any Go availability problem. Replies
+    /// [`crate::Response::LaravelGoStatus`].
+    LaravelGoStatus {
+        /// Site name.
+        site: String,
+    },
+    /// Set the user-interface language the daemon, CLI and GUI render in.
+    /// Persisted to config and reported back through
+    /// [`crate::StatusReport::language`]; replies [`crate::Response::Ok`].
+    SetLanguage {
+        /// The new language.
+        language: yerd_core::Language,
+    },
+    /// Mint a one-click Adminer login for a running SQL service, optionally
+    /// landing in `database`. Additive. Replies
+    /// [`crate::Response::AdminerUrl`].
+    OpenAdminer {
+        /// Service id (must be a running built-in SQL engine).
+        service: String,
+        /// The database to open, or `None` for the server overview.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        database: Option<String>,
+    },
+    /// Set the `.test` domain a web tool answers (only `adminer` today).
+    /// Additive. Setting the tool's default (`adminer.test`) restores it.
+    /// Replies [`crate::Response::Ok`].
+    SetWebToolDomain {
+        /// The web tool's id (`adminer`).
+        tool: String,
+        /// The full domain, e.g. `db.test`. Never a wildcard.
+        domain: String,
+    },
+    /// Open a site on its own LAN port, or close it. Opening gives the site a
+    /// stable port saved in config (kept if it already has one) and starts
+    /// serving it at `http://<lan-ip>:<port>` while LAN mode is up; closing
+    /// stops serving it and forgets the port. Opening replies
+    /// [`crate::Response::LanSite`]; closing replies [`crate::Response::Ok`].
+    SetSiteLan {
+        /// Site name.
+        site: String,
+        /// `true` opens the site on the LAN; `false` closes it.
+        open: bool,
+    },
+    /// List the sites opened on the LAN. Replies
+    /// [`crate::Response::LanSites`].
+    ListLanSites,
+    /// One stage of changing the TLD Yerd serves. The elevated `yerd tld set`
+    /// drives the stages around its resolver installs; the GUI sends only
+    /// [`TldChangeStage::Check`]. Replies [`crate::Response::Ok`], or an error
+    /// with [`crate::ErrorCode::InvalidSetting`],
+    /// [`crate::ErrorCode::TldElevationRequired`], or
+    /// [`crate::ErrorCode::Internal`] when `Commit` can't save the config or
+    /// the daemon's platform can't change the TLD.
+    SetTld {
+        /// The requested TLD, a single label such as `yerd`.
+        tld: String,
+        /// Which stage of the change this request runs.
+        stage: TldChangeStage,
+    },
+    /// Detect another tool's settings for a project folder and preview the
+    /// `.yerd.toml` they translate to. Replies
+    /// [`crate::Response::MigrationPreview`]. Accepting it is
+    /// [`Self::ApplyProjectConfig`] with the preview's `contents`.
+    MigrationPreview {
+        /// The project directory (canonicalised by the daemon).
+        path: PathBuf,
+        /// The tool to translate; `None` picks the only detected one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<crate::MigrationTool>,
+    },
+    /// List sites without a `.yerd.toml` whose settings another tool can
+    /// import. Replies [`crate::Response::MigrationCandidates`].
+    MigrationCandidates {
+        /// Only sites under this folder; `None` for every site.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root: Option<PathBuf>,
+    },
+    /// Dry run of a bulk import of every site a tool knows. Replies
+    /// [`crate::Response::MigrationPlan`].
+    MigrationPlan {
+        /// The tool to import from.
+        tool: crate::MigrationTool,
+    },
+    /// Run a bulk import as a background job. Replies
+    /// [`crate::Response::JobStarted`].
+    ApplyMigration {
+        /// The tool to import from.
+        tool: crate::MigrationTool,
+        /// Per folder, the `[[processes]]` digest the user confirmed. A site's
+        /// processes are imported only when its digest matches.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        trust_processes: BTreeMap<PathBuf, String>,
+    },
+}
+
+/// The stages of a [`Request::SetTld`] change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TldChangeStage {
+    /// Validate the change with no side effects.
+    Check,
+    /// Validate, then make the DNS responder also answer the new TLD.
+    Prepare,
+    /// Persist the new TLD and restart the daemon onto it. Refused unless the
+    /// new TLD's resolver is installed and the old one is gone.
+    Commit,
+    /// Stop answering the new TLD after a failed change.
+    Abort,
 }
 
 #[cfg(test)]
@@ -1121,6 +1592,7 @@ mod variant_name_pinning {
             Request::ListParked => {}
             Request::Unpark { .. } => {}
             Request::SetPhp { .. } => {}
+            Request::ClearPhp { .. } => {}
             Request::SetSecure { .. } => {}
             Request::SetWebRoot { .. } => {}
             Request::AddDomain { .. } => {}
@@ -1144,6 +1616,7 @@ mod variant_name_pinning {
             Request::RemovePhpExtension { .. } => {}
             Request::ListPhpExtensions => {}
             Request::RestartPhp { .. } => {}
+            Request::PhpLogs { .. } => {}
             Request::RestartAllPhp => {}
             Request::UninstallPhp { .. } => {}
             Request::Status => {}
@@ -1175,12 +1648,19 @@ mod variant_name_pinning {
             Request::DropDatabase { .. } => {}
             Request::BackupDatabase { .. } => {}
             Request::RestoreDatabase { .. } => {}
+            Request::CreateDbSnapshot { .. } => {}
+            Request::ListDbSnapshots { .. } => {}
+            Request::RestoreDbSnapshot { .. } => {}
+            Request::DeleteDbSnapshot { .. } => {}
+            Request::ImportDatabase { .. } => {}
+            Request::SetDbSnapshotKeep { .. } => {}
             Request::ListBuckets => {}
             Request::CreateBucket { .. } => {}
             Request::DropBucket { .. } => {}
             Request::BucketStats { .. } => {}
             Request::S3Credentials { .. } => {}
             Request::ChangeServiceVersion { .. } => {}
+            Request::UpdateService { .. } => {}
             Request::ListDumps { .. } => {}
             Request::ClearDumps => {}
             Request::DeleteDump { .. } => {}
@@ -1189,6 +1669,14 @@ mod variant_name_pinning {
             Request::SetDumpFeature { .. } => {}
             Request::SetDumpsPersist { .. } => {}
             Request::DumpsStatus => {}
+            Request::InsightsStatus => {}
+            Request::SetInsightsEnabled { .. } => {}
+            Request::SetInsightsThresholds { .. } => {}
+            Request::InsightsOverview { .. } => {}
+            Request::ListInsightsRequests { .. } => {}
+            Request::GetInsightsRequest { .. } => {}
+            Request::DismissInsightsIssue { .. } => {}
+            Request::ClearInsights { .. } => {}
             Request::ListMails => {}
             Request::GetMail { .. } => {}
             Request::ClearMails => {}
@@ -1199,6 +1687,7 @@ mod variant_name_pinning {
             Request::SetDnsPort { .. } => {}
             Request::SetMailEnabled { .. } => {}
             Request::ListTools => {}
+            Request::CheckToolUpdates => {}
             Request::InstallNode { .. } => {}
             Request::SetNodeVersion { .. } => {}
             Request::ListNode => {}
@@ -1216,6 +1705,8 @@ mod variant_name_pinning {
             Request::CreateSite { .. } => {}
             Request::JobStatus { .. } => {}
             Request::JobCancel { .. } => {}
+            Request::AgentJobStatus { .. } => {}
+            Request::RunTinker { .. } => {}
             Request::CheckUpdate { .. } => {}
             Request::CachedUpdateStatus => {}
             Request::SetUpdateChannel { .. } => {}
@@ -1272,6 +1763,33 @@ mod variant_name_pinning {
             Request::ProjectConfigDraft { .. } => {}
             Request::ApplyProjectConfig { .. } => {}
             Request::ExportProjectConfig { .. } => {}
+            Request::ListSiteProcesses => {}
+            Request::StartSiteProcesses { .. } => {}
+            Request::StopSiteProcesses { .. } => {}
+            Request::RestartSiteProcess { .. } => {}
+            Request::AgentStartSiteProcesses { .. } => {}
+            Request::AgentRestartSiteProcess { .. } => {}
+            Request::SiteProcessLogs { .. } => {}
+            Request::AddSiteProcess { .. } => {}
+            Request::UpdateSiteProcess { .. } => {}
+            Request::RemoveSiteProcess { .. } => {}
+            Request::SetSiteProcessSettings { .. } => {}
+            Request::GetSiteProcessDefaults => {}
+            Request::SetSiteProcessDefaults { .. } => {}
+            Request::SetLaravelRustServer { .. } => {}
+            Request::LaravelRustStatus { .. } => {}
+            Request::SetLaravelGoServer { .. } => {}
+            Request::LaravelGoStatus { .. } => {}
+            Request::SetLanguage { .. } => {}
+            Request::OpenAdminer { .. } => {}
+            Request::SetWebToolDomain { .. } => {}
+            Request::SetSiteLan { .. } => {}
+            Request::ListLanSites => {}
+            Request::SetTld { .. } => {}
+            Request::MigrationPreview { .. } => {}
+            Request::MigrationCandidates { .. } => {}
+            Request::MigrationPlan { .. } => {}
+            Request::ApplyMigration { .. } => {}
         }
     }
 
@@ -1294,6 +1812,7 @@ mod variant_name_pinning {
             name: "x".into(),
             version: PhpVersion::new(8, 3),
         });
+        pin(Request::ClearPhp { name: "x".into() });
         pin(Request::SetSecure {
             name: "x".into(),
             secure: true,
@@ -1345,6 +1864,10 @@ mod variant_name_pinning {
         pin(Request::ListPhpExtensions);
         pin(Request::RestartPhp {
             version: PhpVersion::new(8, 5),
+        });
+        pin(Request::PhpLogs {
+            version: PhpVersion::new(8, 5),
+            lines: 100,
         });
         pin(Request::RestartAllPhp);
         pin(Request::UninstallPhp {
@@ -1421,7 +1944,35 @@ mod variant_name_pinning {
             service: "mysql".into(),
             name: "app".into(),
             path: PathBuf::from("/x/app.sql"),
+            replace: false,
+            skip_snapshot: false,
         });
+        pin(Request::CreateDbSnapshot {
+            service: "mysql".into(),
+            name: "app".into(),
+            snapshot_name: Some("before".into()),
+        });
+        pin(Request::ListDbSnapshots {
+            service: "mysql".into(),
+            name: "app".into(),
+        });
+        pin(Request::RestoreDbSnapshot {
+            service: "mysql".into(),
+            name: "app".into(),
+            id: "20261209T143005000Z".into(),
+            skip_snapshot: false,
+        });
+        pin(Request::DeleteDbSnapshot {
+            service: "mysql".into(),
+            name: "app".into(),
+            id: "20261209T143005000Z".into(),
+        });
+        pin(Request::ImportDatabase {
+            service: "mysql".into(),
+            name: "app".into(),
+            path: PathBuf::from("/x/app.sql.gz"),
+        });
+        pin(Request::SetDbSnapshotKeep { keep: 10 });
         pin(Request::ListBuckets);
         pin(Request::CreateBucket {
             name: "assets".into(),
@@ -1437,6 +1988,9 @@ mod variant_name_pinning {
             service: "redis".into(),
             version: "9.1.0".into(),
         });
+        pin(Request::UpdateService {
+            service: "redis".into(),
+        });
         pin(Request::ListDumps { since_id: 0 });
         pin(Request::ClearDumps);
         pin(Request::DeleteDump { id: 1 });
@@ -1448,6 +2002,38 @@ mod variant_name_pinning {
         });
         pin(Request::SetDumpsPersist { persist: true });
         pin(Request::DumpsStatus);
+        pin(Request::InsightsStatus);
+        pin(Request::SetInsightsEnabled {
+            site: "blog".into(),
+            enabled: true,
+        });
+        pin(Request::SetInsightsThresholds {
+            thresholds: crate::InsightsThresholds::default(),
+        });
+        pin(Request::InsightsOverview {
+            site: "blog".into(),
+            range: crate::InsightsRange::OneHour,
+        });
+        pin(Request::ListInsightsRequests {
+            site: "blog".into(),
+            range: crate::InsightsRange::FiveMinutes,
+            query: None,
+            sort: crate::InsightsSort::Slowest,
+            limit: 10,
+        });
+        pin(Request::GetInsightsRequest {
+            site: "blog".into(),
+            request_id: "0".repeat(32),
+            ts_ms: 1,
+        });
+        pin(Request::DismissInsightsIssue {
+            site: "blog".into(),
+            key: "00000000000000ff".into(),
+            dismissed: true,
+        });
+        pin(Request::ClearInsights {
+            site: "blog".into(),
+        });
         pin(Request::ListMails);
         pin(Request::GetMail {
             id: "000001".into(),
@@ -1466,6 +2052,7 @@ mod variant_name_pinning {
         });
         pin(Request::SetMailEnabled { enabled: true });
         pin(Request::ListTools);
+        pin(Request::CheckToolUpdates);
         pin(Request::InstallNode {
             version: "22".into(),
         });
@@ -1521,6 +2108,14 @@ mod variant_name_pinning {
         });
         pin(Request::JobCancel {
             job_id: "j1".into(),
+        });
+        pin(Request::AgentJobStatus {
+            job_id: "j1".into(),
+            cursor: 0,
+        });
+        pin(Request::RunTinker {
+            site: "app".into(),
+            code: "User::count()".into(),
         });
         pin(Request::CheckUpdate {
             channel: Some(crate::Channel::Edge),
@@ -1674,9 +2269,120 @@ mod variant_name_pinning {
         pin(Request::ApplyProjectConfig {
             path: PathBuf::from("/p/acme"),
             contents: Some("php = \"8.4\"\n".into()),
+            trust_processes: Some("sha256:00".into()),
         });
         pin(Request::ExportProjectConfig {
             site: "acme".into(),
+        });
+        let spec = crate::SiteProcessSpec {
+            name: "vite".into(),
+            command: "npm run dev".into(),
+            cwd: None,
+            kind: yerd_core::site_process::ProcessKind::Daemon,
+            mode: yerd_core::site_process::ProcessMode::OnRequest,
+            readiness: None,
+            stop_signal: yerd_core::site_process::StopSignal::Term,
+            stop_grace_secs: None,
+        };
+        pin(Request::ListSiteProcesses);
+        pin(Request::StartSiteProcesses {
+            site: "app".into(),
+            name: None,
+        });
+        pin(Request::StopSiteProcesses {
+            site: "app".into(),
+            name: Some("vite".into()),
+        });
+        pin(Request::RestartSiteProcess {
+            site: "app".into(),
+            name: "horizon".into(),
+        });
+        pin(Request::AgentStartSiteProcesses {
+            site: "app".into(),
+            name: None,
+        });
+        pin(Request::AgentRestartSiteProcess {
+            site: "app".into(),
+            name: "horizon".into(),
+        });
+        pin(Request::SiteProcessLogs {
+            site: "app".into(),
+            name: "vite".into(),
+            lines: 50,
+        });
+        pin(Request::AddSiteProcess {
+            site: "app".into(),
+            process: spec.clone(),
+        });
+        pin(Request::UpdateSiteProcess {
+            site: "app".into(),
+            name: "vite".into(),
+            process: spec,
+        });
+        pin(Request::RemoveSiteProcess {
+            site: "app".into(),
+            name: "vite".into(),
+        });
+        pin(Request::SetSiteProcessSettings {
+            site: "app".into(),
+            idle_timeout_minutes: Some(5),
+            wake_on_shared: None,
+            reset_idle_timeout: false,
+            reset_wake_on_shared: true,
+        });
+        pin(Request::GetSiteProcessDefaults);
+        pin(Request::SetSiteProcessDefaults {
+            idle_minutes: Some(20),
+            hold_secs: None,
+            failure_cooldown_secs: None,
+            run_timeout_secs: None,
+            alive_secs: None,
+            stop_grace_secs: None,
+            wake_on_shared: None,
+            log_max_mb: None,
+            reset: vec![],
+        });
+        pin(Request::SetLaravelRustServer {
+            site: "app".into(),
+            enabled: true,
+        });
+        pin(Request::LaravelRustStatus { site: "app".into() });
+        pin(Request::SetLaravelGoServer {
+            site: "app".into(),
+            enabled: true,
+        });
+        pin(Request::LaravelGoStatus { site: "app".into() });
+        pin(Request::SetLanguage {
+            language: yerd_core::Language::Fr,
+        });
+        pin(Request::OpenAdminer {
+            service: "mysql".into(),
+            database: Some("app".into()),
+        });
+        pin(Request::SetWebToolDomain {
+            tool: "adminer".into(),
+            domain: "db.test".into(),
+        });
+        pin(Request::SetSiteLan {
+            site: "app".into(),
+            open: true,
+        });
+        pin(Request::ListLanSites);
+        pin(Request::SetTld {
+            tld: "yerd".into(),
+            stage: TldChangeStage::Check,
+        });
+        pin(Request::MigrationPreview {
+            path: PathBuf::from("/p/acme"),
+            tool: Some(crate::MigrationTool::Herd),
+        });
+        pin(Request::MigrationCandidates { root: None });
+        pin(Request::MigrationPlan {
+            tool: crate::MigrationTool::Lerd,
+        });
+        pin(Request::ApplyMigration {
+            tool: crate::MigrationTool::Flock,
+            trust_processes: std::collections::BTreeMap::new(),
         });
     }
 

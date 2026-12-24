@@ -25,11 +25,15 @@ mod create;
 mod dump;
 mod error;
 mod frame;
+mod insights;
+mod lan;
 mod message;
+mod migration;
 mod network;
 mod node;
 mod request;
 mod response;
+mod site_process;
 mod status;
 mod update;
 
@@ -42,27 +46,44 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 pub use about::{Contributor, ReleaseNoteItem, ReleaseNotesEntry};
 pub use create::{
-    AuthProvider, CreateSiteSpec, Database, Framework, JobId, JobState, JsRuntime, LaravelOptions,
-    StarterKit, Testing, WordPressDatabase, WordPressDbEngine, WordPressOptions,
+    AuthProvider, CreateSiteSpec, Database, Framework, JobId, JobState, JsRuntime,
+    LaravelGoOptions, LaravelOptions, LaravelRustDatabase, LaravelRustOptions, StarterKit, Testing,
+    WordPressDatabase, WordPressDbEngine, WordPressOptions,
 };
 pub use dump::{DumpCategory, DumpCounts, DumpEvent, DumpExtStatus};
 pub use error::{FrameError, IpcError, IpcErrorKind};
 pub use frame::{encode_frame, FrameDecoder, DEFAULT_MAX_FRAME};
+pub use insights::{
+    InsightsEvent, InsightsIssue, InsightsIssueKind, InsightsKpis, InsightsLifecycle,
+    InsightsOverview, InsightsPoint, InsightsQuery, InsightsRange, InsightsRequestDetail,
+    InsightsRequestIssue, InsightsRequestSummary, InsightsRoute, InsightsRouteKind, InsightsSlice,
+    InsightsSort, InsightsThresholds, InsightsTimePart,
+};
+pub use lan::{LanSite, LanWarning};
 pub use message::{decode_message, encode_message};
+pub use migration::{
+    MigrationCandidate, MigrationNote, MigrationParkedDir, MigrationPlan, MigrationPlanProxy,
+    MigrationPlanSite, MigrationSiteAction, MigrationTool, MigrationTranslation,
+};
 pub use network::{EffectiveProxy, NetworkSettings, NetworkTestResult};
 pub use node::{NodePreferenceRef, NodeProjectFile, NodeRelease, NodeSiteEntry};
-pub use request::Request;
+pub use request::{Request, TldChangeStage};
 pub use response::{
-    ErrorCode, PhpExtInfo, PhpUpdate, ProxyEntry, ProxyRuleEntry, Response, ResponseHeaderEntry,
-    RouteRuleEntry, SiteEntry, WordPressAdminUser,
+    ErrorCode, LaravelGoStatus, LaravelRustStatus, PhpExtInfo, PhpUpdate, ProxyEntry,
+    ProxyRuleEntry, Response, ResponseHeaderEntry, RouteRuleEntry, SiteEntry, WordPressAdminUser,
+};
+pub use site_process::{
+    ProcessRunState, ProjectProcesses, SiteProcessDefaultField, SiteProcessDefaults,
+    SiteProcessPhase, SiteProcessSpec, SiteProcessStatus, SiteProcessesEntry,
 };
 pub use status::{
     AddableServiceType, BrowserTrust, BucketSummary, CaStatus, CloudflaredSource,
-    CloudflaredStatus, DatabaseSummary, Diagnosis, DiagnosisCode, DomainShadow, FixReport,
-    FixResult, MailAttachment, MailDetail, MailHeader, MailStatus, MailSummary, NamedTunnelMeta,
-    PhpPoolStatus, PoolRunState, PortRedirectTargets, PortStatus, ServiceAvailability,
-    ServiceRunState, ServiceStatus, Severity, SiteCounts, SiteHostname, StatusReport, ToolStatus,
-    TunnelInfo, TunnelKind, TunnelProviderStatus, TunnelRunState, UnboundWeb, WordPressVersionInfo,
+    CloudflaredStatus, DatabaseSummary, DbSnapshotSummary, Diagnosis, DiagnosisCode, DomainShadow,
+    FixReport, FixResult, MailAttachment, MailDetail, MailHeader, MailStatus, MailSummary,
+    NamedTunnelMeta, PhpPoolStatus, PoolRunState, PortRedirectTargets, PortStatus,
+    ServiceAvailability, ServiceRunState, ServiceStatus, Severity, SiteCounts, SiteHostname,
+    StatusReport, ToolComponent, ToolStatus, TunnelInfo, TunnelKind, TunnelProviderStatus,
+    TunnelRunState, UnboundWeb, WebToolStatus, WordPressVersionInfo,
 };
 pub use update::{Channel, StagedArtifact, UpdateSource};
 
@@ -71,6 +92,7 @@ pub use update::{Channel, StagedArtifact, UpdateSource};
 /// instead of depending on `yerd-core` directly.
 pub mod types {
     pub use yerd_core::node::{MajorLine, NodeSource};
+    pub use yerd_core::site_process::{ProcessKind, ProcessMode, Readiness, StopSignal};
     pub use yerd_core::{PhpVersion, Site, SiteFramework, SiteKind};
 }
 

@@ -14,6 +14,8 @@
 //! site running with no dumps.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -103,10 +105,11 @@ pub enum XdebugFetchError {
     },
 }
 
-/// A downloaded, SHA-verified `xdebug.so` held at a temp sibling of its final
-/// path until it has been load-probed. [`StagedSo::publish`] renames it into
-/// place; dropping it unpublished (a failed probe, a timeout, a cancelled
-/// request) deletes the temp file, so the last good `.so` is never touched.
+/// A downloaded, SHA-verified `xdebug.so` held as a temp file under
+/// [`crate::download::downloads_dir`] until it has been load-probed.
+/// [`StagedSo::publish`] renames it into place; dropping it unpublished (a
+/// failed probe, a timeout, a cancelled request) deletes the temp file, so the
+/// last good `.so` is never touched.
 #[derive(Debug)]
 pub struct StagedSo {
     tmp: PathBuf,
@@ -121,11 +124,16 @@ impl StagedSo {
         &self.tmp
     }
 
-    /// Atomically rename the staged file over its final path.
+    /// Create the final directory if needed and atomically rename the staged
+    /// file over its final path.
     ///
     /// # Errors
-    /// The rename's I/O error; the temp file is then removed on drop.
+    /// The directory creation or rename's I/O error; the temp file is then
+    /// removed on drop.
     pub fn publish(mut self) -> std::io::Result<()> {
+        if let Some(parent) = self.dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         std::fs::rename(&self.tmp, &self.dest)?;
         self.published = true;
         Ok(())
@@ -194,8 +202,42 @@ pub fn installed_versions(dirs: &PlatformDirs) -> Vec<PhpVersion> {
 
 /// Ensure the `yerd-dump` extension is present and current for every installed
 /// PHP version that has a published artifact for the host triple. Best-effort.
-pub async fn ensure_for_installed(dirs: &PlatformDirs, dl: &dyn Downloader) {
-    ensure_for_installed_spec(dirs, dl, &DUMP_SPEC).await;
+///
+/// Returns the versions whose `.so` was replaced, so the caller can restart
+/// just those pools: a running FPM keeps the old extension mapped until then.
+pub async fn ensure_for_installed(dirs: &PlatformDirs, dl: &dyn Downloader) -> Vec<PhpVersion> {
+    let placed = Mutex::new(Vec::new());
+    ensure_for_installed_spec(dirs, dl, &DUMP_SPEC, &placed).await;
+    placed.into_inner().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What [`ensure_for_installed_within`] placed before it finished or ran out
+/// of time.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EnsureOutcome {
+    /// Versions whose `.so` was replaced, including those placed before a
+    /// timeout cut the fetch short.
+    pub replaced: Vec<PhpVersion>,
+    /// Whether `limit` elapsed before every version was checked.
+    pub timed_out: bool,
+}
+
+/// [`ensure_for_installed`] bounded by `limit`. Each placement is recorded as
+/// it happens, so a timeout still reports the versions already replaced: their
+/// running pools keep the old `.so` mapped and a later check would see a
+/// matching hash and never restart them.
+pub async fn ensure_for_installed_within(
+    dirs: &PlatformDirs,
+    dl: &dyn Downloader,
+    limit: Duration,
+) -> EnsureOutcome {
+    let placed = Mutex::new(Vec::new());
+    let ensure = ensure_for_installed_spec(dirs, dl, &DUMP_SPEC, &placed);
+    let timed_out = tokio::time::timeout(limit, ensure).await.is_err();
+    EnsureOutcome {
+        replaced: placed.into_inner().unwrap_or_else(PoisonError::into_inner),
+        timed_out,
+    }
 }
 
 /// Ensure the `pcov` extension is present for every installed PHP version.
@@ -214,14 +256,21 @@ pub async fn ensure_pcov_for_installed(dirs: &PlatformDirs, dl: &dyn Downloader)
     if versions.is_empty() || versions.iter().all(|v| pcov_so_path(dirs, *v).is_file()) {
         return;
     }
-    ensure_for_installed_spec(dirs, dl, &PCOV_SPEC).await;
+    ensure_for_installed_spec(dirs, dl, &PCOV_SPEC, &Mutex::new(Vec::new())).await;
 }
 
 /// Shared fetch loop: resolve the host triple in `spec`'s manifest for each
 /// installed PHP minor, sha-verify, and atomically place the `.so`. Best-effort.
 /// Legacy minors (< 8.2) are skipped: `forjedio/yerd-php-ext` builds neither
 /// `pcov` nor `yerd-dump` for EOL PHP, so a fetch would only 404-log per poll.
-async fn ensure_for_installed_spec(dirs: &PlatformDirs, dl: &dyn Downloader, spec: &ExtSpec) {
+/// Each version whose `.so` was replaced is pushed to `placed` as soon as it
+/// lands, so the record survives the future being cancelled.
+async fn ensure_for_installed_spec(
+    dirs: &PlatformDirs,
+    dl: &dyn Downloader,
+    spec: &ExtSpec,
+    placed: &Mutex<Vec<PhpVersion>>,
+) {
     let Some(manifest) = fetch_manifest(dl, spec.manifest_name, spec.label).await else {
         return;
     };
@@ -231,7 +280,11 @@ async fn ensure_for_installed_spec(dirs: &PlatformDirs, dl: &dyn Downloader, spe
         .filter(|v| !v.is_legacy())
     {
         match place_from_manifest(dirs, dl, &manifest, spec, v, os, arch).await {
-            Ok(_) => {}
+            Ok(true) => placed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(v),
+            Ok(false) => {}
             Err(PlaceError::NotPublished) => {
                 tracing::info!(php = %v, os, arch, ext = spec.label, "no extension published for this triple");
             }
@@ -275,7 +328,7 @@ async fn place_from_manifest(
     if existing_matches(&dest, &file.sha256) {
         return Ok(false);
     }
-    download_and_place(dl, &file.name, &file.sha256, &dest)
+    download_and_place(dirs, dl, &file.name, &file.sha256, &dest)
         .await
         .map_err(|e| PlaceError::Download(e.to_string()))?;
     tracing::info!(php = %minor, ext = spec.label, "installed PHP extension");
@@ -284,8 +337,8 @@ async fn place_from_manifest(
 
 /// Stage the bundled `xdebug.so` for `v`: fetch the Xdebug manifest, find the
 /// `(v, os, arch)` entry, and, unless the file on disk already matches its
-/// SHA-256, download and verify it into a [`StagedSo`] next to the final path.
-/// The final `.so` is never written here. The triple is injected so tests
+/// SHA-256, download and verify it into a [`StagedSo`] in the downloads dir.
+/// Nothing under the final `.so`'s directory is written here. The triple is injected so tests
 /// don't depend on the CI host.
 ///
 /// # Errors
@@ -361,11 +414,12 @@ async fn stage_from_manifest(
         return Ok(XdebugStage::Current);
     }
     let url = format!("{RELEASE_BASE}/{}", file.name);
-    let bytes = dl
-        .download(&url)
+    let downloads = crate::download::downloads_dir(dirs);
+    let tmp = crate::download::fetch(dl, &downloads, &url, &crate::download::no_progress)
         .await
         .map_err(|e| XdebugFetchError::Download(format!("download {}: {e}", file.name)))?;
-    let got = sha256_hex(&bytes);
+    let got = crate::download::sha256_file(tmp.path())
+        .map_err(|e| XdebugFetchError::Download(format!("read {}: {e}", tmp.path().display())))?;
     if !got.eq_ignore_ascii_case(&file.sha256) {
         return Err(XdebugFetchError::ChecksumMismatch {
             name: file.name.clone(),
@@ -373,10 +427,8 @@ async fn stage_from_manifest(
             want: file.sha256.clone(),
         });
     }
-    let tmp = write_temp_sibling(&dest, &bytes)
-        .map_err(|e| XdebugFetchError::Download(format!("write {}: {e}", dest.display())))?;
     Ok(XdebugStage::Staged(StagedSo {
-        tmp,
+        tmp: tmp.into_path(),
         dest,
         published: false,
     }))
@@ -412,49 +464,31 @@ pub(crate) fn existing_matches(path: &Path, want: &str) -> bool {
     }
 }
 
+/// Fetch `name` into the downloads dir, verify it against `want_sha`, and
+/// only then create `dest`'s directory and rename the file into place.
 async fn download_and_place(
+    dirs: &PlatformDirs,
     dl: &dyn Downloader,
     name: &str,
     want_sha: &str,
     dest: &Path,
 ) -> std::io::Result<()> {
     let url = format!("{RELEASE_BASE}/{name}");
-    let bytes = dl
-        .download(&url)
+    let downloads = crate::download::downloads_dir(dirs);
+    let tmp = crate::download::fetch(dl, &downloads, &url, &crate::download::no_progress)
         .await
         .map_err(|e| std::io::Error::other(format!("download {name}: {e}")))?;
-    let got = sha256_hex(&bytes);
+    let got = crate::download::sha256_file(tmp.path())?;
     if !got.eq_ignore_ascii_case(want_sha) {
         return Err(std::io::Error::other(format!(
             "sha256 mismatch for {name}: got {got}, want {want_sha}"
         )));
     }
-    let tmp = write_temp_sibling(dest, &bytes)?;
-    if let Err(e) = std::fs::rename(&tmp, dest) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
-}
-
-/// Write `bytes` to a unique temp sibling of `dest` (pid + sequence, so
-/// overlapping installs of the same version don't share a temp path) and
-/// return its path, creating the parent directory first.
-fn write_temp_sibling(dest: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dest.with_extension(format!("so.{}.{}.tmp", std::process::id(), seq));
-    if let Err(e) = std::fs::write(&tmp, bytes) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(tmp)
+    tmp.persist(dest)
 }
-
-/// Monotonic counter for unique temp filenames (combined with the pid).
-static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -753,6 +787,8 @@ mod tests {
             other => panic!("expected a checksum mismatch, got {other:?}"),
         }
         assert!(!dirs.data.join("php-ext").join("php-8.4").exists());
+        let downloads = crate::download::downloads_dir(&dirs);
+        assert_eq!(std::fs::read_dir(&downloads).unwrap().count(), 0);
     }
 
     #[tokio::test]
@@ -843,6 +879,132 @@ mod tests {
         assert_eq!(dl.call_count(), 1);
     }
 
+    fn dump_routes_for_host(so: &[u8]) -> std::collections::HashMap<String, Vec<u8>> {
+        let (os, arch) = host_os_arch();
+        let name = format!("yerd-dump-php8.4-{os}-{arch}.so");
+        let manifest = serde_json::json!({
+            "files": [
+                {"name": name, "php": "8.4", "os": os, "arch": arch, "sha256": sha256_hex(so)}
+            ]
+        })
+        .to_string();
+        [
+            ("/manifest.json".to_owned(), manifest.into_bytes()),
+            (format!("/{name}"), so.to_vec()),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn ensure_for_installed_returns_versions_whose_so_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs_in(tmp.path());
+        let v = PhpVersion::new(8, 4);
+        fake_install(&dirs, v);
+        fake_install(&dirs, PhpVersion::new(7, 4));
+        let dest = so_path(&dirs, v);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, b"old build").unwrap();
+
+        let dl = FakeDownloader::new(dump_routes_for_host(b"new build"));
+        let replaced = ensure_for_installed(&dirs, &dl).await;
+
+        assert_eq!(replaced, vec![v]);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new build");
+    }
+
+    #[tokio::test]
+    async fn ensure_for_installed_returns_nothing_when_sha_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs_in(tmp.path());
+        let v = PhpVersion::new(8, 4);
+        fake_install(&dirs, v);
+        let dest = so_path(&dirs, v);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, b"same build").unwrap();
+
+        let dl = FakeDownloader::new(dump_routes_for_host(b"same build"));
+        let replaced = ensure_for_installed(&dirs, &dl).await;
+
+        assert!(replaced.is_empty());
+        assert_eq!(dl.call_count(), 1);
+    }
+
+    struct HangingDownloader {
+        inner: FakeDownloader,
+        hang_suffix: String,
+    }
+
+    #[async_trait::async_trait]
+    impl Downloader for HangingDownloader {
+        async fn download(&self, url: &str) -> Result<Vec<u8>, yerd_php::DownloadError> {
+            if url.ends_with(&self.hang_suffix) {
+                std::future::pending::<()>().await;
+            }
+            self.inner.download(url).await
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_within_keeps_versions_placed_before_the_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs_in(tmp.path());
+        let (os, arch) = host_os_arch();
+        let v83 = PhpVersion::new(8, 3);
+        let v84 = PhpVersion::new(8, 4);
+        fake_install(&dirs, v83);
+        fake_install(&dirs, v84);
+        let so = b"new build";
+        let name83 = format!("yerd-dump-php8.3-{os}-{arch}.so");
+        let name84 = format!("yerd-dump-php8.4-{os}-{arch}.so");
+        let manifest = serde_json::json!({
+            "files": [
+                {"name": name83, "php": "8.3", "os": os, "arch": arch, "sha256": sha256_hex(so)},
+                {"name": name84, "php": "8.4", "os": os, "arch": arch, "sha256": sha256_hex(so)}
+            ]
+        })
+        .to_string();
+        let routes = [
+            ("/manifest.json".to_owned(), manifest.into_bytes()),
+            (format!("/{name83}"), so.to_vec()),
+        ]
+        .into_iter()
+        .collect();
+        let dl = HangingDownloader {
+            inner: FakeDownloader::new(routes),
+            hang_suffix: format!("/{name84}"),
+        };
+
+        let outcome = ensure_for_installed_within(&dirs, &dl, Duration::from_millis(200)).await;
+
+        assert_eq!(
+            outcome,
+            EnsureOutcome {
+                replaced: vec![v83],
+                timed_out: true,
+            }
+        );
+        assert_eq!(std::fs::read(so_path(&dirs, v83)).unwrap(), so);
+        assert!(!so_path(&dirs, v84).exists());
+    }
+
+    #[tokio::test]
+    async fn ensure_within_reports_no_timeout_when_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs_in(tmp.path());
+        let v = PhpVersion::new(8, 4);
+        fake_install(&dirs, v);
+        let dest = so_path(&dirs, v);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, b"same build").unwrap();
+
+        let dl = FakeDownloader::new(dump_routes_for_host(b"same build"));
+        let outcome = ensure_for_installed_within(&dirs, &dl, Duration::from_secs(5)).await;
+
+        assert_eq!(outcome, EnsureOutcome::default());
+    }
+
     #[tokio::test]
     async fn ensure_for_installed_is_noop_without_versions() {
         let tmp = tempfile::tempdir().unwrap();
@@ -853,7 +1015,7 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        ensure_for_installed(&dirs, &dl).await;
+        assert!(ensure_for_installed(&dirs, &dl).await.is_empty());
         assert!(!dirs.data.join("php-ext").exists());
         assert_eq!(
             dl.call_count(),

@@ -4,31 +4,58 @@
 //! Mirrors `php_install` (the I/O edge; version resolution + tar-member safety
 //! are pure helpers from `yerd-services` / `yerd-php`). Unlike PHP - a single
 //! binary - a service archive is a small tree (`bin/`, `lib/`, …), so the whole
-//! archive is unpacked (each member zip-slip-guarded) into a staging dir, then
-//! atomically renamed into place. Integrity is TLS-only (no sha pinning), as for
-//! PHP.
+//! archive is unpacked into a staging dir, then atomically renamed into place.
+//! Every member stays inside the staging dir: names cannot traverse, nothing is
+//! written through a symlink, symlinks must point inside the tree, hard links
+//! must name a regular file already inside it, and setuid/setgid bits and
+//! group/other write bits are stripped. Integrity is TLS-only (no sha pinning), as for
+//! PHP. `MongoDB` is the exception: it comes from `MongoDB`'s own feed via
+//! [`crate::mongodb_install`], which verifies each archive's SHA-256 and reuses
+//! [`place_install`] and [`extract_tar_gz`] here.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use yerd_php::is_safe_member;
+use yerd_php::{is_safe_link_target, is_safe_member};
 use yerd_supervise::Downloader;
 
 use yerd_platform::PlatformDirs;
 use yerd_services::version::{self, VERSION_MARKER};
 use yerd_services::{
-    client, current_os_arch, listing_url, resolve_from_listing, DatadirScope, ServiceError,
-    ServiceRegistry, ServiceVersion,
+    client, current_os_arch, listing_url, resolve_from_listing, DatadirScope, ReleaseSource,
+    ServiceError, ServiceRegistry, ServiceVersion,
 };
+
+/// Serialises placing a new install against a purge's check-then-delete, so a
+/// version that lands mid-purge can never lose a datadir it shares.
+static INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Proof that the caller holds the service install lock. [`place_install`]
+/// demands one, so no install can land without taking the lock.
+#[derive(Debug)]
+pub(crate) struct InstallGuard {
+    _held: tokio::sync::MutexGuard<'static, ()>,
+}
+
+/// Take the service install lock. Every install holds it while placing its
+/// files, and a purge holds it from the sharing check through the delete.
+pub(crate) async fn install_lock() -> InstallGuard {
+    InstallGuard {
+        _held: INSTALL_LOCK.lock().await,
+    }
+}
 
 /// Install `service_id` at `version` into `data/services/<id>/<version>/`.
 ///
-/// Resolves the artifact from yerd's services listing, downloads the `.tar.gz`,
-/// safely unpacks it into a staging dir, verifies the server binary is present,
+/// Resolves the artifact from yerd's services listing, streams the `.tar.gz` to
+/// a temp file, safely unpacks it into a staging dir, verifies the server binary is present,
 /// then atomically swaps it into place and records the version marker.
 /// Idempotent: reinstalling replaces the dir.
 ///
 /// `server_binary` is the expected `bin/<name>` of the type's server; a
 /// versioned type that reaches install always has one, so `None` is rejected.
+///
+/// A type whose [`ReleaseSource`] is `MongoDbFeed` is installed from
+/// `MongoDB`'s own feed by [`crate::mongodb_install::install`] instead.
 pub async fn install(
     service_id: &str,
     server_binary: Option<&str>,
@@ -36,6 +63,28 @@ pub async fn install(
     dirs: &PlatformDirs,
     dl: &dyn Downloader,
 ) -> Result<(), ServiceError> {
+    install_holding_lock(service_id, server_binary, version, dirs, dl)
+        .await
+        .map(drop)
+}
+
+/// [`install`], returning the install lock still held, so the caller can
+/// inspect the placed install before any other install can replace it.
+pub(crate) async fn install_holding_lock(
+    service_id: &str,
+    server_binary: Option<&str>,
+    version: &ServiceVersion,
+    dirs: &PlatformDirs,
+    dl: &dyn Downloader,
+) -> Result<InstallGuard, ServiceError> {
+    let source = ServiceRegistry::builtin()
+        .get(service_id)
+        .map(|d| d.release_source());
+    if source == Some(ReleaseSource::MongoDbFeed) {
+        let host = crate::mongodb_install::host()?;
+        return crate::mongodb_install::install(version, dirs, dl, &host).await;
+    }
+
     let server_binary = server_binary.ok_or_else(|| ServiceError::Unsupported {
         service: service_id.to_owned(),
         detail: "type has no server binary".into(),
@@ -45,13 +94,43 @@ pub async fn install(
     let listing = dl.download(&listing_url()).await?;
     let listing = String::from_utf8_lossy(&listing);
     let artifact = resolve_from_listing(&listing, service_id, version, os, arch)?;
+    let archive = crate::download::fetch(
+        dl,
+        &crate::download::downloads_dir(dirs),
+        &artifact.url,
+        &crate::download::no_progress,
+    )
+    .await?;
 
+    let guard = install_lock().await;
+    place_install(&guard, service_id, version, dirs, |staging| {
+        let gz = fs_ctx(archive.open(), archive.path())?;
+        extract_tar_gz(gz, staging, &artifact.url, &|name| Some(name.to_path_buf()))?;
+        require_file(staging, &format!("bin/{server_binary}"), &artifact.url)?;
+        write_version_marker(staging)
+    })?;
+    Ok(guard)
+}
+
+/// Fill a fresh staging dir with `fill`, then atomically swap it into
+/// `data/services/<id>/<version>/`, replacing any previous install. On any
+/// failure the staging dir is removed and an existing install is left as it
+/// was (unless the failure is in removing that install). `_installing` ties the
+/// placement to the held [`install_lock`].
+pub(crate) fn place_install(
+    _installing: &InstallGuard,
+    service_id: &str,
+    version: &ServiceVersion,
+    dirs: &PlatformDirs,
+    fill: impl FnOnce(&Path) -> Result<(), ServiceError>,
+) -> Result<(), ServiceError> {
     let svc_root = version::service_root(dirs, service_id);
     fs_ctx(std::fs::create_dir_all(&svc_root), &svc_root)?;
     let staging = svc_root.join(format!(".staging-{version}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
 
-    if let Err(e) = stage(server_binary, &artifact.url, dl, &staging).await {
+    let staged = fs_ctx(std::fs::create_dir_all(&staging), &staging).and_then(|()| fill(&staging));
+    if let Err(e) = staged {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e);
     }
@@ -64,6 +143,21 @@ pub async fn install(
         }
     }
     fs_ctx(std::fs::rename(&staging, &final_dir), &final_dir)
+}
+
+/// `ServiceError::Extract` naming `what` unless `staging/<rel>` is a file.
+pub(crate) fn require_file(staging: &Path, rel: &str, what: &str) -> Result<(), ServiceError> {
+    if staging.join(rel).is_file() {
+        Ok(())
+    } else {
+        Err(extract_msg(what, format!("archive missing {rel}")))
+    }
+}
+
+/// Record the install's version marker in `staging`.
+pub(crate) fn write_version_marker(staging: &Path) -> Result<(), ServiceError> {
+    let marker = staging.join(VERSION_MARKER);
+    fs_ctx(std::fs::write(&marker, b"installed"), &marker)
 }
 
 /// Remove an installed version's files. With `purge`, also delete the engine's
@@ -96,6 +190,78 @@ pub fn uninstall(
     } else {
         Ok(datadir.exists().then_some(datadir))
     }
+}
+
+/// After a purge of an engine's last installed version, delete its per-service
+/// state files (log, rendered config, `conf.d`, init SQL), then remove the
+/// engine's state, data and runtime dirs if they are now empty.
+///
+/// It never removes a datadir or install dir: a datadir the user kept from an
+/// earlier plain uninstall keeps the service root alive. It must not
+/// `remove_dir_all` the state dir, because on macOS `state == data`, so that
+/// dir is also the service root. Credentials are left to the purge's own
+/// credentials cleanup. Only called for single-instance versioned engines, so
+/// Reverb's per-site logs are out of scope.
+pub(crate) fn remove_service_leftovers(
+    service_id: &str,
+    dirs: &PlatformDirs,
+) -> Result<(), ServiceError> {
+    let log = version::log_path(dirs, service_id);
+    for file in [
+        log.clone(),
+        version::config_path(dirs, service_id),
+        version::init_file_path(dirs, service_id),
+    ] {
+        remove_if_present(std::fs::remove_file(&file), &file)?;
+    }
+    let confd = version::confd_dir(dirs, service_id);
+    remove_if_present(std::fs::remove_dir_all(&confd), &confd)?;
+    let socket = version::socket_path(dirs, service_id);
+    for dir in [
+        log.parent(),
+        Some(version::service_root(dirs, service_id).as_path()),
+        socket.parent(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let _ = std::fs::remove_dir(dir);
+    }
+    Ok(())
+}
+
+/// Treat a removal of something already gone as success.
+fn remove_if_present(r: std::io::Result<()>, path: &Path) -> Result<(), ServiceError> {
+    match r {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => fs_ctx(other, path),
+    }
+}
+
+/// Refuse a purge of `version` while another installed version of `service_id`
+/// maps to the same datadir. Only this service's root is scanned, and a scan
+/// error is returned as-is, so the check fails closed on this destructive path.
+pub fn check_purge_exclusive(
+    service_id: &str,
+    server_binary: Option<&str>,
+    datadir_scope: DatadirScope,
+    version: &ServiceVersion,
+    dirs: &PlatformDirs,
+) -> Result<(), ServiceError> {
+    let installed = match server_binary {
+        Some(binary) => version::installed_versions(dirs, service_id, binary)?,
+        None => Vec::new(),
+    };
+    let others = version::versions_sharing_datadir(datadir_scope, version, &installed);
+    if others.is_empty() {
+        return Ok(());
+    }
+    Err(ServiceError::DatadirShared {
+        service: service_id.to_owned(),
+        version: version.clone(),
+        datadir: version::datadir(dirs, service_id, datadir_scope, version),
+        others,
+    })
 }
 
 /// Delete only exact-version datadirs under this service root. Install dirs,
@@ -141,50 +307,203 @@ fn purge_version_datadirs(
     Ok(())
 }
 
-async fn stage(
-    server_binary: &str,
-    url: &str,
-    dl: &dyn Downloader,
-    staging: &Path,
+/// Unpack a `.tar.gz` into `dest`, preserving Unix permission bits (so the
+/// server binary stays executable) minus setuid/setgid/sticky and group/other
+/// write. `map` turns each member path into its path
+/// under `dest`, or `None` to skip it. Paths stay [`Path`]s so a non-UTF-8
+/// member name is unpacked under its own bytes. `what` names the archive in
+/// errors.
+///
+/// Nothing is written outside `dest`, whatever the archive holds (issue #304):
+/// member names must pass [`is_safe_member`] before and after mapping, no
+/// member is created through a parent component that is a symlink, a symlink
+/// member must satisfy [`is_safe_link_target`], and a hard link must name a
+/// regular file already under `dest`. A member that maps to `dest` itself
+/// (such as `./`) is skipped so it cannot change the root's mode, and a
+/// directory member is refused where a symlink already stands, since a
+/// trailing `/` would otherwise make `unpack` follow it. Everything
+/// already under `dest` must come from earlier checked extractions, and
+/// nothing else may write to it during extraction.
+pub fn extract_tar_gz(
+    gz: impl std::io::Read,
+    dest: &Path,
+    what: &str,
+    map: &dyn Fn(&Path) -> Option<PathBuf>,
 ) -> Result<(), ServiceError> {
-    let bytes = dl.download(url).await?;
-    fs_ctx(std::fs::create_dir_all(staging), staging)?;
-    extract_all(&bytes, staging, url)?;
-
-    let server = staging.join("bin").join(server_binary);
-    if !server.is_file() {
-        return Err(ServiceError::Extract {
-            what: url.to_owned(),
-            detail: format!("archive missing bin/{server_binary}"),
-        });
+    let decoder = flate2::read::GzDecoder::new(gz);
+    let mut archive = tar::Archive::new(decoder);
+    archive.set_preserve_permissions(true);
+    archive.set_mask(0o7022);
+    let entries = archive.entries().map_err(|e| extract_err(what, &e))?;
+    for entry in entries {
+        let mut entry = entry.map_err(|e| extract_err(what, &e))?;
+        let path = entry
+            .path()
+            .map_err(|e| extract_err(what, &e))?
+            .into_owned();
+        let name = path.to_string_lossy().into_owned();
+        let Some(rel) = member_rel(&path, &name, what, map)? else {
+            continue;
+        };
+        extract_member(&mut entry, dest, &rel, &name, what, map)?;
     }
-    let marker = staging.join(VERSION_MARKER);
-    fs_ctx(std::fs::write(&marker, b"installed"), &marker)?;
     Ok(())
 }
 
-/// Unpack every member of a `.tar.gz` into `dest`, rejecting unsafe member names
-/// (zip-slip / traversal / absolute) and preserving Unix permission bits (so the
-/// server binary stays executable).
-fn extract_all(gz_bytes: &[u8], dest: &Path, url: &str) -> Result<(), ServiceError> {
-    let decoder = flate2::read::GzDecoder::new(gz_bytes);
-    let mut archive = tar::Archive::new(decoder);
-    archive.set_preserve_permissions(true);
-    let entries = archive.entries().map_err(|e| extract_err(url, &e))?;
-    for entry in entries {
-        let mut entry = entry.map_err(|e| extract_err(url, &e))?;
-        let path = entry.path().map_err(|e| extract_err(url, &e))?.into_owned();
-        let name = path.to_string_lossy().into_owned();
-        if !is_safe_member(&name) {
-            return Err(extract_msg(url, format!("unsafe archive member {name:?}")));
+/// The checked path of member `path` relative to the extraction root, or
+/// `None` when `map` skips it or it maps to the root itself.
+fn member_rel(
+    path: &Path,
+    name: &str,
+    what: &str,
+    map: &dyn Fn(&Path) -> Option<PathBuf>,
+) -> Result<Option<PathBuf>, ServiceError> {
+    if !is_safe_member(name) {
+        return Err(unsafe_member(what, name, None));
+    }
+    let Some(mapped) = map(path) else {
+        return Ok(None);
+    };
+    if mapped.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    if !is_safe_member(&mapped.to_string_lossy()) {
+        return Err(unsafe_member(what, name, None));
+    }
+    let rel: PathBuf = mapped
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .collect();
+    if rel.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(rel))
+}
+
+/// Write one member at `dest/rel`, enforcing the [`extract_tar_gz`] link and
+/// symlink rules.
+fn extract_member<R: std::io::Read>(
+    entry: &mut tar::Entry<'_, R>,
+    dest: &Path,
+    rel: &Path,
+    name: &str,
+    what: &str,
+    map: &dyn Fn(&Path) -> Option<PathBuf>,
+) -> Result<(), ServiceError> {
+    create_real_parents(dest, rel, name, what)?;
+    let out = dest.join(rel);
+    let kind = entry.header().entry_type();
+    if kind.is_dir()
+        && out
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(unsafe_member(what, name, Some("directory over a symlink")));
+    }
+    if kind.is_symlink() {
+        let target = link_target(entry, name, what)?;
+        if !is_safe_link_target(rel, &target) {
+            return Err(unsafe_member(
+                what,
+                name,
+                Some(&format!(
+                    "link target {} leaves the archive",
+                    target.display()
+                )),
+            ));
         }
-        let out = dest.join(&path);
-        if let Some(parent) = out.parent() {
-            fs_ctx(std::fs::create_dir_all(parent), parent)?;
+    } else if kind.is_hard_link() {
+        let target = link_target(entry, name, what)?;
+        let src = hard_link_source(&target, dest, map, name, what)?;
+        return fs_ctx(std::fs::hard_link(&src, &out), &out);
+    }
+    entry.unpack(&out).map_err(|e| extract_err(what, &e))?;
+    Ok(())
+}
+
+/// Create the missing parent directories of `rel` under `dest` one component at
+/// a time, refusing a component that is a symlink or not a directory, so no
+/// member can be written through a link planted by an earlier member.
+fn create_real_parents(
+    dest: &Path,
+    rel: &Path,
+    name: &str,
+    what: &str,
+) -> Result<(), ServiceError> {
+    let mut cur = dest.to_path_buf();
+    let parents = rel.parent().into_iter().flat_map(Path::components);
+    for c in parents.filter(|c| matches!(c, std::path::Component::Normal(_))) {
+        cur.push(c);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(unsafe_member(what, name, Some("written through a symlink")));
+            }
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => {
+                return Err(unsafe_member(what, name, Some("parent is not a directory")));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs_ctx(std::fs::create_dir(&cur), &cur)?;
+            }
+            Err(e) => return Err(fs_err(&cur, &e)),
         }
-        entry.unpack(&out).map_err(|e| extract_err(url, &e))?;
     }
     Ok(())
+}
+
+fn link_target<R: std::io::Read>(
+    entry: &tar::Entry<'_, R>,
+    name: &str,
+    what: &str,
+) -> Result<PathBuf, ServiceError> {
+    entry
+        .link_name()
+        .map_err(|e| extract_err(what, &e))?
+        .map(std::borrow::Cow::into_owned)
+        .ok_or_else(|| unsafe_member(what, name, Some("link without a target")))
+}
+
+/// Resolve a hard-link member's target the way member names are resolved (name
+/// check, `map`, name check) and accept it only when it is a regular file
+/// already extracted under `dest`. `Entry::unpack` would resolve it against the
+/// process working directory instead.
+fn hard_link_source(
+    link: &Path,
+    dest: &Path,
+    map: &dyn Fn(&Path) -> Option<PathBuf>,
+    name: &str,
+    what: &str,
+) -> Result<PathBuf, ServiceError> {
+    let refused = || {
+        unsafe_member(
+            what,
+            name,
+            Some(&format!("hard link target {}", link.display())),
+        )
+    };
+    if !is_safe_member(&link.to_string_lossy()) {
+        return Err(refused());
+    }
+    let rel = map(link).ok_or_else(refused)?;
+    if !is_safe_member(&rel.to_string_lossy()) {
+        return Err(refused());
+    }
+    let joined = dest.join(&rel);
+    let src = joined.canonicalize().map_err(|_| refused())?;
+    let root = fs_ctx(dest.canonicalize(), dest)?;
+    let is_file = std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_file());
+    if !src.starts_with(&root) || !is_file {
+        return Err(refused());
+    }
+    Ok(src)
+}
+
+fn unsafe_member(what: &str, name: &str, why: Option<&str>) -> ServiceError {
+    let detail = match why {
+        Some(why) => format!("unsafe archive member {name:?}: {why}"),
+        None => format!("unsafe archive member {name:?}"),
+    };
+    extract_msg(what, detail)
 }
 
 /// Reconcile the service client shims in `{data}/bin` against what's installed:
@@ -229,7 +548,7 @@ pub fn reconcile_client_shims(_dirs: &PlatformDirs, _yerd_bin: &Path) -> Result<
     Ok(())
 }
 
-fn fs_ctx<T>(r: std::io::Result<T>, path: &Path) -> Result<T, ServiceError> {
+pub(crate) fn fs_ctx<T>(r: std::io::Result<T>, path: &Path) -> Result<T, ServiceError> {
     r.map_err(|e| fs_err(path, &e))
 }
 
@@ -240,19 +559,19 @@ fn fs_err(path: &Path, e: &std::io::Error) -> ServiceError {
     }
 }
 
-fn extract_err(url: &str, e: &dyn std::fmt::Display) -> ServiceError {
-    extract_msg(url, e.to_string())
+fn extract_err(what: &str, e: &dyn std::fmt::Display) -> ServiceError {
+    extract_msg(what, e.to_string())
 }
 
-fn extract_msg(url: &str, detail: String) -> ServiceError {
+pub(crate) fn extract_msg(what: &str, detail: String) -> ServiceError {
     ServiceError::Extract {
-        what: url.to_owned(),
+        what: what.to_owned(),
         detail,
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
@@ -362,6 +681,283 @@ mod tests {
         let bin = dirs.data.join("bin");
         for name in client_names() {
             assert!(bin.join(name).symlink_metadata().is_err(), "{name}");
+        }
+    }
+
+    fn tar_gz_raw(members: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, body) in members {
+            let mut header = tar::Header::new_gnu();
+            header.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name);
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append(&header, *body).unwrap();
+        }
+        let tar = builder.into_inner().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &tar).unwrap();
+        gz.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn install_streams_the_archive_and_leaves_no_temp_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs_in(tmp.path());
+        let (os, arch) = current_os_arch().unwrap();
+        let version: ServiceVersion = "9.1.0".parse().unwrap();
+        let listing = format!(
+            r#"{{"schema":1,"services":{{"redis":{{"versions":[{{"version":"9.1.0","platforms":["{}"]}}]}}}}}}"#,
+            yerd_services::platform_token(os, arch)
+        );
+        let mut dl = crate::test_support::UrlDl::default().with(&listing_url(), &listing);
+        dl.0.insert(
+            yerd_services::artifact_url("redis", &version, os, arch),
+            tar_gz_raw(&[(b"bin/redis-server", b"server")]),
+        );
+
+        install("redis", Some("redis-server"), &version, &dirs, &dl)
+            .await
+            .unwrap();
+
+        let root = version::install_dir(&dirs, "redis", &version);
+        assert_eq!(
+            std::fs::read(root.join("bin/redis-server")).unwrap(),
+            b"server"
+        );
+        let downloads = crate::download::downloads_dir(&dirs);
+        assert_eq!(std::fs::read_dir(&downloads).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn extract_tar_gz_maps_and_skips_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bytes = tar_gz_raw(&[
+            (b"root/bin/server", b"server"),
+            (b"root/bin/drop-me", b"x"),
+            (b"root/LICENSE", b"text"),
+        ]);
+        let map = |name: &Path| {
+            let rel = name.strip_prefix("root").ok()?;
+            (rel != Path::new("bin/drop-me")).then(|| rel.to_path_buf())
+        };
+
+        extract_tar_gz(bytes.as_slice(), tmp.path(), "a.tgz", &map).unwrap();
+
+        assert_eq!(
+            std::fs::read(tmp.path().join("bin/server")).unwrap(),
+            b"server"
+        );
+        assert!(tmp.path().join("LICENSE").is_file());
+        assert!(!tmp.path().join("bin/drop-me").exists());
+        assert!(!tmp.path().join("root").exists());
+    }
+
+    #[test]
+    fn extract_tar_gz_rejects_an_unsafe_member_before_mapping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bytes = tar_gz_raw(&[(b"root/../../escape", b"x")]);
+
+        let err = extract_tar_gz(bytes.as_slice(), tmp.path(), "a.tgz", &|_| {
+            Some(PathBuf::from("safe"))
+        });
+
+        assert!(
+            matches!(&err, Err(ServiceError::Extract { detail, .. }) if detail.contains("unsafe")),
+            "{err:?}"
+        );
+        assert!(!tmp.path().join("safe").exists());
+    }
+
+    /// The mapper sees a non-UTF-8 member name byte for byte, so the identity
+    /// mapping of the services.json install path keeps it unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn extract_tar_gz_hands_the_mapper_non_utf8_names_unchanged() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let raw: &[u8] = b"root/caf\xe9.txt";
+        let bytes = tar_gz_raw(&[(raw, b"x")]);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let map = |name: &Path| {
+            seen.borrow_mut().push(name.as_os_str().as_bytes().to_vec());
+            None
+        };
+
+        extract_tar_gz(bytes.as_slice(), tmp.path(), "a.tgz", &map).unwrap();
+
+        assert_eq!(seen.into_inner(), vec![raw.to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn place_install_removes_staging_when_fill_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs_in(tmp.path());
+        let v: ServiceVersion = "8.0".parse().unwrap();
+        let guard = install_lock().await;
+
+        let err = place_install(&guard, "mongodb", &v, &dirs, |staging| {
+            std::fs::write(staging.join("partial"), b"x").unwrap();
+            Err(extract_msg("x", "boom".to_owned()))
+        });
+
+        assert!(err.is_err());
+        let root = version::service_root(&dirs, "mongodb");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_check_refuses_postgres_major_shared_with_another_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs_in(tmp.path());
+        fake_install(&dirs, "postgres", "postgres", "17.2");
+        fake_install(&dirs, "postgres", "postgres", "17.5");
+        let root = version::service_root(&dirs, "postgres");
+        std::fs::create_dir_all(root.join("data-17")).unwrap();
+        std::fs::write(root.join("data-17/PG_VERSION"), b"17").unwrap();
+
+        let res = check_purge_exclusive(
+            "postgres",
+            Some("postgres"),
+            DatadirScope::Major,
+            &"17.2".parse().unwrap(),
+            &dirs,
+        );
+
+        assert!(matches!(
+            &res,
+            Err(ServiceError::DatadirShared { others, datadir, .. })
+                if others.iter().map(ServiceVersion::as_str).eq(["17.5"])
+                    && *datadir == root.join("data-17")
+        ));
+        let msg = res.unwrap_err().to_string();
+        assert!(msg.contains("17.5") && msg.contains("uninstall"), "{msg}");
+        assert!(root.join("17.2/bin/postgres").is_file());
+        assert!(root.join("data-17/PG_VERSION").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_check_allows_postgres_major_no_other_install_uses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs_in(tmp.path());
+        fake_install(&dirs, "postgres", "postgres", "17.2");
+        fake_install(&dirs, "postgres", "postgres", "16.4");
+
+        check_purge_exclusive(
+            "postgres",
+            Some("postgres"),
+            DatadirScope::Major,
+            &"17.2".parse().unwrap(),
+            &dirs,
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_check_ignores_other_services() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs_in(tmp.path());
+        fake_install(&dirs, "postgres", "postgres", "17.2");
+        std::fs::write(version::service_root(&dirs, "mysql"), b"not a directory").unwrap();
+        assert!(version::discover_installed(&dirs, &ServiceRegistry::builtin()).is_err());
+
+        check_purge_exclusive(
+            "postgres",
+            Some("postgres"),
+            DatadirScope::Major,
+            &"17.2".parse().unwrap(),
+            &dirs,
+        )
+        .unwrap();
+    }
+
+    /// A release-line scoped uninstall keeps or purges only its own line's
+    /// `data-<major>.<minor>`; other lines' data is never touched.
+    #[test]
+    fn release_line_scoped_uninstall_touches_only_its_line() {
+        for purge in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dirs = dirs_in(tmp.path());
+            let root = version::service_root(&dirs, "mongodb");
+            for name in ["8.0.38", "data-8.0", "data-8.2", "data-7.0"] {
+                std::fs::create_dir_all(root.join(name)).unwrap();
+            }
+
+            let kept = uninstall(
+                "mongodb",
+                Some("mongod"),
+                DatadirScope::ReleaseLine,
+                &"8.0.38".parse().unwrap(),
+                &dirs,
+                purge,
+            )
+            .unwrap();
+
+            assert!(!root.join("8.0.38").exists(), "purge {purge}");
+            assert_eq!(root.join("data-8.0").exists(), !purge, "purge {purge}");
+            assert_eq!(
+                kept,
+                (!purge).then(|| root.join("data-8.0")),
+                "purge {purge}"
+            );
+            assert!(root.join("data-8.2").is_dir(), "purge {purge}");
+            assert!(root.join("data-7.0").is_dir(), "purge {purge}");
+        }
+    }
+
+    #[test]
+    fn remove_service_leftovers_clears_state_and_empty_dirs() {
+        let cases = [
+            (false, false, false),
+            (false, true, true),
+            (true, false, false),
+            (true, true, true),
+        ];
+        for (state_is_data, keep_older_datadir, want_root_exists) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut dirs = dirs_in(tmp.path());
+            if state_is_data {
+                dirs.state = dirs.data.clone();
+            }
+            let id = "postgres";
+            let state_files = [
+                version::log_path(&dirs, id),
+                version::config_path(&dirs, id),
+                version::confd_dir(&dirs, id).join("50-local.cnf"),
+                version::init_file_path(&dirs, id),
+            ];
+            for file in &state_files {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, b"x").unwrap();
+            }
+            let runtime = version::socket_path(&dirs, id)
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            std::fs::create_dir_all(&runtime).unwrap();
+            let root = version::service_root(&dirs, id);
+            let kept = root.join("data-16").join("x");
+            if keep_older_datadir {
+                std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+                std::fs::write(&kept, b"keep").unwrap();
+            }
+
+            remove_service_leftovers(id, &dirs).unwrap();
+
+            let case = format!("state_is_data {state_is_data}, kept {keep_older_datadir}");
+            for file in &state_files {
+                assert!(!file.exists(), "{case}: {} survived", file.display());
+            }
+            assert!(!version::confd_dir(&dirs, id).exists(), "{case}");
+            assert_eq!(root.exists(), want_root_exists, "{case}");
+            if want_root_exists {
+                assert_eq!(std::fs::read(&kept).unwrap(), b"keep", "{case}");
+            }
+            assert!(!runtime.exists(), "{case}");
         }
     }
 

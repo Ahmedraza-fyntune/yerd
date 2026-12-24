@@ -70,16 +70,31 @@ connected, with its tools available.
 | Domains | `add_domain`, `remove_domain` |
 | Proxies | `add_proxy`, `remove_proxy`, `add_proxy_rule`, `remove_proxy_rule`, `list_proxies` (upstreams must be local) |
 | PHP | `list_php`, `list_available_php`, `install_php`, `set_default_php`, `set_php_setting`, `set_xdebug` (turn Xdebug on/off for a version, with optional modes and always/trigger start; leave out `enabled` to change only modes or start and keep the current on/off state; at least one of `enabled`, `modes` or `start` is required) |
-| Services | `list_services`, `list_databases`, `create_database` |
+| Services | `list_services`, `list_databases`, `create_database`, `snapshot_database` (save a [snapshot](../reference/cli/db#snapshots) into Yerd's own snapshot folder), `start_service`, `restart_service` |
+| Site processes | `list_site_processes`, `start_site_processes`, `restart_site_process` |
+| Logs | `read_logs` (the tail of a service's log, a site process's log, or a PHP version's [FPM log](../reference/cli/php#fpm-log); up to 500 lines) |
 | Mail | `set_mail_enabled`, `list_mails`, `get_mail` |
-| Dumps | `set_dumps_enabled`, `dumps_status`, `list_dumps` |
+| Dumps | `set_dumps_enabled` (turns extension capture on or off globally; per-site recording is enabled in [Insights](./laravel-dumps)), `dumps_status`, `list_dumps` |
+| Insights | `insights_requests` (recorded requests for a site, newest or slowest first), `get_insights_request` (one request's queries, dumps and logs) |
 | Health | `status`, `diagnose`, `job_status` |
 
 ### What agents cannot do
 
 There are **no destructive tools**. An agent can create and configure, but it
 cannot drop a database, uninstall PHP or a service, unlink or unpark a site,
-clear your captured mail or dumps, or share a site publicly through a tunnel.
+clear your captured mail, dumps or Insights data, or share a site publicly
+through a tunnel. It can start and restart services and site processes, but it
+cannot stop them, and it cannot start or restart a site's `manual` processes:
+those run only when you start them.
+
+An agent can snapshot a database but not restore, delete or rename a snapshot,
+or back a database up to a path of its choosing. Its snapshots are always
+unnamed, so they count toward the per-database keep-count and the oldest unnamed
+snapshot is pruned once that is reached; your named snapshots are never pruned.
+
+Every tool is labelled with MCP annotations (read-only or not, and whether it
+reaches the internet), so a client can let reads run without asking while still
+asking before a change.
 
 **Nothing an agent can do sends your data off the machine.** Proxy upstreams are
 restricted to this machine (`localhost`, `127.0.0.0/8`, `::1`), even though
@@ -94,16 +109,19 @@ human, deliberately.
 
 ## Long-running work
 
-`create_site` and `install_php` take far longer than a single call, so they start
+`create_site`, `install_php` and `snapshot_database` take far longer than a single call, so they start
 a background job and return a `job_id` straight away. The agent then polls
 `job_status` with that id — passing the `next_cursor` from each poll to get only
 new log lines — until `state` reads `succeeded`, `failed`, or `cancelled`. Yerd
 tells the agent this in the tool's own description, so it handles the flow
 itself.
 
-`set_xdebug` is the one exception that answers in a single call: turning Xdebug
+`set_xdebug` answers in a single call: turning Xdebug
 on may first download a few MB, so that call is allowed up to two minutes
-instead of the usual ten seconds.
+instead of the usual ten seconds. Starting or restarting a service or site
+process also answers in one call and may take up to two and a half minutes,
+since a database's first start can be slow, and Insights reads get thirty
+seconds.
 
 Jobs are held in memory. If the daemon restarts mid-job, the id is gone: the
 agent is told as much and asked to verify the outcome directly (with
@@ -126,6 +144,6 @@ app (or run `yerdd`) and retry.
 ## See also
 
 - [`yerd mcp`](../reference/cli/mcp) - the command reference and its stdio contract.
-- [Mail Capture](./mail) and [Laravel Dumps](./laravel-dumps) - the features
+- [Mail Capture](./mail) and [Insights](./laravel-dumps) - the features
   behind the mail and dump tools.
 - [The Daemon](./daemon) - what agents are actually talking to.

@@ -14,6 +14,7 @@ const client = vi.hoisted(() => ({
   createBucket: vi.fn(),
   dropBucket: vi.fn(),
   s3Credentials: vi.fn(),
+  listTools: vi.fn(),
 }));
 
 vi.mock("@/ipc/client", () => ({ IpcError: class IpcError extends Error {}, ...client }));
@@ -146,6 +147,7 @@ function connectEnv(w: Inspector): string {
 beforeEach(() => {
   for (const fn of Object.values(client)) fn.mockReset().mockResolvedValue(undefined);
   client.serviceOverrides.mockResolvedValue({});
+  client.listTools.mockResolvedValue([]);
   clipboardWriteText.mockReset().mockResolvedValue(undefined);
   Object.defineProperty(navigator, "clipboard", {
     configurable: true,
@@ -225,6 +227,21 @@ describe("ServiceInspector facts", () => {
 
     await w.get('[aria-label="Start PostgreSQL with Yerd"]').trigger("click");
     expect(w.emitted("toggleAutostart")?.[0]).toEqual([false]);
+  });
+
+  it("disables Edit port and autostart for an engine with no installed version", async () => {
+    const w = await mountInspector({
+      service: svc({ installed_versions: [], selected_version: null, state: "stopped", pid: null, listen: null }),
+    });
+    const facts = w.get('[data-testid="service-facts"]');
+    const editPort = facts.findAll("button").find((b) => b.text() === "Edit port")!;
+    expect(editPort.attributes("disabled")).toBeDefined();
+    const autostart = w.get('[aria-label="Start PostgreSQL with Yerd"]');
+    expect(autostart.attributes("disabled")).toBeDefined();
+    await editPort.trigger("click");
+    await autostart.trigger("click");
+    expect(w.emitted("editPort")).toBeUndefined();
+    expect(w.emitted("toggleAutostart")).toBeUndefined();
   });
 
   it("shows the site with Open for a per-site instance, disabled when the site is gone", async () => {

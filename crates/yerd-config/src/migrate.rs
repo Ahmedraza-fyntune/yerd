@@ -58,6 +58,15 @@ pub(crate) const STEPS: &[MigrationStep] = &[
     migrate_v31_to_v32,
     migrate_v32_to_v33,
     migrate_v33_to_v34,
+    migrate_v34_to_v35,
+    migrate_v35_to_v36,
+    migrate_v36_to_v37,
+    migrate_v37_to_v38,
+    migrate_v38_to_v39,
+    migrate_v39_to_v40,
+    migrate_v40_to_v41,
+    migrate_v41_to_v42,
+    migrate_v42_to_v43,
 ];
 
 /// `v0 → v1`: bump the version. v0 predates any shipped config, so there is no
@@ -356,6 +365,81 @@ fn migrate_v33_to_v34(value: &mut Value) -> Result<(), ConfigError> {
     set_version(value, 34)
 }
 
+/// `v34 → v35`: a structural step. v35 added the optional `[insights]` table
+/// (empty when absent) and made `[dumps] enabled` the global extension-capture
+/// switch, on by default, with per-site recording chosen in Insights. An older
+/// config's explicit `enabled = false` meant "no dumps anywhere", which v35
+/// expresses by leaving every Insights site off, so upgrading sets
+/// `dumps.enabled = true` once, creating `[dumps]` when absent. A non-table
+/// `dumps` value is left for the wire deserialisation to reject.
+fn migrate_v34_to_v35(value: &mut Value) -> Result<(), ConfigError> {
+    let root = value.as_table_mut().ok_or(ConfigError::Migration {
+        reason: MigrationErrorReason::MissingVersion,
+    })?;
+    let dumps = root
+        .entry("dumps")
+        .or_insert_with(|| Value::Table(toml::Table::new()));
+    if let Some(table) = dumps.as_table_mut() {
+        table.insert("enabled".to_string(), Value::Boolean(true));
+    }
+    set_version(value, 35)
+}
+
+/// `v35 → v36`: bump the version. v36 added the optional `[site_processes]`
+/// and `[site_process_defaults]` tables, both default when absent.
+fn migrate_v35_to_v36(value: &mut Value) -> Result<(), ConfigError> {
+    set_version(value, 36)
+}
+
+/// `v36 → v37`: bump the version. v37 added the optional `[laravel_rust]`
+/// table, empty when absent.
+fn migrate_v36_to_v37(value: &mut Value) -> Result<(), ConfigError> {
+    set_version(value, 37)
+}
+
+/// `v37 → v38`: bump the version. v38 added the optional `[laravel_go]`
+/// table, empty when absent.
+fn migrate_v37_to_v38(value: &mut Value) -> Result<(), ConfigError> {
+    set_version(value, 38)
+}
+
+/// `v38 → v39`: a structural step. v39 added the optional top-level `language`
+/// scalar. A pre-v39 file comes from an install that predates translations,
+/// so upgrading pins it to English (`language = "en"`) rather than switching
+/// it to the OS language. Only a fresh install, which has no file, seeds the
+/// language from the OS locale. An existing `language` key is left untouched.
+fn migrate_v38_to_v39(value: &mut Value) -> Result<(), ConfigError> {
+    let root = value.as_table_mut().ok_or(ConfigError::Migration {
+        reason: MigrationErrorReason::MissingVersion,
+    })?;
+    root.entry("language")
+        .or_insert_with(|| Value::String("en".to_string()));
+    set_version(value, 39)
+}
+
+/// `v39 → v40`: bump the version. v40 added the optional top-level
+/// `db_snapshot_keep` scalar, `None` when absent.
+fn migrate_v39_to_v40(value: &mut Value) -> Result<(), ConfigError> {
+    set_version(value, 40)
+}
+
+/// `v40 → v41`: bump the version. v41 added the optional `[web_tools]` table.
+fn migrate_v40_to_v41(value: &mut Value) -> Result<(), ConfigError> {
+    set_version(value, 41)
+}
+
+/// `v41 → v42`: bump the version. v42 added the optional `[lan_ports]`
+/// table, empty when absent.
+fn migrate_v41_to_v42(value: &mut Value) -> Result<(), ConfigError> {
+    set_version(value, 42)
+}
+
+/// `v42 → v43`: bump the version. v43 made `php` optional on `[[linked]]`;
+/// existing entries keep theirs and stay pinned.
+fn migrate_v42_to_v43(value: &mut Value) -> Result<(), ConfigError> {
+    set_version(value, 43)
+}
+
 /// Set the top-level `version` key, erroring if the root is not a table.
 fn set_version(value: &mut Value, n: i64) -> Result<(), ConfigError> {
     let table = value.as_table_mut().ok_or(ConfigError::Migration {
@@ -425,7 +509,59 @@ mod tests {
 
     #[test]
     fn current_version_pinned() {
-        assert_eq!(crate::CURRENT_VERSION, 34);
+        assert_eq!(crate::CURRENT_VERSION, 43);
+    }
+
+    #[test]
+    fn v38_to_v39_pins_language_to_english() {
+        let cases = [
+            ("version = 38\n", "en"),
+            ("version = 38\ntld = \"test\"\n", "en"),
+            ("version = 38\nlanguage = \"fr\"\n", "fr"),
+        ];
+        for (src, want) in cases {
+            let mut v: Value = toml::from_str(src).unwrap();
+            migrate_v38_to_v39(&mut v).unwrap();
+            assert_eq!(read_version(&v).unwrap(), 39, "{src}");
+            assert_eq!(v["language"].as_str(), Some(want), "{src}");
+        }
+        let mut v: Value = toml::from_str("version = 38\ntld = \"test\"\n").unwrap();
+        migrate_v38_to_v39(&mut v).unwrap();
+        assert_eq!(v["tld"].as_str(), Some("test"));
+    }
+
+    #[test]
+    fn v34_to_v35_forces_dumps_enabled() {
+        let cases = [
+            "version = 34\n",
+            "version = 34\n[dumps]\nenabled = false\nport = 9000\n",
+            "version = 34\n[dumps]\nenabled = true\n",
+        ];
+        for src in cases {
+            let mut v: Value = toml::from_str(src).unwrap();
+            migrate_v34_to_v35(&mut v).unwrap();
+            assert_eq!(read_version(&v).unwrap(), 35, "{src}");
+            assert_eq!(
+                v.get("dumps")
+                    .and_then(|d| d.get("enabled"))
+                    .and_then(Value::as_bool),
+                Some(true),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn v34_to_v35_keeps_other_dumps_keys() {
+        let mut v: Value =
+            toml::from_str("version = 34\n[dumps]\nenabled = false\nport = 9000\n").unwrap();
+        migrate_v34_to_v35(&mut v).unwrap();
+        assert_eq!(
+            v.get("dumps")
+                .and_then(|d| d.get("port"))
+                .and_then(Value::as_integer),
+            Some(9000)
+        );
     }
 
     #[test]

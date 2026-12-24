@@ -3,11 +3,23 @@
 //! names, it resolves the right managed PHP and `exec`s it; these helpers do the
 //! version resolution against `{data}/php` and the `php` default shim.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use yerd_core::PhpVersion;
+use yerd_core::{Language, PhpVersion};
 use yerd_platform::PlatformDirs;
+
+/// The language a shim's messages render in. Shims dispatch before `main`
+/// resolves the CLI language, so this resolves it lazily on first use, which
+/// keeps a shim's happy path from ever reading `yerd.toml`. Unit tests skip the
+/// disk read so they stay English.
+pub(crate) fn lang() -> Language {
+    if cfg!(not(test)) {
+        crate::i18n::ensure_init();
+    }
+    crate::i18n::lang()
+}
 
 /// Whether a `"major.minor"` minor string names a legacy version (< 8.2). A
 /// minor that doesn't parse is treated as non-legacy (it will fail elsewhere).
@@ -76,9 +88,7 @@ pub(crate) fn composer_phar(dirs: &PlatformDirs) -> PathBuf {
 /// shim and `yerd exec composer` fail identically.
 #[must_use]
 pub(crate) fn composer_missing_message() -> String {
-    "Composer is not installed — install it from the Tooling page \
-     (or run `yerd install tool composer`)"
-        .to_owned()
+    yerd_i18n::tr!(lang(), "cli-shims-composer-missing")
 }
 
 /// Path to a version's generated CLI ini (`{data}/php-cli-<minor>.ini`).
@@ -142,12 +152,9 @@ pub(crate) fn any_installed(dirs: &PlatformDirs) -> bool {
 #[must_use]
 pub(crate) fn no_default_php_message(dirs: &PlatformDirs) -> String {
     if any_installed(dirs) {
-        "No supported default PHP version. Legacy versions (7.4 / 8.0 / 8.1) can't be the \
-         default - install a supported version (e.g. `yerd install php 8.4`), or invoke a \
-         legacy version explicitly, e.g. `php7.4`."
-            .to_owned()
+        yerd_i18n::tr!(lang(), "cli-shims-no-supported-default-php")
     } else {
-        "no PHP installed - run `yerd install php <version>`".to_owned()
+        yerd_i18n::tr!(lang(), "cli-shims-no-php-installed")
     }
 }
 
@@ -209,8 +216,10 @@ pub(crate) fn fail(msg: String) -> ExitCode {
 /// Yerd does. Nothing is added when the caller already names a proxy
 /// (`http_proxy`, `https_proxy`, `all_proxy`, either case): the user's own
 /// proxy always wins. A caller `no_proxy` alone is merged with Yerd's bypass
-/// list. A missing or unreadable file is a no-op.
+/// list. A missing or unreadable file is a no-op. It also appends `~/.cargo/bin`
+/// to the child's `PATH` (see [`apply_cargo_path`]) so cargo is always findable.
 pub(crate) fn apply_network_env(cmd: &mut std::process::Command, dirs: &PlatformDirs) {
+    apply_cargo_path(cmd);
     apply_network_env_with(cmd, dirs, &|key| {
         std::env::var(key).ok().filter(|v| !v.is_empty())
     });
@@ -229,6 +238,50 @@ fn apply_network_env_with(
         cmd.env(key, value);
     }
 }
+
+/// `current` with `cargo_bin` appended as its last entry, or just `cargo_bin`
+/// when `current` is `None`. `None` (leave `PATH` as is) when the directory does
+/// not exist or is already listed. Appending keeps the user's own order winning.
+pub(crate) fn path_with_cargo_bin(
+    current: Option<&OsStr>,
+    cargo_bin: &Path,
+    cargo_bin_exists: bool,
+) -> Option<OsString> {
+    if !cargo_bin_exists {
+        return None;
+    }
+    let mut entries: Vec<PathBuf> = current
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten()
+        .collect();
+    if entries.iter().any(|e| e == cargo_bin) {
+        return None;
+    }
+    entries.push(cargo_bin.to_path_buf());
+    std::env::join_paths(entries).ok()
+}
+
+/// Append `$HOME/.cargo/bin` to the `PATH` `cmd` will run with: the one already
+/// set on `cmd` (such as `node_cmd`'s explicit `PATH`), else the inherited one.
+#[cfg(unix)]
+fn apply_cargo_path(cmd: &mut std::process::Command) {
+    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) else {
+        return;
+    };
+    let cargo_bin = Path::new(&home).join(".cargo").join("bin");
+    let current = match cmd.get_envs().find(|(key, _)| *key == OsStr::new("PATH")) {
+        Some((_, value)) => value.map(OsStr::to_os_string),
+        None => std::env::var_os("PATH"),
+    };
+    if let Some(path) = path_with_cargo_bin(current.as_deref(), &cargo_bin, cargo_bin.is_dir()) {
+        cmd.env("PATH", path);
+    }
+}
+
+/// No-op off Unix: rustup's `~/.cargo/bin` layout is only handled on Unix.
+#[cfg(not(unix))]
+fn apply_cargo_path(_cmd: &mut std::process::Command) {}
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -377,5 +430,30 @@ mod tests {
         assert!(got.contains(&("HTTPS_PROXY".to_owned(), "http://p:1".to_owned())));
         assert!(got.contains(&("no_proxy".to_owned(), "corp.com,localhost".to_owned())));
         assert!(got.contains(&("NO_PROXY".to_owned(), "corp.com,localhost".to_owned())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_with_cargo_bin_cases() {
+        let cargo = Path::new("/home/u/.cargo/bin");
+        let cases: &[(Option<&str>, bool, Option<&str>)] = &[
+            (Some("/usr/bin:/bin"), false, None),
+            (Some("/usr/bin:/home/u/.cargo/bin:/bin"), true, None),
+            (None, true, Some("/home/u/.cargo/bin")),
+            (
+                Some("/usr/bin:/bin"),
+                true,
+                Some("/usr/bin:/bin:/home/u/.cargo/bin"),
+            ),
+            (
+                Some("/data/node/bin:/usr/bin"),
+                true,
+                Some("/data/node/bin:/usr/bin:/home/u/.cargo/bin"),
+            ),
+        ];
+        for (current, exists, want) in cases {
+            let got = path_with_cargo_bin(current.map(OsStr::new), cargo, *exists);
+            assert_eq!(got.as_deref(), want.map(OsStr::new), "{current:?} {exists}");
+        }
     }
 }

@@ -108,6 +108,9 @@ pub struct Daemon {
     /// needs its one-time sync (claims with `url_synced = false`), run once the
     /// autostarted services are up.
     pub renamed_sites: Vec<RenamedSite>,
+    /// Laravel Rust and Laravel Go sites first detected at startup, whose
+    /// `APP_URL` is synced alongside [`Self::renamed_sites`].
+    pub new_app_sites: Vec<String>,
 }
 
 /// Top-level startup: resolve platform dirs, then run the shared
@@ -119,22 +122,110 @@ pub async fn bring_up(args: &ServeArgs) -> Result<Daemon, DaemonError> {
         .clone()
         .unwrap_or_else(|| dirs.config.join("yerd.toml"));
     let config = load_or_default_config(&cfg_path)?;
-    bring_up_with_dirs(dirs, config, cfg_path).await
+    let locale = Arc::new(yerd_platform::ActiveLocaleSource::new());
+    bring_up_with_dirs(dirs, config, cfg_path, Some(locale)).await
+}
+
+/// Seeds `cfg.language` from the OS locale `tag` when it has never been set.
+/// Returns whether it changed, so the caller knows to persist the config.
+///
+/// `existing_install` marks an install that predates translations but never
+/// saved a `yerd.toml` (so no migration could pin it): it is pinned to English
+/// instead of switching to the OS language.
+///
+/// Only a locale naming a shipped language is saved. No tag, the neutral
+/// `C`/`POSIX` locale, or a language Yerd doesn't ship (such as `pt_BR`)
+/// leaves it unset, so a later start can still seed it once the OS language
+/// changes or that language ships; the daemon renders English meanwhile.
+pub(crate) fn seed_language(
+    cfg: &mut yerd_config::Config,
+    tag: Option<&str>,
+    existing_install: bool,
+) -> bool {
+    if cfg.language.is_some() {
+        return false;
+    }
+    if existing_install {
+        cfg.language = Some(yerd_core::Language::En);
+        return true;
+    }
+    let Some(language) = tag.and_then(yerd_core::Language::matching_locale_tag) else {
+        return false;
+    };
+    cfg.language = Some(language);
+    true
+}
+
+/// Saves `config` during startup, logging a failure for the watcher to retry.
+/// Returns whether the save succeeded.
+fn save_at_startup(config: &yerd_config::Config, config_path: &Path) -> bool {
+    config.save(config_path).map_or_else(
+        |e| {
+            tracing::warn!(error = %e, "could not save yerd.toml at startup; the watcher retries");
+            false
+        },
+        |()| true,
+    )
+}
+
+/// Reads the OS locale off the runtime (the macOS source may run
+/// `defaults` with a timeout), but only when `cfg` has no language to keep.
+async fn os_locale_for_seed(
+    cfg: &yerd_config::Config,
+    locale: Option<Arc<dyn yerd_platform::LocaleSource + Send + Sync>>,
+) -> Option<String> {
+    let src = locale.filter(|_| cfg.language.is_none())?;
+    tokio::task::spawn_blocking(move || src.preferred_locale())
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Integration-test entry point.
 ///
 /// Skips `ActivePaths::resolve` so the test can hand the daemon a
 /// `tempfile`-rooted `PlatformDirs`. The body is identical to `bring_up`
-/// from step 2 onwards.
+/// from step 2 onwards. `locale` seeds an unset `language` once the instance
+/// lock is held. When `config_path` is missing but the CA files already exist,
+/// the install predates translations and never saved a `yerd.toml`, so the
+/// language is pinned to English instead of read from `locale`. A start with
+/// no `yerd.toml` on disk always saves one, so a later start can tell a fresh
+/// install from such an old one.
+#[doc(hidden)]
+pub async fn bring_up_with_dirs(
+    dirs: PlatformDirs,
+    config: yerd_config::Config,
+    config_path: PathBuf,
+    locale: Option<Arc<dyn yerd_platform::LocaleSource + Send + Sync>>,
+) -> Result<Daemon, DaemonError> {
+    let import_fs: Arc<dyn yerd_platform::ImportFs> = Arc::new(yerd_platform::FsImportFs::new());
+    bring_up_with_import_fs(dirs, config, config_path, locale, import_fs).await
+}
+
+/// [`bring_up_with_dirs`] with an injected [`yerd_platform::ImportFs`], so a
+/// test daemon never reads the machine's real Herd, Lerd or Flock files.
 #[doc(hidden)]
 #[allow(clippy::too_many_lines)]
-pub async fn bring_up_with_dirs(
+pub async fn bring_up_with_import_fs(
     dirs: PlatformDirs,
     mut config: yerd_config::Config,
     config_path: PathBuf,
+    locale: Option<Arc<dyn yerd_platform::LocaleSource + Send + Sync>>,
+    import_fs: Arc<dyn yerd_platform::ImportFs>,
 ) -> Result<Daemon, DaemonError> {
     let lock = InstanceLock::acquire(&dirs)?;
+    let config_was_absent = !config_path.exists();
+    let existing_install = yerd_i18n::is_pre_translation_install(
+        !config_was_absent,
+        dirs.data.join("ca.cert.pem").exists(),
+        dirs.data.join("ca.key.pem").exists(),
+    );
+    let os_locale = os_locale_for_seed(&config, locale.filter(|_| !existing_install)).await;
+    let seeded = seed_language(&mut config, os_locale.as_deref(), existing_install);
+    let early_save_failed = config_was_absent && !save_at_startup(&config, &config_path);
+    crate::db_admin::sweep_part_files(&dirs.data);
+    crate::db_admin::sweep_empty_snapshot_dirs(&dirs.data);
+    crate::download::sweep_part_files(&dirs);
 
     let bundled = discover_bundled(&dirs).map_err(DaemonError::from)?;
     let binaries: BTreeMap<PhpVersion, PathBuf> = bundled.into_iter().collect();
@@ -163,6 +254,9 @@ pub async fn bring_up_with_dirs(
         crate::wordpress_login::PUBLIC_URL_PREPEND_SCRIPT_FILE,
         crate::wordpress_login::PUBLIC_URL_PREPEND_SCRIPT,
     );
+    if crate::web_tools::adminer_installed(&dirs) {
+        crate::web_tools::write_files(&dirs);
+    }
 
     let cert_store = Arc::new(DaemonCertStore::new(ca, dirs.data.join("leaves")));
 
@@ -182,18 +276,28 @@ pub async fn bring_up_with_dirs(
         reconcile_parked_added(&mut config, &router, crate::self_update::now_epoch(), |p| {
             Path::new(p).is_dir()
         });
-    let startup_save_failed = (migrated || claimed || stamped)
-        && config.save(&config_path).map_or_else(
-            |e| {
-                tracing::warn!(error = %e, "could not persist parked site names; the watcher retries");
-                true
-            },
-            |()| false,
-        );
+    let new_app_sites = crate::laravel_app::reconcile_ports(
+        &mut config,
+        &router,
+        &framework_sites,
+        crate::laravel_app::port_is_free,
+    );
+    let startup_save_failed = (early_save_failed
+        || migrated
+        || claimed
+        || stamped
+        || (seeded && !config_was_absent)
+        || !new_app_sites.is_empty())
+        && !save_at_startup(&config, &config_path);
     let renamed_sites = pending_url_syncs(&config);
     if router.is_empty() {
         tracing::info!("no sites configured - every request will 404 until a site is added");
     }
+    let app_ports = Arc::new(RwLock::new(crate::laravel_app::ports_map(
+        &config,
+        &router,
+        &framework_sites,
+    )));
     let router = Arc::new(RwLock::new(router));
     let wordpress_sites = Arc::new(RwLock::new(wordpress_sites));
     let laravel_sites = Arc::new(RwLock::new(laravel_sites));
@@ -205,60 +309,17 @@ pub async fn bring_up_with_dirs(
     let cfg_https = config.ports.https;
     let fb_http = config.ports.fallback_http;
     let fb_https = config.ports.fallback_https;
-    let binder = ActivePortBinder::new();
-    let (http_listener, tls_listener, bound_http, bound_https, web_unbound) = match binder
-        .bind_pair(
-            config.lan_enabled,
-            (cfg_http, cfg_https),
-            (fb_http, fb_https),
-        ) {
-        Ok(pair) => {
-            let bound_http = pair.http.port().map_err(|source| DaemonError::Io {
-                path: PathBuf::from("<http listener>"),
-                source,
-            })?;
-            let bound_https = pair.https.port().map_err(|source| DaemonError::Io {
-                path: PathBuf::from("<https listener>"),
-                source,
-            })?;
-            if (bound_http, bound_https) != (cfg_http, cfg_https) {
-                tracing::warn!(
-                        http = bound_http,
-                        https = bound_https,
-                        wanted_http = cfg_http,
-                        wanted_https = cfg_https,
-                        "bound rootless fallback ports; .test URLs will need explicit ports until setcap or a port-redirector is configured"
-                    );
-            }
-            let http_listener = into_tokio_listener(pair.http.listener)?;
-            let tls_listener = into_tokio_listener(pair.https.listener)?;
-            (
-                Some(http_listener),
-                Some(tls_listener),
-                bound_http,
-                bound_https,
-                None,
-            )
-        }
-        Err(e) => {
-            tracing::error!(
-                error = %e,
-                fallback_http = fb_http,
-                fallback_https = fb_https,
-                "could not bind web ports; serving disabled - free the ports or change the fallback ports in Settings, then restart"
-            );
-            (
-                None,
-                None,
-                0,
-                0,
-                Some(yerd_ipc::UnboundWeb {
-                    http: fb_http,
-                    https: fb_https,
-                }),
-            )
-        }
-    };
+    let WebPorts {
+        http_listener,
+        tls_listener,
+        bound_http,
+        bound_https,
+        web_unbound,
+    } = bind_web_ports(
+        config.lan_enabled,
+        (cfg_http, cfg_https),
+        (fb_http, fb_https),
+    )?;
 
     let ffi_cache = Arc::new(crate::ffi_cache::FfiCache::new(Arc::new(
         yerd_php::TokioCommandRunner,
@@ -289,14 +350,20 @@ pub async fn bring_up_with_dirs(
     php_manager.set_pool_overrides(config.php.pool.clone());
     php_manager.set_dump_ext(Some(yerd_php::DumpExtSettings {
         so_dir: dirs.data.join("php-ext"),
-        ini_defines: vec![(
-            "yerd_dump.state_path".to_string(),
-            dirs.state
-                .join("dumps")
-                .join("state.json")
-                .to_string_lossy()
-                .into_owned(),
-        )],
+        ini_defines: vec![
+            (
+                "yerd_dump.state_path".to_string(),
+                dirs.state
+                    .join("dumps")
+                    .join("state.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            (
+                yerd_insights::pure::contract::PROTOCOL_INI.to_string(),
+                yerd_insights::pure::contract::PROTOCOL_VERSION.to_string(),
+            ),
+        ],
     }));
     php_manager.set_extensions(
         config
@@ -325,49 +392,11 @@ pub async fn bring_up_with_dirs(
 
     let ipc_listener = build_ipc_listener(&dirs)?;
 
-    // LAN mode: discover the host's routable IPv4 (fail-closed - a discovery
-    // error leaves `lan_ip = None`, so DNS answers fall back to loopback while
-    // the daemon still serves locally), bind the responder on `0.0.0.0` so other
-    // devices can reach it, and answer `.test` with split-horizon.
-    let lan_ip: Option<Ipv4Addr> = if config.lan_enabled {
-        match yerd_platform::ActiveLanIpProvider::new().lan_ipv4() {
-            Ok(ip) => Some(ip),
-            Err(e) => {
-                tracing::warn!(error = %e, "LAN IP discovery failed; .test answers fall back to loopback");
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let dns_answer = if config.lan_enabled {
-        yerd_dns::AnswerAddrs::lan(lan_ip)
-    } else {
-        yerd_dns::AnswerAddrs::loopback()
-    };
-
+    let lan_mode = config.lan_enabled;
+    let (lan_ip, dns_answer, dns_ip) = lan_dns_plan(lan_mode);
     let cfg_dns = config.dns_port;
-    let dns_ip = if config.lan_enabled {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-    } else {
-        DNS_IP
-    };
     let dns_want = SocketAddr::new(dns_ip, cfg_dns);
-    let (dns_bound, dns_addr, dns_unbound) = match yerd_dns::Bound::bind(dns_want).await {
-        Ok(bound) => {
-            let addr = normalize_dns_advertise_addr(bound.local_addr());
-            tracing::info!(dns = %addr, "DNS responder bound");
-            (Some(bound), addr, None)
-        }
-        Err(e) => {
-            tracing::error!(
-                error = %e,
-                dns = %dns_want,
-                "could not bind DNS responder; name resolution disabled - free dns_port or change it in Settings, then restart"
-            );
-            (None, dns_want, Some(cfg_dns))
-        }
-    };
+    let (dns_bound, dns_addr, dns_unbound) = bind_dns(dns_want, cfg_dns).await;
 
     let mail_enabled = config.mail.enabled;
     let mail_port = config.mail.port;
@@ -378,35 +407,23 @@ pub async fn bring_up_with_dirs(
                 source: std::io::Error::other(e.to_string()),
             })?,
         );
-    let mail_listener = if mail_enabled {
-        match yerd_mail::bind(mail_port).await {
-            Ok(listener) => {
-                tracing::info!(port = mail_port, "mail capture SMTP server bound");
-                Some(listener)
-            }
-            Err(e) => {
-                tracing::warn!(port = mail_port, error = %e, "mail capture disabled: could not bind port");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let mail_listener = bind_mail(mail_enabled, mail_port).await;
     let mail_listening = mail_listener.is_some();
     let symlink_protection_on = config.symlink_protection;
+    let language = config.language.unwrap_or_default();
 
-    let tunnel_listener = match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await {
-        Ok(listener) => Some(listener),
-        Err(e) => {
-            tracing::warn!(error = %e, "could not bind the tunnel origin listener; public sharing is unavailable");
-            None
-        }
-    };
+    let tunnel_listener = bind_tunnel_origin().await;
     let tunnel_origin_port = tunnel_listener
         .as_ref()
         .and_then(|l| l.local_addr().ok())
         .map(|a| a.port());
 
+    let insights = Arc::new(crate::insights::Insights::new(
+        yerd_insights::Store::new(crate::insights::Insights::store_root(&dirs.state)),
+        crate::insights::boot_nonce(),
+        &config,
+    ));
+    let site_process_shell = crate::site_processes::resolve_shell().await;
     let state = Arc::new(DaemonState {
         config: Mutex::new(config),
         router,
@@ -420,6 +437,11 @@ pub async fn bring_up_with_dirs(
         node_updates: tokio::sync::RwLock::new(std::collections::BTreeMap::new()),
         node_update_count: std::sync::atomic::AtomicU32::new(0),
         tool_updates: tokio::sync::RwLock::new(std::collections::BTreeMap::new()),
+        tool_update_ids: tokio::sync::RwLock::new(std::collections::BTreeSet::new()),
+        service_releases: tokio::sync::RwLock::new(std::collections::BTreeMap::new()),
+        service_update_lock: tokio::sync::Mutex::new(()),
+        tools_checked_at: std::sync::atomic::AtomicU64::new(0),
+        tool_generation: std::sync::atomic::AtomicU64::new(0),
         release_notes_cache: tokio::sync::RwLock::new(None),
         contributors_cache: tokio::sync::RwLock::new(None),
         yerd_update: tokio::sync::RwLock::new(Vec::new()),
@@ -427,6 +449,7 @@ pub async fn bring_up_with_dirs(
         php_manager: php_manager.clone(),
         service_manager,
         tunnel_manager,
+        site_processes: Arc::new(crate::site_processes::new_registry(site_process_shell)),
         cloudflared_resolution: tokio::sync::RwLock::new(None),
         tunnel_origin_port,
         tunnel_routes: Arc::new(RwLock::new(std::collections::HashMap::new())),
@@ -450,6 +473,7 @@ pub async fn bring_up_with_dirs(
         },
         redirect_https_port: Arc::new(std::sync::atomic::AtomicU16::new(bound_https)),
         symlink_protection: Arc::new(std::sync::atomic::AtomicBool::new(symlink_protection_on)),
+        language: yerd_i18n::LanguageCell::new(language),
         web_unbound,
         dns_unbound,
         boot_id: rand_boot_id(),
@@ -459,10 +483,15 @@ pub async fn bring_up_with_dirs(
         detect_cache,
         ffi_cache,
         libvips_probe: Arc::new(yerd_platform::ActiveLibvipsProbe::new()),
+        import_fs,
+        resolver: Arc::new(yerd_platform::ActiveResolverInstaller::new()),
+        dns_pending_tld: yerd_dns::PendingTld::default(),
+        tld_lookup_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         network: crate::network::NetworkRuntime::production(),
         watch_dirty: tokio::sync::Notify::new(),
         config_unsaved: std::sync::atomic::AtomicBool::new(startup_save_failed),
         dumps: Arc::new(crate::dump_server::DumpStore::new()),
+        insights,
         shim_reconcile: tokio::sync::Mutex::new(()),
         tool_mutate: tokio::sync::Mutex::new(()),
         tunnel_mutate: tokio::sync::Mutex::new(()),
@@ -470,6 +499,7 @@ pub async fn bring_up_with_dirs(
         php_mutate: tokio::sync::Mutex::new(()),
         php_settings_mutate: tokio::sync::Mutex::new(()),
         jobs: crate::jobs::JobRegistry::default(),
+        db_ops: crate::db_admin::DbOpLocks::default(),
         reserved_names: tokio::sync::Mutex::new(std::collections::HashSet::new()),
         project_file_mutate: Mutex::new(()),
         url_sync: Mutex::new(()),
@@ -479,12 +509,15 @@ pub async fn bring_up_with_dirs(
         wordpress_sites,
         laravel_sites,
         framework_sites,
+        app_ports,
         favourite_sites,
         site_added,
         lan_ip,
+        lan_mode,
         lan_setup_bound: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         remote_setup_code: Mutex::new(None),
         lan_setup_script_sha256: Mutex::new(None),
+        lan_listeners: crate::lan_sites::LanListeners::default(),
     });
 
     {
@@ -514,7 +547,146 @@ pub async fn bring_up_with_dirs(
         tunnel_listener,
         tunnel_wp_prepend,
         renamed_sites,
+        new_app_sites,
     })
+}
+
+/// The web listeners [`bring_up_with_dirs`] bound, or the degraded state when
+/// neither the desired nor the fallback ports could be bound.
+struct WebPorts {
+    http_listener: Option<tokio::net::TcpListener>,
+    tls_listener: Option<tokio::net::TcpListener>,
+    bound_http: u16,
+    bound_https: u16,
+    web_unbound: Option<yerd_ipc::UnboundWeb>,
+}
+
+fn bind_web_ports(
+    lan_enabled: bool,
+    (cfg_http, cfg_https): (u16, u16),
+    (fb_http, fb_https): (u16, u16),
+) -> Result<WebPorts, DaemonError> {
+    let binder = ActivePortBinder::new();
+    match binder.bind_pair(lan_enabled, (cfg_http, cfg_https), (fb_http, fb_https)) {
+        Ok(pair) => {
+            let bound_http = pair.http.port().map_err(|source| DaemonError::Io {
+                path: PathBuf::from("<http listener>"),
+                source,
+            })?;
+            let bound_https = pair.https.port().map_err(|source| DaemonError::Io {
+                path: PathBuf::from("<https listener>"),
+                source,
+            })?;
+            if (bound_http, bound_https) != (cfg_http, cfg_https) {
+                tracing::warn!(
+                    http = bound_http,
+                    https = bound_https,
+                    wanted_http = cfg_http,
+                    wanted_https = cfg_https,
+                    "bound rootless fallback ports; .test URLs will need explicit ports until setcap or a port-redirector is configured"
+                );
+            }
+            let http_listener = into_tokio_listener(pair.http.listener)?;
+            let tls_listener = into_tokio_listener(pair.https.listener)?;
+            Ok(WebPorts {
+                http_listener: Some(http_listener),
+                tls_listener: Some(tls_listener),
+                bound_http,
+                bound_https,
+                web_unbound: None,
+            })
+        }
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                fallback_http = fb_http,
+                fallback_https = fb_https,
+                "could not bind web ports; serving disabled - free the ports or change the fallback ports in Settings, then restart"
+            );
+            Ok(WebPorts {
+                http_listener: None,
+                tls_listener: None,
+                bound_http: 0,
+                bound_https: 0,
+                web_unbound: Some(yerd_ipc::UnboundWeb {
+                    http: fb_http,
+                    https: fb_https,
+                }),
+            })
+        }
+    }
+}
+
+/// LAN mode: discover the host's routable IPv4 (fail-closed: a discovery
+/// error leaves it `None`, so DNS answers fall back to loopback while the
+/// daemon still serves locally), bind the responder on `0.0.0.0` so other
+/// devices can reach it, and answer `.test` with split-horizon. Returns the
+/// LAN IP, the DNS answers and the DNS bind IP.
+fn lan_dns_plan(lan_enabled: bool) -> (Option<Ipv4Addr>, yerd_dns::AnswerAddrs, IpAddr) {
+    if !lan_enabled {
+        return (None, yerd_dns::AnswerAddrs::loopback(), DNS_IP);
+    }
+    let lan_ip = match yerd_platform::ActiveLanIpProvider::new().lan_ipv4() {
+        Ok(ip) => Some(ip),
+        Err(e) => {
+            tracing::warn!(error = %e, "LAN IP discovery failed; .test answers fall back to loopback");
+            None
+        }
+    };
+    (
+        lan_ip,
+        yerd_dns::AnswerAddrs::lan(lan_ip),
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+    )
+}
+
+/// Binds the DNS responder on `dns_want`; when that fails the daemon runs
+/// without name resolution and reports `cfg_dns` as unbound.
+async fn bind_dns(
+    dns_want: SocketAddr,
+    cfg_dns: u16,
+) -> (Option<yerd_dns::Bound>, SocketAddr, Option<u16>) {
+    match yerd_dns::Bound::bind(dns_want).await {
+        Ok(bound) => {
+            let addr = normalize_dns_advertise_addr(bound.local_addr());
+            tracing::info!(dns = %addr, "DNS responder bound");
+            (Some(bound), addr, None)
+        }
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                dns = %dns_want,
+                "could not bind DNS responder; name resolution disabled - free dns_port or change it in Settings, then restart"
+            );
+            (None, dns_want, Some(cfg_dns))
+        }
+    }
+}
+
+async fn bind_mail(enabled: bool, port: u16) -> Option<tokio::net::TcpListener> {
+    if !enabled {
+        return None;
+    }
+    match yerd_mail::bind(port).await {
+        Ok(listener) => {
+            tracing::info!(port = port, "mail capture SMTP server bound");
+            Some(listener)
+        }
+        Err(e) => {
+            tracing::warn!(port = port, error = %e, "mail capture disabled: could not bind port");
+            None
+        }
+    }
+}
+
+async fn bind_tunnel_origin() -> Option<tokio::net::TcpListener> {
+    match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await {
+        Ok(listener) => Some(listener),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not bind the tunnel origin listener; public sharing is unavailable");
+            None
+        }
+    }
 }
 
 /// Site name → `is_wordpress`, refreshed on every router rebuild - see
@@ -554,7 +726,9 @@ pub(crate) fn build_router(
 /// file is only ever stat'd on a mutation or a filesystem-watcher tick, no
 /// matter how often the GUI polls. See `crate::wordpress_detect`. The framework
 /// map is built the same way from the [`DetectCache`]'s cached signals, with the
-/// `WordPress` fact taking precedence.
+/// `WordPress` fact taking precedence over everything but Laravel Rust and
+/// Laravel Go (such a project is never served by PHP, whatever PHP files it
+/// carries).
 pub(crate) fn build_routing(
     cfg: &yerd_config::Config,
     dirs: &PlatformDirs,
@@ -570,13 +744,29 @@ pub(crate) fn build_routing(
     DaemonError,
 > {
     let (sites, watch_roots) = scan_sites(cfg, cfg.php.default, dirs, detect_cache)?;
-    let router = crate::site_domains::build(cfg, sites);
+    let router = crate::site_domains::build(cfg, sites, crate::web_tools::planned(cfg, dirs));
+    let detected: HashMap<String, Option<yerd_core::SiteFramework>> = router
+        .iter()
+        .map(|site| {
+            (
+                site.name().to_owned(),
+                yerd_core::detect_framework(&detect_cache.signals(site.document_root())),
+            )
+        })
+        .collect();
+    let is_app = |name: &str| {
+        detected
+            .get(name)
+            .copied()
+            .flatten()
+            .is_some_and(yerd_core::SiteFramework::is_app)
+    };
     let wordpress_sites: WordpressSites = router
         .iter()
         .map(|site| {
             (
                 site.name().to_owned(),
-                crate::wordpress_detect::is_wordpress(&site.served_root()),
+                !is_app(site.name()) && crate::wordpress_detect::is_wordpress(&site.served_root()),
             )
         })
         .collect();
@@ -592,10 +782,11 @@ pub(crate) fn build_routing(
     let framework_sites = router
         .iter()
         .filter_map(|site| {
+            let detected = detected.get(site.name()).copied().flatten();
             let framework = if wordpress_sites.get(site.name()).copied().unwrap_or(false) {
                 Some(yerd_core::SiteFramework::Wordpress)
             } else {
-                yerd_core::detect_framework(&detect_cache.signals(site.document_root()))
+                detected
             };
             framework.map(|f| (site.name().to_owned(), f))
         })
@@ -829,7 +1020,13 @@ pub(crate) fn scan_sites(
         }
     }
 
-    parked.extend(cfg.linked.iter().cloned());
+    parked.extend(cfg.linked.iter().map(|site| {
+        let mut site = site.clone();
+        if !site.php_pinned() {
+            site.set_php(default_php);
+        }
+        site
+    }));
     Ok((parked, watch_roots))
 }
 
@@ -954,7 +1151,54 @@ fn assign_parked_names(
 
     let held = held_claims(candidates, &names, taken, claims);
     let winners: HashSet<usize> = held.values().copied().collect();
+    let contest = name_contest(&names, &winners);
 
+    let mut out: Vec<Option<String>> = vec![None; names.len()];
+    for (name, index) in &held {
+        if let Some(slot) = out.get_mut(*index) {
+            *slot = Some(name.clone());
+        }
+    }
+    let mut picked: HashSet<String> = held.keys().cloned().collect();
+    let open: Vec<bool> = contest
+        .alive
+        .iter()
+        .enumerate()
+        .map(|(index, alive)| *alive && !winners.contains(&index))
+        .collect();
+    keep_unchanged_names(
+        &mut out,
+        &names,
+        candidates,
+        &open,
+        &held,
+        taken,
+        &mut picked,
+    );
+    pick_changed_names(
+        &mut out,
+        &names,
+        candidates,
+        &open,
+        &contest,
+        taken,
+        &mut picked,
+    );
+    out
+}
+
+type ParkedNames = [(Option<String>, Option<String>)];
+
+/// Steps 2, 3 and 5 of [`assign_parked_names`]: which folders survive the
+/// legacy-name dedupe, the legacy names they reserve, and how many unclaimed
+/// changed folders want each stripped name.
+struct NameContest<'a> {
+    alive: Vec<bool>,
+    reserved: HashSet<&'a str>,
+    wanted: HashMap<&'a str, usize>,
+}
+
+fn name_contest<'a>(names: &'a ParkedNames, winners: &HashSet<usize>) -> NameContest<'a> {
     let mut seen: HashSet<&str> = HashSet::new();
     for (index, (legacy, _)) in names.iter().enumerate() {
         if let (true, Some(legacy)) = (winners.contains(&index), legacy.as_deref()) {
@@ -974,29 +1218,43 @@ fn assign_parked_names(
         .filter(|(_, alive)| **alive)
         .filter_map(|((legacy, _), _)| legacy.as_deref())
         .collect();
+    let wanted = wanted_counts(names, &alive, winners);
+    NameContest {
+        alive,
+        reserved,
+        wanted,
+    }
+}
+
+fn wanted_counts<'a>(
+    names: &'a ParkedNames,
+    alive: &[bool],
+    winners: &HashSet<usize>,
+) -> HashMap<&'a str, usize> {
     let mut wanted: HashMap<&str, usize> = HashMap::new();
-    for (index, ((legacy, preferred), alive)) in names.iter().zip(&alive).enumerate() {
+    for (index, ((legacy, preferred), alive)) in names.iter().zip(alive).enumerate() {
         if let (true, Some(legacy), Some(preferred)) = (*alive, legacy, preferred.as_deref()) {
             if preferred != legacy && !winners.contains(&index) {
                 *wanted.entry(preferred).or_default() += 1;
             }
         }
     }
+    wanted
+}
 
-    let mut out: Vec<Option<String>> = vec![None; names.len()];
-    for (name, index) in &held {
-        if let Some(slot) = out.get_mut(*index) {
-            *slot = Some(name.clone());
-        }
-    }
-    let mut picked: HashSet<String> = held.keys().cloned().collect();
-    let open: Vec<bool> = alive
-        .iter()
-        .enumerate()
-        .map(|(index, alive)| *alive && !winners.contains(&index))
-        .collect();
+/// Step 4 of [`assign_parked_names`]: open folders whose name does not change
+/// keep it unless a linked site holds it or another folder claims it.
+fn keep_unchanged_names(
+    out: &mut [Option<String>],
+    names: &ParkedNames,
+    candidates: &[ParkedCandidate<'_>],
+    open: &[bool],
+    held: &HashMap<String, usize>,
+    taken: &TakenNames<'_>,
+    picked: &mut HashSet<String>,
+) {
     for (((slot, (legacy, preferred)), candidate), open) in
-        out.iter_mut().zip(&names).zip(candidates).zip(&open)
+        out.iter_mut().zip(names).zip(candidates).zip(open)
     {
         let (true, Some(legacy)) = (*open, legacy.as_deref()) else {
             continue;
@@ -1016,8 +1274,21 @@ fn assign_parked_names(
         picked.insert(legacy.to_owned());
         *slot = Some(legacy.to_owned());
     }
+}
+
+/// Step 6 of [`assign_parked_names`]: open folders whose name changes take
+/// their uncontested, unheld stripped name, else their free legacy name.
+fn pick_changed_names(
+    out: &mut [Option<String>],
+    names: &ParkedNames,
+    candidates: &[ParkedCandidate<'_>],
+    open: &[bool],
+    contest: &NameContest<'_>,
+    taken: &TakenNames<'_>,
+    picked: &mut HashSet<String>,
+) {
     for (((slot, (legacy, preferred)), candidate), open) in
-        out.iter_mut().zip(&names).zip(candidates).zip(&open)
+        out.iter_mut().zip(names).zip(candidates).zip(open)
     {
         let (true, Some(legacy)) = (*open, legacy.as_deref()) else {
             continue;
@@ -1026,9 +1297,9 @@ fn assign_parked_names(
             continue;
         }
         let pick = preferred.as_deref().filter(|p| {
-            wanted.get(p).copied() == Some(1)
+            contest.wanted.get(p).copied() == Some(1)
                 && !taken.blocks(p, candidate.doc_root)
-                && !reserved.contains(p)
+                && !contest.reserved.contains(p)
                 && !picked.contains(*p)
         });
         let fallback = Some(legacy).filter(|l| !taken.linked.contains(l) && !picked.contains(*l));
@@ -1037,7 +1308,6 @@ fn assign_parked_names(
             *slot = Some(name.to_owned());
         }
     }
-    out
 }
 
 /// The claimed names that hold, mapped to the index of the candidate holding
@@ -1232,13 +1502,25 @@ pub(crate) fn reconcile_parked_added(
     cfg.added != before
 }
 
+/// Publish the runtime mirrors of name-keyed config (first-seen times,
+/// favourites and the Insights recording set) after a config change that may
+/// have rekeyed parked sites.
+pub(crate) async fn publish_name_mirrors(state: &DaemonState, cfg: &yerd_config::Config) {
+    *state.site_added.write().await = cfg.added.clone();
+    *state.favourite_sites.write().await = cfg.favourites.sites.clone();
+    state
+        .insights
+        .tap
+        .set_enabled_sites(cfg.insights.sites.iter().cloned());
+}
+
 /// Rekey every name-keyed setting from each rename's legacy name to its new
 /// one, never overwriting an entry already under the new name. Covers
-/// favourites, group membership, tunnel hostnames and passwords (including the
-/// older `<name>.<tld>` key form), per-site service instances, and the apex
-/// held in the site's parked domain delta (`suppressed` and `primary`; `added`
-/// domains are left so those hosts keep routing). Returns whether anything
-/// changed, so a second run is a no-op.
+/// favourites, Insights recording, group membership, tunnel hostnames and
+/// passwords (including the older `<name>.<tld>` key form), per-site service
+/// instances, and the apex held in the site's parked domain delta
+/// (`suppressed` and `primary`; `added` domains are left so those hosts keep
+/// routing). Returns whether anything changed, so a second run is a no-op.
 pub(crate) fn rekey_parked_names(cfg: &mut yerd_config::Config, renames: &[ParkedRename]) -> bool {
     let mut changed = false;
     for rename in renames {
@@ -1258,6 +1540,10 @@ fn rekey_parked_name(cfg: &mut yerd_config::Config, rename: &ParkedRename) -> bo
     let mut changed = rekey_parked_domains(cfg, rename);
     if cfg.favourites.sites.remove(&rename.legacy) {
         cfg.favourites.sites.insert(rename.new.clone());
+        changed = true;
+    }
+    if cfg.insights.sites.remove(&rename.legacy) {
+        cfg.insights.sites.insert(rename.new.clone());
         changed = true;
     }
     changed |= move_key(
@@ -1409,7 +1695,8 @@ pub(crate) async fn sync_renamed_site_urls(state: &DaemonState, renamed: &[Renam
         };
         let wordpress = crate::wordpress_url_sync::sync_site_url(&site, state).await;
         let codeigniter = crate::codeigniter_url_sync::sync_base_url(&site, state).await;
-        if [wordpress, codeigniter].contains(&crate::public_url::UrlSyncOutcome::Failed) {
+        let app = crate::laravel_app::sync_app_url(&site, state).await;
+        if [wordpress, codeigniter, app].contains(&crate::public_url::UrlSyncOutcome::Failed) {
             continue;
         }
         mark_url_synced(state, renamed_site).await;
@@ -1458,21 +1745,7 @@ fn build_parked_site(
     let key = doc_root.to_string_lossy().into_owned();
     let ov = cfg.overrides.get(&key);
     if let Some(ov) = ov {
-        if let Some(php) = ov.php {
-            site.set_php(php);
-        }
-        if let Some(secure) = ov.secure {
-            site.set_secure(secure);
-        }
-        if let Some(wp_auto_login) = ov.wp_auto_login {
-            site.set_wp_auto_login(wp_auto_login);
-        }
-        if ov.wp_auto_login_user.is_some() {
-            site.set_wp_auto_login_user(ov.wp_auto_login_user.clone());
-        }
-        if ov.front_controller.is_some() {
-            site.set_front_controller(ov.front_controller);
-        }
+        apply_parked_override(&mut site, ov);
     }
 
     if let Some(rel) = ov.and_then(|o| o.web_root.as_deref()) {
@@ -1486,6 +1759,25 @@ fn build_parked_site(
     }
 
     Some(site)
+}
+
+fn apply_parked_override(site: &mut Site, ov: &yerd_config::SiteOverride) {
+    if let Some(php) = ov.php {
+        site.set_php(php);
+        site.set_php_pinned(true);
+    }
+    if let Some(secure) = ov.secure {
+        site.set_secure(secure);
+    }
+    if let Some(wp_auto_login) = ov.wp_auto_login {
+        site.set_wp_auto_login(wp_auto_login);
+    }
+    if ov.wp_auto_login_user.is_some() {
+        site.set_wp_auto_login_user(ov.wp_auto_login_user.clone());
+    }
+    if ov.front_controller.is_some() {
+        site.set_front_controller(ov.front_controller);
+    }
 }
 
 /// A per-process id clients use to detect that a restart actually completed.
@@ -1581,6 +1873,86 @@ mod tests {
             cache: tmp.join("ca"),
             runtime: tmp.join("r"),
         }
+    }
+
+    #[test]
+    fn seed_language_only_fills_an_unset_language() {
+        use yerd_core::Language;
+        for (existing, locale, existing_install, expected, changed) in [
+            (None, Some("fr_FR.UTF-8"), false, Some(Language::Fr), true),
+            (None, Some("es_419"), false, Some(Language::Es), true),
+            (None, Some("nl_NL.UTF-8"), false, Some(Language::Nl), true),
+            (None, Some("de_DE"), false, Some(Language::De), true),
+            (None, Some("zh_CN.UTF-8"), false, Some(Language::Zh), true),
+            (None, Some("zh-Hans-TW"), false, Some(Language::Zh), true),
+            (None, Some("zh_TW.UTF-8"), false, None, false),
+            (None, Some("zh-Hant-HK"), false, None, false),
+            (
+                Some(Language::Zh),
+                Some("zh-Hant"),
+                false,
+                Some(Language::Zh),
+                false,
+            ),
+            (None, Some("pt_BR"), false, None, false),
+            (None, Some("en_US.UTF-8"), false, Some(Language::En), true),
+            (None, None, false, None, false),
+            (None, Some("C"), false, None, false),
+            (None, Some("C.UTF-8"), false, None, false),
+            (None, Some("POSIX"), false, None, false),
+            (
+                Some(Language::Es),
+                Some("fr_FR"),
+                false,
+                Some(Language::Es),
+                false,
+            ),
+            (
+                Some(Language::En),
+                Some("fr_FR"),
+                false,
+                Some(Language::En),
+                false,
+            ),
+            (Some(Language::Fr), None, false, Some(Language::Fr), false),
+            (None, Some("fr_FR.UTF-8"), true, Some(Language::En), true),
+            (None, None, true, Some(Language::En), true),
+            (
+                Some(Language::Fr),
+                Some("de_DE"),
+                true,
+                Some(Language::Fr),
+                false,
+            ),
+        ] {
+            let mut cfg = yerd_config::Config::default();
+            cfg.language = existing;
+            assert_eq!(
+                seed_language(&mut cfg, locale, existing_install),
+                changed,
+                "{existing:?} {locale:?} {existing_install}"
+            );
+            assert_eq!(
+                cfg.language, expected,
+                "{existing:?} {locale:?} {existing_install}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn os_locale_is_only_read_for_an_unset_language() {
+        use yerd_platform::FakeLocaleSource;
+        let src = || -> Option<Arc<dyn yerd_platform::LocaleSource + Send + Sync>> {
+            Some(Arc::new(FakeLocaleSource::with("fr_FR")))
+        };
+        let mut cfg = yerd_config::Config::default();
+        assert_eq!(
+            os_locale_for_seed(&cfg, src()).await.as_deref(),
+            Some("fr_FR")
+        );
+        assert_eq!(os_locale_for_seed(&cfg, None).await, None);
+        cfg.language = Some(yerd_core::Language::Es);
+        assert_eq!(os_locale_for_seed(&cfg, src()).await, None);
     }
 
     #[test]
@@ -1917,13 +2289,30 @@ mod tests {
         std::fs::create_dir_all(parked_root.join("blog")).unwrap();
         std::fs::write(parked_root.join("blog").join("wp-config.php"), b"<?php").unwrap();
         std::fs::create_dir_all(parked_root.join("plain")).unwrap();
+        std::fs::create_dir_all(parked_root.join("rusty")).unwrap();
+        std::fs::write(
+            parked_root.join("rusty").join("Cargo.toml"),
+            b"[dependencies]\nlaravel-rust = \"0.1\"\n",
+        )
+        .unwrap();
+        std::fs::write(parked_root.join("rusty").join("wp-config.php"), b"<?php").unwrap();
+        std::fs::create_dir_all(parked_root.join("shop")).unwrap();
+        std::fs::write(
+            parked_root.join("shop").join("go.mod"),
+            b"module app\n\ngo 1.27\n\nrequire go.laravel.com v0.1.1\n",
+        )
+        .unwrap();
+        std::fs::write(parked_root.join("shop").join("wp-config.php"), b"<?php").unwrap();
         let mut cfg = yerd_config::Config::default();
         cfg.parked
             .paths
             .insert(parked_root.to_string_lossy().into_owned());
         let dirs = make_dirs(tmp.path());
-        let (_router, _wordpress_sites, _laravel_sites, framework_sites, _watch_roots) =
+        let (_router, wordpress_sites, _laravel_sites, framework_sites, _watch_roots) =
             build_routing(&cfg, &dirs, &DetectCache::new()).unwrap();
+        assert_eq!(wordpress_sites.get("rusty"), Some(&false));
+        assert_eq!(wordpress_sites.get("shop"), Some(&false));
+        assert_eq!(wordpress_sites.get("blog"), Some(&true));
         assert_eq!(
             framework_sites.get("cms"),
             Some(&yerd_core::SiteFramework::Statamic)
@@ -1933,6 +2322,14 @@ mod tests {
             Some(&yerd_core::SiteFramework::Wordpress)
         );
         assert_eq!(framework_sites.get("plain"), None);
+        assert_eq!(
+            framework_sites.get("rusty"),
+            Some(&yerd_core::SiteFramework::LaravelRust)
+        );
+        assert_eq!(
+            framework_sites.get("shop"),
+            Some(&yerd_core::SiteFramework::LaravelGo)
+        );
     }
 
     #[test]
@@ -2201,6 +2598,7 @@ mod tests {
     fn rekey_fixture() -> yerd_config::Config {
         let mut cfg = yerd_config::Config::default();
         cfg.favourites.sites.insert("laravel-com".to_owned());
+        cfg.insights.sites.insert("laravel-com".to_owned());
         cfg.groups.order.push("Work".to_owned());
         cfg.groups
             .members
@@ -2240,6 +2638,8 @@ mod tests {
 
         assert!(cfg.favourites.sites.contains("laravel"));
         assert!(!cfg.favourites.sites.contains("laravel-com"));
+        assert!(cfg.insights.sites.contains("laravel"));
+        assert!(!cfg.insights.sites.contains("laravel-com"));
         assert_eq!(
             cfg.groups.members.get("laravel").map(String::as_str),
             Some("Work")

@@ -33,7 +33,7 @@ pub fn run(yes: bool) -> ExitCode {
 /// Unix-shaped; mirror `elevate`/`path` and decline here.
 #[cfg(not(unix))]
 pub fn run(_yes: bool) -> ExitCode {
-    eprintln!("yerd: `yerd uninstall` (full) is only supported on Unix (macOS/Linux)");
+    eprintln!("yerd: {}", crate::t!("cli-system-uninstall-unix-only"));
     ExitCode::from(78)
 }
 
@@ -61,18 +61,27 @@ mod unix_impl {
     /// manual steps to revert) the system changes made by `yerd elevate`.
     struct CapturedFacts {
         tld: Option<String>,
+        /// Where Yerd's DNS responder listens, from the saved `dns_port`
+        /// (the default port when the config can't be read).
+        dns_addr: std::net::SocketAddr,
         ca_fp: Option<CaFingerprint>,
     }
 
     impl CapturedFacts {
         fn capture(dirs: &PlatformDirs) -> Self {
-            let tld = yerd_config::Config::load(&dirs.config.join("yerd.toml"))
-                .ok()
-                .map(|c| c.tld.as_str().to_owned());
+            let config = yerd_config::Config::load(&dirs.config.join("yerd.toml")).ok();
+            let tld = config.as_ref().map(|c| c.tld.as_str().to_owned());
+            let dns_port = config
+                .as_ref()
+                .map_or(yerd_config::DEFAULT_DNS_PORT, |c| c.dns_port);
             let ca_fp = std::fs::read_to_string(dirs.data.join("ca.cert.pem"))
                 .ok()
                 .and_then(|pem| CaFingerprint::from_pem(&pem));
-            Self { tld, ca_fp }
+            Self {
+                tld,
+                dns_addr: std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, dns_port)),
+                ca_fp,
+            }
         }
     }
 
@@ -100,7 +109,7 @@ mod unix_impl {
         }
 
         if !yes && !confirm() {
-            println!("yerd: aborted — nothing was changed.");
+            println!("yerd: {}", crate::t!("cli-system-uninstall-aborted"));
             return ExitCode::from(1);
         }
 
@@ -113,18 +122,14 @@ mod unix_impl {
         if root {
             if let Err(e) = remove_daemon_job() {
                 eprintln!(
-                    "yerd: could not remove the headless daemon job: {e}. Nothing else was \
-                     removed; fix that and re-run `yerd uninstall`"
+                    "yerd: {}",
+                    crate::t!("cli-system-uninstall-daemon-job-failed", error = e)
                 );
                 return ExitCode::from(1);
             }
             revert_system_changes(&facts, &mut residue);
         } else {
-            residue.push(
-                "system changes from `yerd elevate` (CA trust, DNS resolver, ports) — \
-                 see the manual steps printed above"
-                    .to_owned(),
-            );
+            residue.push(crate::t!("cli-system-uninstall-residue-system-changes"));
         }
 
         let unit_fragment = stop_daemon_service(&actor, root, &mut residue);
@@ -132,14 +137,26 @@ mod unix_impl {
 
         let touched = path_cmd::remove_block_for_user(&actor.home, &shell_basename(&actor.shell));
         for f in &touched {
-            println!("  removed PATH entry from {}", f.display());
+            println!(
+                "  {}",
+                crate::t!(
+                    "cli-system-uninstall-removed-path-entry",
+                    path = f.display().to_string()
+                )
+            );
         }
 
         remove_service_unit(&actor, root, unit_fragment.as_deref(), &mut residue);
 
         for dir in dirs_to_delete(&dirs, actor.uid) {
             match std::fs::remove_dir_all(&dir) {
-                Ok(()) => println!("  removed {}", dir.display()),
+                Ok(()) => println!(
+                    "  {}",
+                    crate::t!(
+                        "cli-system-uninstall-removed",
+                        path = dir.display().to_string()
+                    )
+                ),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => residue.push(format!("{} ({e})", dir.display())),
             }
@@ -173,14 +190,15 @@ mod unix_impl {
         }
 
         if sudo.is_some() {
-            return Err(format!(
-                "cannot resolve the invoking user (uid {uid}) — no passwd entry"
+            return Err(crate::t!(
+                "cli-system-uninstall-no-passwd-entry",
+                uid = uid.to_string()
             ));
         }
         let home = std::env::var_os("HOME")
             .filter(|h| !h.is_empty())
             .map(PathBuf::from)
-            .ok_or_else(|| "cannot resolve your home directory ($HOME is unset)".to_owned())?;
+            .ok_or_else(|| crate::t!("cli-system-uninstall-no-home"))?;
         let name = std::env::var("USER").unwrap_or_default();
         let shell =
             std::env::var_os("SHELL").map_or_else(|| PathBuf::from("/bin/sh"), PathBuf::from);
@@ -199,8 +217,9 @@ mod unix_impl {
         let helper = match elevate::sibling_binaries() {
             Ok((helper, _yerdd)) => helper,
             Err(e) => {
-                residue.push(format!(
-                    "could not locate yerd-helper to revert system changes: {e}"
+                residue.push(crate::t!(
+                    "cli-system-uninstall-no-helper",
+                    error = e.to_string()
                 ));
                 return;
             }
@@ -210,21 +229,34 @@ mod unix_impl {
             Some(fp) => run_helper(
                 &helper,
                 &HelperInvocation::UninstallCa { fp },
-                "remove the CA from the system trust store",
+                &crate::t!("cli-system-uninstall-step-remove-ca"),
                 residue,
             ),
-            None => residue.push(format!(
-                "a yerd CA may remain in the system trust store (its cert was \
-                 not on disk to identify it) — remove it manually: {}",
-                manual_ca_removal_hint()
+            None => residue.push(crate::t!(
+                "cli-system-uninstall-residue-ca-unknown",
+                hint = manual_ca_removal_hint()
             )),
         }
 
-        if let Some(tld) = &facts.tld {
+        let found = {
+            use yerd_platform::ResolverInstaller as _;
+            yerd_platform::ActiveResolverInstaller::new().yerd_resolvers(facts.dns_addr)
+        };
+        let found = match found {
+            Ok(found) => found.into_iter().map(|r| r.tld).collect(),
+            Err(e) => {
+                residue.push(crate::t!(
+                    "cli-system-uninstall-resolver-scan-failed",
+                    error = e.to_string()
+                ));
+                Vec::new()
+            }
+        };
+        for tld in resolver_tlds(facts.tld.as_deref(), found) {
             run_helper(
                 &helper,
                 &HelperInvocation::UninstallResolver { tld: tld.clone() },
-                "remove the DNS resolver entry",
+                &crate::t!("cli-system-uninstall-step-remove-resolver", tld = tld),
                 residue,
             );
         }
@@ -233,7 +265,7 @@ mod unix_impl {
         run_helper(
             &helper,
             &HelperInvocation::UninstallPortRedirect,
-            "remove the port forwarder",
+            &crate::t!("cli-system-uninstall-step-remove-forwarder"),
             residue,
         );
 
@@ -241,9 +273,24 @@ mod unix_impl {
         run_helper(
             &helper,
             &HelperInvocation::UninstallLanPortRedirect,
-            "remove the LAN port forwarder",
+            &crate::t!("cli-system-uninstall-step-remove-lan-forwarder"),
             residue,
         );
+    }
+
+    /// Pure: the TLDs whose resolvers the uninstall removes: the configured
+    /// one first, then every other Yerd-owned resolver found on disk, each
+    /// once.
+    fn resolver_tlds(configured: Option<&str>, found: Vec<String>) -> Vec<String> {
+        let mut out: Vec<String> = configured.map(str::to_owned).into_iter().collect();
+        let mut rest = found;
+        rest.sort();
+        rest.dedup();
+        out.extend(
+            rest.into_iter()
+                .filter(|tld| Some(tld.as_str()) != configured),
+        );
+        out
     }
 
     /// Remove a headless install's system launchd daemon (macOS, root). Runs
@@ -258,23 +305,29 @@ mod unix_impl {
                 return Ok(());
             }
             let (helper, _yerdd) = elevate::sibling_binaries().map_err(|e| e.to_string())?;
-            print!("==> remove the headless daemon job … ");
+            print!(
+                "==> {} … ",
+                crate::t!("cli-system-uninstall-step-remove-daemon-job")
+            );
             let _ = std::io::Write::flush(&mut std::io::stdout());
             match elevate::spawn_helper(&helper, &HelperInvocation::UninstallDaemonJob) {
                 Ok(Some(0)) => {
-                    println!("ok");
+                    println!("{}", crate::t!("cli-system-step-ok"));
                     Ok(())
                 }
                 Ok(Some(code)) => {
-                    println!("failed");
-                    Err(format!("yerd-helper exited {code}"))
+                    println!("{}", crate::t!("cli-system-step-failed"));
+                    Err(crate::t!(
+                        "cli-system-helper-exited",
+                        code = code.to_string()
+                    ))
                 }
                 Ok(None) => {
-                    println!("failed");
-                    Err("yerd-helper was killed by a signal".to_owned())
+                    println!("{}", crate::t!("cli-system-step-failed"));
+                    Err(crate::t!("cli-system-helper-killed"))
                 }
                 Err(e) => {
-                    println!("failed");
+                    println!("{}", crate::t!("cli-system-step-failed"));
                     Err(e.to_string())
                 }
             }
@@ -313,9 +366,9 @@ mod unix_impl {
     }
 
     fn system_job_refusal_message(yerd: &Path) -> String {
-        format!(
-            "the daemon is registered as a system launchd job; run `sudo {} uninstall`",
-            yerd.display()
+        crate::t!(
+            "cli-system-uninstall-system-job-refusal",
+            yerd = yerd.display().to_string()
         )
     }
 
@@ -324,9 +377,8 @@ mod unix_impl {
     fn print_linger_note(actor: &Actor) {
         #[cfg(target_os = "linux")]
         println!(
-            "  note: linger was left enabled for {0}; turn it off with \
-             `sudo loginctl disable-linger {0}` if nothing else needs it",
-            actor.name
+            "  {}",
+            crate::t!("cli-system-uninstall-linger-note", user = &actor.name)
         );
         #[cfg(not(target_os = "linux"))]
         let _ = actor;
@@ -337,18 +389,27 @@ mod unix_impl {
         print!("==> {what} … ");
         let _ = std::io::Write::flush(&mut std::io::stdout());
         match elevate::spawn_helper(helper, inv) {
-            Ok(Some(0)) => println!("ok"),
-            Ok(Some(78)) => println!("skipped (not configured)"),
+            Ok(Some(0)) => println!("{}", crate::t!("cli-system-step-ok")),
+            Ok(Some(78)) => println!("{}", crate::t!("cli-system-step-skipped")),
             Ok(Some(code)) => {
-                println!("failed (exit {code})");
-                residue.push(format!("{what} (yerd-helper exit {code})"));
+                println!(
+                    "{}",
+                    crate::t!("cli-system-step-failed-exit", code = code.to_string())
+                );
+                residue.push(format!(
+                    "{what} ({})",
+                    crate::t!("cli-system-helper-exit-short", code = code.to_string())
+                ));
             }
             Ok(None) => {
-                println!("failed (terminated by signal)");
-                residue.push(format!("{what} (yerd-helper was killed)"));
+                println!("{}", crate::t!("cli-system-step-failed-signal"));
+                residue.push(format!(
+                    "{what} ({})",
+                    crate::t!("cli-system-helper-killed-short")
+                ));
             }
             Err(e) => {
-                println!("failed");
+                println!("{}", crate::t!("cli-system-step-failed"));
                 residue.push(format!("{what} ({e})"));
             }
         }
@@ -379,8 +440,9 @@ mod unix_impl {
             let confirmed_absent = show.as_ref().is_ok_and(|out| out.trim().is_empty());
             if let Err(e) = user_systemctl(actor, root, &["disable", "--now", "yerd"]) {
                 if !confirmed_absent {
-                    residue.push(format!(
-                        "stopping and disabling the yerd user service ({e})"
+                    residue.push(crate::t!(
+                        "cli-system-uninstall-residue-user-service",
+                        error = e
                     ));
                 }
             }
@@ -510,7 +572,13 @@ mod unix_impl {
                 continue;
             }
             match remove_user_file(actor, root, &unit) {
-                Ok(()) => println!("  removed {}", unit.display()),
+                Ok(()) => println!(
+                    "  {}",
+                    crate::t!(
+                        "cli-system-uninstall-removed",
+                        path = unit.display().to_string()
+                    )
+                ),
                 Err(e) => residue.push(format!("{} ({e})", unit.display())),
             }
         }
@@ -586,65 +654,93 @@ mod unix_impl {
     /// `apt purge`; anything else is deleted. `yerd` (this running binary) is
     /// removed last - unlinking a running executable is safe on Unix.
     fn remove_binaries(actor: &Actor, residue: &mut Vec<String>) {
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(Path::to_path_buf));
         let headless_dir = yerd_platform::install_mode::current_exe_dir().filter(|d| {
             d.join(yerd_platform::pure::install_receipt::RECEIPT_FILE)
                 .is_file()
         });
-        if let Some(d) = exe_dir {
-            dirs.push(d);
-        }
-        if let Some(d) = &headless_dir {
-            dirs.push(d.clone());
-        }
-        dirs.push(actor.home.join(".local").join("bin"));
-        dirs.push(PathBuf::from("/usr/local/bin"));
-        dirs.push(PathBuf::from("/usr/bin"));
-        let dirs = dedup(dirs);
+        let dirs = candidate_bin_dirs(actor, headless_dir.as_deref());
 
         let mut packaged = false;
         for name in INSTALLED_FILES {
             for dir in &dirs {
-                let path = dir.join(name);
-                let Ok(md) = std::fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if md.file_type().is_symlink() {
-                    if std::fs::remove_file(&path).is_ok() {
-                        println!("  removed symlink {}", path.display());
-                    }
-                    continue;
-                }
-                if is_system_install_dir(dir) {
+                if remove_installed_file(dir, &dir.join(name), residue) {
                     packaged = true;
-                    continue;
-                }
-                match std::fs::remove_file(&path) {
-                    Ok(()) => println!("  removed {}", path.display()),
-                    Err(e) => residue.push(format!("{} ({e})", path.display())),
                 }
             }
         }
         if let Some(dir) = headless_dir {
             remove_headless_extras(&dir, residue);
             if std::fs::remove_dir(&dir).is_ok() {
-                println!("  removed {}", dir.display());
+                println!(
+                    "  {}",
+                    crate::t!(
+                        "cli-system-uninstall-removed",
+                        path = dir.display().to_string()
+                    )
+                );
             }
         }
         if packaged {
             #[cfg(target_os = "linux")]
-            residue.push(
-                "system-installed binaries (a .deb install) — remove with: sudo apt purge yerd"
-                    .to_owned(),
-            );
+            residue.push(crate::t!("cli-system-uninstall-residue-deb"));
             #[cfg(not(target_os = "linux"))]
-            residue.push(
-                "binaries in a system path — remove them with your package manager".to_owned(),
-            );
+            residue.push(crate::t!("cli-system-uninstall-residue-system-binaries"));
         }
+    }
+
+    /// The dirs the yerd binaries may live in, deduplicated: the running exe's
+    /// dir, a receipt-marked headless install dir, `~/.local/bin`, and the
+    /// system dirs.
+    fn candidate_bin_dirs(actor: &Actor, headless_dir: Option<&Path>) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        if let Some(d) = exe_dir {
+            dirs.push(d);
+        }
+        if let Some(d) = headless_dir {
+            dirs.push(d.to_path_buf());
+        }
+        dirs.push(actor.home.join(".local").join("bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from("/usr/bin"));
+        dedup(dirs)
+    }
+
+    /// Remove the installed file at `path` in candidate `dir`: a symlink is
+    /// unlinked, any other file deleted. Returns `true` for a real file in a
+    /// package-managed system dir, which is left in place.
+    fn remove_installed_file(dir: &Path, path: &Path, residue: &mut Vec<String>) -> bool {
+        let Ok(md) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if md.file_type().is_symlink() {
+            if std::fs::remove_file(path).is_ok() {
+                println!(
+                    "  {}",
+                    crate::t!(
+                        "cli-system-uninstall-removed-symlink",
+                        path = path.display().to_string()
+                    )
+                );
+            }
+            return false;
+        }
+        if is_system_install_dir(dir) {
+            return true;
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => println!(
+                "  {}",
+                crate::t!(
+                    "cli-system-uninstall-removed",
+                    path = path.display().to_string()
+                )
+            ),
+            Err(e) => residue.push(format!("{} ({e})", path.display())),
+        }
+        false
     }
 
     /// Remove the `yerd-` prefixed regular files a newer headless release added
@@ -663,7 +759,13 @@ mod unix_impl {
         for name in headless_extras(&names) {
             let path = dir.join(&name);
             match std::fs::remove_file(&path) {
-                Ok(()) => println!("  removed {}", path.display()),
+                Ok(()) => println!(
+                    "  {}",
+                    crate::t!(
+                        "cli-system-uninstall-removed",
+                        path = path.display().to_string()
+                    )
+                ),
                 Err(e) => residue.push(format!("{} ({e})", path.display())),
             }
         }
@@ -749,79 +851,101 @@ mod unix_impl {
         use std::io::{IsTerminal, Write};
         if !std::io::stdin().is_terminal() {
             eprintln!(
-                "yerd: refusing to uninstall without confirmation — \
-                 re-run with --yes to proceed non-interactively."
+                "yerd: {}",
+                crate::t!("cli-system-uninstall-needs-confirmation")
             );
             return false;
         }
-        print!("\nProceed with uninstalling yerd? Type 'yes' to confirm: ");
+        print!("\n{} ", crate::t!("cli-system-uninstall-confirm-prompt"));
         let _ = std::io::stdout().flush();
         let mut line = String::new();
         if std::io::stdin().read_line(&mut line).is_err() {
             return false;
         }
-        matches!(line.trim(), "y" | "Y" | "yes" | "Yes" | "YES")
+        crate::i18n::is_affirmative(crate::i18n::lang(), &line)
     }
 
     fn print_header(actor: &Actor, dirs: &PlatformDirs, root: bool) {
         println!(
-            "This will uninstall yerd for user '{}'. It removes:",
-            actor.name
+            "{}",
+            crate::t!("cli-system-uninstall-header", user = &actor.name)
         );
-        println!("  • config:  {}", dirs.config.display());
         println!(
-            "  • data:    {}  (certs, installed PHP versions, tools, downloads)",
-            dirs.data.display()
+            "  • {}",
+            crate::t!(
+                "cli-system-uninstall-item-config",
+                path = dirs.config.display().to_string()
+            )
         );
-        println!("  • cache:   {}", dirs.cache.display());
-        println!("  • the yerd PATH entry from your shell startup files");
         println!(
-            "  • the yerd daemon service and the yerd / yerdd / yerd-helper / yerd-forward binaries"
+            "  • {}",
+            crate::t!(
+                "cli-system-uninstall-item-data",
+                path = dirs.data.display().to_string()
+            )
         );
+        println!(
+            "  • {}",
+            crate::t!(
+                "cli-system-uninstall-item-cache",
+                path = dirs.cache.display().to_string()
+            )
+        );
+        println!("  • {}", crate::t!("cli-system-uninstall-item-path-entry"));
+        println!("  • {}", crate::t!("cli-system-uninstall-item-service"));
         if root {
-            println!("  • system changes from `yerd elevate` (CA trust, DNS resolver, ports)");
+            println!("  • {}", crate::t!("cli-system-uninstall-item-system"));
         }
     }
 
     /// Per-OS one-liner for manually removing yerd's CA from the system trust
     /// store. Shared by the not-root warning and the root-path residue note.
-    fn manual_ca_removal_hint() -> &'static str {
+    fn manual_ca_removal_hint() -> String {
         #[cfg(target_os = "macos")]
         {
-            "open Keychain Access → System and delete the 'Yerd Local CA' certificate"
+            crate::t!("cli-system-uninstall-ca-hint-macos")
         }
         #[cfg(not(target_os = "macos"))]
         {
-            "remove yerd's CA from your trust anchors, then `sudo update-ca-certificates \
-             --fresh` (or `update-ca-trust`)"
+            crate::t!("cli-system-uninstall-ca-hint-linux")
         }
     }
 
     fn print_unelevate_warning(facts: &CapturedFacts) {
         let tld = facts.tld.as_deref().unwrap_or("<your-tld>");
         eprintln!();
-        eprintln!("WARNING: not running as root (sudo).");
-        eprintln!("  The system-level changes from `yerd elevate` need root to revert, and they");
-        eprintln!("  CANNOT be reverted after yerd is uninstalled (the binary will be gone).");
+        eprintln!("{}", crate::t!("cli-system-uninstall-warning-not-root"));
+        for line in crate::t!("cli-system-uninstall-warning-body").lines() {
+            eprintln!("  {line}");
+        }
         eprintln!(
-            "  They will be left in place. Either abort and re-run as `sudo yerd uninstall`,"
+            "    • {}",
+            crate::t!(
+                "cli-system-uninstall-manual-ca",
+                hint = manual_ca_removal_hint()
+            )
         );
-        eprintln!("  or remove them manually afterwards:");
-        eprintln!("    • CA trust: {}", manual_ca_removal_hint());
         if let Some(fp) = facts.ca_fp {
             eprintln!(
-                "                (yerd CA SHA-256 fingerprint: {})",
-                fp.to_hex()
+                "                ({})",
+                crate::t!(
+                    "cli-system-uninstall-ca-fingerprint",
+                    fingerprint = fp.to_hex()
+                )
             );
         }
         #[cfg(target_os = "macos")]
         {
             eprintln!("    • resolver: sudo rm /etc/resolver/{tld}");
             for label in [
-                yerd_platform::pure::launchd_ports::PORTS_HTTP_LABEL,
-                yerd_platform::pure::launchd_ports::PORTS_HTTPS_LABEL,
-                yerd_platform::pure::launchd_ports::LAN_PORTS_HTTP_LABEL,
-                yerd_platform::pure::launchd_ports::LAN_PORTS_HTTPS_LABEL,
+                yerd_platform::pure::launchd_ports::FORWARD_HTTP_LABEL,
+                yerd_platform::pure::launchd_ports::FORWARD_HTTPS_LABEL,
+                yerd_platform::pure::launchd_ports::LAN_FORWARD_HTTP_LABEL,
+                yerd_platform::pure::launchd_ports::LAN_FORWARD_HTTPS_LABEL,
+                yerd_platform::pure::launchd_ports::LEGACY_PORTS_HTTP_LABEL,
+                yerd_platform::pure::launchd_ports::LEGACY_PORTS_HTTPS_LABEL,
+                yerd_platform::pure::launchd_ports::LEGACY_LAN_PORTS_HTTP_LABEL,
+                yerd_platform::pure::launchd_ports::LEGACY_LAN_PORTS_HTTPS_LABEL,
             ] {
                 eprintln!(
                     "    • ports:    sudo launchctl bootout system/{label} 2>/dev/null; \
@@ -842,7 +966,8 @@ mod unix_impl {
                  sudo systemctl restart systemd-resolved"
             );
             eprintln!(
-                "    • ports:    the setcap grant is dropped automatically when yerdd is deleted"
+                "    • {}",
+                crate::t!("cli-system-uninstall-manual-ports-linux")
             );
         }
     }
@@ -850,20 +975,39 @@ mod unix_impl {
     fn print_summary(residue: &[String]) {
         println!();
         if residue.is_empty() {
-            println!("yerd has been uninstalled.");
+            println!("{}", crate::t!("cli-system-uninstall-done"));
         } else {
-            println!("yerd has been uninstalled, with some leftovers to handle manually:");
+            println!("{}", crate::t!("cli-system-uninstall-done-with-leftovers"));
             for r in residue {
                 println!("  • {r}");
             }
         }
-        println!("Open a new terminal so the PATH change takes effect.");
+        println!("{}", crate::t!("cli-system-uninstall-open-new-terminal"));
     }
 
     #[cfg(test)]
     #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn resolver_tlds_table() {
+            let owned = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+            let cases: [(Option<&str>, Vec<String>, Vec<String>); 5] = [
+                (Some("test"), owned(&[]), owned(&["test"])),
+                (None, owned(&[]), owned(&[])),
+                (
+                    Some("yerd"),
+                    owned(&["test", "yerd", "test", "dev"]),
+                    owned(&["yerd", "dev", "test"]),
+                ),
+                (None, owned(&["yerd", "test"]), owned(&["test", "yerd"])),
+                (Some("test"), owned(&["test"]), owned(&["test"])),
+            ];
+            for (configured, found, expected) in cases {
+                assert_eq!(resolver_tlds(configured, found), expected, "{configured:?}");
+            }
+        }
 
         #[test]
         fn installed_files_include_the_receipt_and_end_with_yerd() {

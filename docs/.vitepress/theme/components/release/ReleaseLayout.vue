@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted } from 'vue'
-import { useData } from 'vitepress'
+import { computed, nextTick, onMounted, onUnmounted, watch } from 'vue'
+import { useData, useRoute } from 'vitepress'
+import { useThemeStrings } from '../../i18n'
 import ClosingSection from '../home/ClosingSection.vue'
 import SectionHead from '../home/SectionHead.vue'
 import StatsBar from '../home/StatsBar.vue'
@@ -15,22 +16,45 @@ import type { Chapter } from './types'
 
 // A release-notes page, selected by `layout: ReleaseLayout`. Like the home
 // page, every string comes from the page's frontmatter so the next release is
-// a new content file rather than new components.
+// a new content file rather than new components. The few fixed labels (nav
+// chips, the FIX tag) come from the theme's locale strings.
 //
 // Scroll-in reveals are opt-in: `y-reveal-on` lands on <html> only after mount,
 // so the server-rendered page (and anyone without JavaScript) sees everything.
+// Moving between release pages keeps this layout mounted and swaps only the
+// content, so the new page's elements are observed again after each route change.
 const { frontmatter } = useData()
+const route = useRoute()
+const s = useThemeStrings()
 
 const chapters = computed<Chapter[]>(() => frontmatter.value.chapters ?? [])
 
 const navItems = computed(() => [
-  { id: 'contributors', label: 'Contributors' },
+  ...(frontmatter.value.contributors
+    ? [{ id: 'contributors', label: s.value.release.contributors }]
+    : []),
   ...chapters.value.map((c) => ({ id: c.id, label: c.label, number: c.number })),
-  { id: 'fixes', label: 'Fixes' },
-  { id: 'upgrade', label: 'Upgrade' },
+  { id: 'fixes', label: s.value.release.fixes },
+  { id: 'upgrade', label: s.value.release.upgrade },
 ])
 
 let observer: IntersectionObserver | null = null
+
+function observeReveals() {
+  document
+    .querySelectorAll('.y-release .y-reveal:not(.is-in)')
+    .forEach((el) => observer?.observe(el))
+}
+
+watch(
+  () => route.path,
+  async () => {
+    if (!observer) return
+    observer.disconnect()
+    await nextTick()
+    observeReveals()
+  },
+)
 
 onMounted(() => {
   if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
@@ -46,7 +70,7 @@ onMounted(() => {
     },
     { rootMargin: '0px 0px -8% 0px', threshold: 0.08 },
   )
-  document.querySelectorAll('.y-release .y-reveal').forEach((el) => observer?.observe(el))
+  observeReveals()
 })
 
 onUnmounted(() => {
@@ -63,7 +87,7 @@ onUnmounted(() => {
 
     <ReleaseNav :items="navItems" />
 
-    <ReleaseContributors v-bind="frontmatter.contributors" />
+    <ReleaseContributors v-if="frontmatter.contributors" v-bind="frontmatter.contributors" />
 
     <ReleaseChapter
       v-for="(chapter, i) in chapters"
@@ -88,7 +112,7 @@ onUnmounted(() => {
           class="y-fix y-reveal"
           :style="{ '--y-delay': `${(i % 3) * 50}ms` }"
         >
-          <span class="y-fix__tag">FIX</span>
+          <span class="y-fix__tag">{{ s.release.fixTag }}</span>
           <h4 class="y-fix__title">{{ fix.title }}</h4>
           <p class="y-fix__text">{{ fix.text }}</p>
           <ReleaseCredits :prs="fix.prs" :credit="fix.credit" />

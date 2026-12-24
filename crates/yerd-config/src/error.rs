@@ -135,6 +135,45 @@ pub enum ProjectError {
     },
 }
 
+/// Why another tool's settings file could not be read by the importer
+/// (`crate::import`). A failing file never aborts a preview; callers turn it
+/// into an `Unreadable` note.
+#[cfg(feature = "import")]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum ImportError {
+    /// The file is larger than the cap for its kind.
+    #[error("{file} is larger than {limit} bytes")]
+    TooLarge {
+        /// The file's name.
+        file: String,
+        /// The cap, in bytes.
+        limit: u64,
+    },
+    /// The file is not UTF-8 text.
+    #[error("{file} is not UTF-8 text")]
+    NotUtf8 {
+        /// The file's name.
+        file: String,
+    },
+    /// The YAML did not parse, or exceeded the parser's budget.
+    #[error("could not parse {file}: {message}")]
+    Yaml {
+        /// The file's name.
+        file: String,
+        /// The parser's message.
+        message: String,
+    },
+    /// The JSON did not parse.
+    #[error("could not parse {file}: {message}")]
+    Json {
+        /// The file's name.
+        file: String,
+        /// The parser's message.
+        message: String,
+    },
+}
+
 /// Specific failure modes for [`crate::Config::validate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -249,6 +288,44 @@ pub enum ValidateErrorReason {
     /// A `[response_headers.linked.<name>]` key names a linked site that does
     /// not exist; the headers would silently never apply.
     ResponseHeaderUnknownSite,
+    /// An `[insights.thresholds]` value was zero, or `duplicate_min` was below
+    /// 2 (a single query is never a duplicate).
+    InsightsThresholdInvalid,
+    /// A `[site_processes.linked.<name>]` key names a linked site that does not
+    /// exist; its processes would silently never run.
+    SiteProcessUnknownSite,
+    /// A `[laravel_rust.linked.<name>]` key names a linked site that does not
+    /// exist.
+    LaravelRustUnknownSite,
+    /// A `[laravel_rust]` port is zero.
+    LaravelRustPortZero,
+    /// Two `[laravel_rust]` entries share a port, so both sites would be
+    /// forwarded to the same app.
+    LaravelRustDuplicatePort,
+    /// A `[laravel_go.linked.<name>]` key names a linked site that does not
+    /// exist.
+    LaravelGoUnknownSite,
+    /// A `[laravel_go]` port is zero.
+    LaravelGoPortZero,
+    /// A `[laravel_go]` port is shared with another Laravel Go or Laravel Rust
+    /// site, so both would be forwarded to the same app.
+    LaravelGoDuplicatePort,
+    /// `db_snapshot_keep` is `0`, which would prune every unnamed snapshot.
+    DbSnapshotKeepZero,
+    /// A `[web_tools.*] domain` is a wildcard; a web tool answers one host.
+    WebToolWildcardDomain,
+    /// A `[lan_ports.linked.<name>]` key names a linked site that does not
+    /// exist.
+    LanPortUnknownSite,
+    /// A `[lan_ports]` port is below 1024, which the daemon can't bind
+    /// without elevation.
+    LanPortPrivileged,
+    /// Two `[lan_ports]` entries share a port.
+    LanPortDuplicate,
+    /// A `[lan_ports]` port is one Yerd already uses for something else: a
+    /// web, DNS, remote-setup, mail, dumps or service port, or a Laravel Rust
+    /// or Laravel Go app port.
+    LanPortConflict,
 }
 
 impl fmt::Display for ValidateErrorReason {
@@ -328,8 +405,46 @@ impl fmt::Display for ValidateErrorReason {
             Self::ResponseHeaderUnknownSite => {
                 "a response header references a linked site that does not exist"
             }
+            Self::InsightsThresholdInvalid => {
+                "insights thresholds must be at least 1, and duplicate_min at least 2"
+            }
+            Self::SiteProcessUnknownSite => {
+                "a site process references a linked site that does not exist"
+            }
+            Self::LaravelRustUnknownSite => {
+                "a laravel_rust port references a linked site that does not exist"
+            }
+            Self::LaravelRustPortZero => "a laravel_rust port must be non-zero",
+            Self::LaravelRustDuplicatePort => "two laravel_rust sites share a port",
+            Self::LaravelGoUnknownSite => {
+                "a laravel_go port references a linked site that does not exist"
+            }
+            Self::LaravelGoPortZero => "a laravel_go port must be non-zero",
+            Self::DbSnapshotKeepZero => "db_snapshot_keep must be 1 or higher",
+            reason @ (Self::LaravelGoDuplicatePort
+            | Self::WebToolWildcardDomain
+            | Self::LanPortUnknownSite
+            | Self::LanPortPrivileged
+            | Self::LanPortDuplicate
+            | Self::LanPortConflict) => later_reason_message(*reason),
         };
         f.write_str(msg)
+    }
+}
+
+/// Messages for the newer reasons, kept out of `fmt` so it stays readable.
+fn later_reason_message(reason: ValidateErrorReason) -> &'static str {
+    match reason {
+        ValidateErrorReason::LaravelGoDuplicatePort => {
+            "a laravel_go port is shared with another Laravel Go or Laravel Rust site"
+        }
+        ValidateErrorReason::WebToolWildcardDomain => "a web tool domain cannot be a wildcard",
+        ValidateErrorReason::LanPortUnknownSite => {
+            "a lan_ports port references a linked site that does not exist"
+        }
+        ValidateErrorReason::LanPortPrivileged => "a lan_ports port must be 1024 or higher",
+        ValidateErrorReason::LanPortDuplicate => "two lan_ports sites share a port",
+        _ => "a lan_ports port is already used by a web, DNS, remote-setup, mail, dumps, service or app port",
     }
 }
 
@@ -416,6 +531,19 @@ mod tests {
             ValidateErrorReason::ProxyRuleDuplicatePrefix,
             ValidateErrorReason::ProxyTargetLoop,
             ValidateErrorReason::ProxyRuleUnknownSite,
+            ValidateErrorReason::InsightsThresholdInvalid,
+            ValidateErrorReason::LaravelRustUnknownSite,
+            ValidateErrorReason::LaravelRustPortZero,
+            ValidateErrorReason::LaravelRustDuplicatePort,
+            ValidateErrorReason::LaravelGoUnknownSite,
+            ValidateErrorReason::LaravelGoPortZero,
+            ValidateErrorReason::LaravelGoDuplicatePort,
+            ValidateErrorReason::DbSnapshotKeepZero,
+            ValidateErrorReason::WebToolWildcardDomain,
+            ValidateErrorReason::LanPortUnknownSite,
+            ValidateErrorReason::LanPortPrivileged,
+            ValidateErrorReason::LanPortDuplicate,
+            ValidateErrorReason::LanPortConflict,
         ] {
             assert!(!r.to_string().is_empty());
             let _ = format!("{r:?}");

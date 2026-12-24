@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use yerd_i18n::tr;
 
 use rand::RngCore;
 use yerd_ipc::{ErrorCode, Response};
@@ -47,7 +48,10 @@ impl LoginTokenRegistry {
     }
 
     /// Mint a new token valid for `site` until [`TOKEN_TTL`] elapses, resolved
-    /// to sign in as `target_user` (`None`/`""` = no preference). Also sweeps
+    /// to sign in as `target_user` (`None`/`""` = no preference). The same
+    /// registry serves web tools: there `site` is the tool's token scope
+    /// (`web-tool:adminer`, which no site name can equal) and `target_user` is
+    /// its opaque login payload, see [`crate::web_tools::open_adminer`]. Also sweeps
     /// out any already-expired entries, so a steady trickle of abandoned
     /// (never-presented) tokens doesn't grow the map unboundedly.
     #[allow(clippy::missing_panics_doc)]
@@ -156,7 +160,7 @@ pub async fn mint_wordpress_login_token(site: &str, state: &DaemonState) -> Resp
             None => {
                 return Response::Error {
                     code: ErrorCode::NotFound,
-                    message: format!("no site named \"{site}\""),
+                    message: tr!(state.lang(), "daemon-wp-no-site", site = site),
                 }
             }
         }
@@ -171,19 +175,19 @@ pub async fn mint_wordpress_login_token(site: &str, state: &DaemonState) -> Resp
     if !is_wordpress {
         return Response::Error {
             code: ErrorCode::NotFound,
-            message: format!("\"{site}\" is not a WordPress site"),
+            message: tr!(state.lang(), "daemon-wp-not-wordpress", site = site),
         };
     }
     if !auto_login {
         return Response::Error {
             code: ErrorCode::NotFound,
-            message: format!("WordPress auto-login is not enabled for \"{site}\""),
+            message: tr!(state.lang(), "daemon-wp-auto-login-off", site = site),
         };
     }
     if state.wordpress_login_prepend_script.is_none() {
         return Response::Error {
             code: ErrorCode::NotFound,
-            message: "WordPress one-click login is unavailable this boot".to_owned(),
+            message: tr!(state.lang(), "daemon-wp-login-unavailable"),
         };
     }
     Response::WordpressLoginToken {

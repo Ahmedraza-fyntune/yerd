@@ -16,8 +16,10 @@
 //! worst case is a suppressed notification, never a bad install.)
 //!
 //! Network failure is tolerated: the periodic poll leaves the cache untouched,
-//! and `CheckUpdate` falls back to the cache with [`UpdateSource::Cached`].
+//! and `CheckUpdate` falls back to the cache with [`UpdateSource::Cached`], or
+//! [`UpdateSource::Unverified`] when the manifest failed its signature check.
 
+use yerd_i18n::tr;
 use yerd_ipc::{Response, StagedArtifact, UpdateSource};
 use yerd_php::Downloader;
 use yerd_platform::pure::install_receipt::{InstallMode, ReceiptError};
@@ -25,7 +27,7 @@ use yerd_platform::PlatformDirs;
 use yerd_release_manifest::LatestManifest;
 use yerd_update::{
     select_asset, select_target, verify_minisign, verify_sha256, ArtifactKind, Asset, Channel,
-    PkgFormat, Platform, ReleaseMeta,
+    PkgFormat, Platform, ReleaseMeta, VerifyError,
 };
 
 use crate::ipc_server::internal;
@@ -47,9 +49,12 @@ fn current_version() -> semver::Version {
         .unwrap_or_else(|_| semver::Version::new(0, 0, 0))
 }
 
-/// Fetch, verify, and parse the signed release manifest from the CDN. Returns
-/// `None` on any network, signature, or decode failure (caller falls back to the
-/// cache).
+/// Fetch, verify, and parse the signed release manifest from the CDN. On failure
+/// returns the [`UpdateSource`] the caller reports with its cached fallback:
+/// [`UpdateSource::Unverified`] for a signature mismatch (a stale CDN edge
+/// serving a manifest and signature from different uploads), otherwise
+/// [`UpdateSource::Cached`]. A signature body that does not parse at all, such as
+/// a captive portal or proxy page, counts as an unreachable server.
 ///
 /// The detached minisign signature is verified against `public_key` (production
 /// passes [`yerd_update::UPDATE_PUBLIC_KEY`]) **before** the body is parsed,
@@ -58,34 +63,40 @@ fn current_version() -> semver::Version {
 /// carries only the latest stable and RC releases - all the self-update decision
 /// needs - which are flattened into a `Vec<ReleaseMeta>` for [`select_target`];
 /// releases whose tag is not valid semver are dropped.
-async fn fetch_releases(dl: &dyn Downloader, public_key: &str) -> Option<Vec<ReleaseMeta>> {
+async fn fetch_releases(
+    dl: &dyn Downloader,
+    public_key: &str,
+) -> Result<Vec<ReleaseMeta>, UpdateSource> {
     let body = match dl.download(LATEST_MANIFEST_URL).await {
         Ok(b) => b,
         Err(e) => {
             tracing::debug!(error = %e, "yerd self-update: manifest fetch failed");
-            return None;
+            return Err(UpdateSource::Cached);
         }
     };
     let sig = match dl.download(LATEST_MANIFEST_SIG_URL).await {
         Ok(b) => b,
         Err(e) => {
             tracing::debug!(error = %e, "yerd self-update: manifest signature fetch failed");
-            return None;
+            return Err(UpdateSource::Cached);
         }
     };
     let sig = String::from_utf8_lossy(&sig);
     if let Err(e) = verify_minisign(public_key, &sig, &body) {
         tracing::warn!(error = %e, "yerd self-update: manifest signature verification failed");
-        return None;
+        return Err(match e {
+            VerifyError::SignatureMismatch => UpdateSource::Unverified,
+            _ => UpdateSource::Cached,
+        });
     }
     let manifest: LatestManifest = match serde_json::from_slice(&body) {
         Ok(m) => m,
         Err(e) => {
             tracing::debug!(error = %e, "yerd self-update: manifest decode failed");
-            return None;
+            return Err(UpdateSource::Cached);
         }
     };
-    Some(manifest_to_releases(manifest))
+    Ok(manifest_to_releases(manifest))
 }
 
 /// Flatten the manifest's `stable` + `rc` entries into the daemon's release
@@ -313,7 +324,7 @@ pub async fn poll_if_due(state: &DaemonState, dl: &dyn Downloader, public_key: &
 /// (does not install) when a newer version is available on the configured
 /// channel. Called by [`poll_if_due`] on its wall-clock-gated cadence.
 pub async fn poll_and_refresh(state: &DaemonState, dl: &dyn Downloader, public_key: &str) {
-    let Some(releases) = fetch_releases(dl, public_key).await else {
+    let Ok(releases) = fetch_releases(dl, public_key).await else {
         return;
     };
     let channel = configured_channel(state).await;
@@ -331,7 +342,8 @@ pub async fn poll_and_refresh(state: &DaemonState, dl: &dyn Downloader, public_k
 }
 
 /// `CheckUpdate` handler: do a live fetch (refreshing the cache) and report; on
-/// fetch failure, serve the cache marked [`UpdateSource::Cached`]. `channel`
+/// fetch failure, serve the cache marked [`UpdateSource::Cached`] (or
+/// [`UpdateSource::Unverified`] for a signature mismatch). `channel`
 /// overrides the configured preference for this check only.
 pub async fn check_update(
     channel_override: Option<yerd_ipc::Channel>,
@@ -344,18 +356,22 @@ pub async fn check_update(
         Some(c) => from_ipc(c),
         None => configured_channel(state).await,
     };
-    if let Some(releases) = fetch_releases(dl, public_key).await {
-        let decision = select_target(&releases, channel, &current);
-        *state.yerd_update.write().await = releases;
-        let snap = snapshot_from(&decision, now_epoch());
-        store_snapshot(state, snap.clone()).await;
-        response_from_snapshot(&snap, to_ipc(channel), UpdateSource::Live)
-    } else if let Some(snap) = state.update_snapshot.read().await.clone() {
-        response_from_snapshot(&snap, to_ipc(channel), UpdateSource::Cached)
+    let fallback = match fetch_releases(dl, public_key).await {
+        Ok(releases) => {
+            let decision = select_target(&releases, channel, &current);
+            *state.yerd_update.write().await = releases;
+            let snap = snapshot_from(&decision, now_epoch());
+            store_snapshot(state, snap.clone()).await;
+            return response_from_snapshot(&snap, to_ipc(channel), UpdateSource::Live);
+        }
+        Err(source) => source,
+    };
+    if let Some(snap) = state.update_snapshot.read().await.clone() {
+        response_from_snapshot(&snap, to_ipc(channel), fallback)
     } else {
         let cache = state.yerd_update.read().await;
         let decision = select_target(&cache, channel, &current);
-        status_response(&decision, UpdateSource::Cached, None)
+        status_response(&decision, fallback, None)
     }
 }
 
@@ -372,7 +388,10 @@ pub async fn check_update(
 ///
 /// `install_mode` (production passes [`yerd_platform::install_mode::detect`]) picks the headless tarball
 /// over the compiled package format; it is injected so tests don't depend on the
-/// test binary's directory. An `Err` refuses before anything is fetched.
+/// test binary's directory. An `Err` refuses before anything is fetched. A
+/// manifest failing its signature check is reported apart from an unreachable
+/// server, so the GUI's Update button doesn't claim the user is offline.
+#[allow(clippy::too_many_lines)]
 pub async fn stage_update(
     channel_override: Option<yerd_ipc::Channel>,
     state: &DaemonState,
@@ -380,9 +399,16 @@ pub async fn stage_update(
     public_key: &str,
     install_mode: Result<InstallMode, ReceiptError>,
 ) -> Response {
+    let lang = state.lang();
     let mode = match install_mode {
         Ok(m) => m,
-        Err(e) => return internal(format!("cannot determine the install mode: {e}")),
+        Err(e) => {
+            return internal(tr!(
+                lang,
+                "daemon-update-install-mode-unknown",
+                error = e.to_string()
+            ))
+        }
     };
     let current = current_version();
     let channel = match channel_override {
@@ -390,15 +416,17 @@ pub async fn stage_update(
         None => configured_channel(state).await,
     };
 
-    let Some(releases) = fetch_releases(dl, public_key).await else {
-        return internal("could not fetch releases (offline or rate-limited)".to_owned());
+    let releases = match fetch_releases(dl, public_key).await {
+        Ok(r) => r,
+        Err(UpdateSource::Unverified) => return internal(tr!(lang, "daemon-update-unverified")),
+        Err(_) => return internal(tr!(lang, "daemon-update-fetch-failed")),
     };
     let decision = select_target(&releases, channel, &current);
     let Some(target_ver) = decision.target.clone() else {
-        return internal("already up to date — nothing to stage".to_owned());
+        return internal(tr!(lang, "daemon-update-up-to-date"));
     };
     let Some(target_rel) = releases.iter().find(|r| r.version == target_ver) else {
-        return internal("internal: resolved target release vanished".to_owned());
+        return internal(tr!(lang, "daemon-update-target-vanished"));
     };
     let sel = match select_asset(
         target_rel,
@@ -406,44 +434,92 @@ pub async fn stage_update(
         PkgFormat::resolve(mode == InstallMode::Headless, PkgFormat::current()),
     ) {
         Ok(s) => s,
-        Err(e) => return internal(format!("no installable artifact: {e}")),
+        Err(e) => {
+            return internal(tr!(
+                lang,
+                "daemon-update-no-artifact",
+                error = e.to_string()
+            ))
+        }
     };
 
     let artifact = match dl.download(&sel.artifact.url).await {
         Ok(b) => b,
-        Err(e) => return internal(format!("artifact download failed: {e}")),
+        Err(e) => {
+            return internal(tr!(
+                lang,
+                "daemon-update-artifact-download-failed",
+                error = e.to_string()
+            ))
+        }
     };
     let sig = match dl.download(&sel.signature.url).await {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-        Err(e) => return internal(format!("signature download failed: {e}")),
+        Err(e) => {
+            return internal(tr!(
+                lang,
+                "daemon-update-signature-download-failed",
+                error = e.to_string()
+            ))
+        }
     };
     let sums = match dl.download(&sel.checksums.url).await {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-        Err(e) => return internal(format!("checksums download failed: {e}")),
+        Err(e) => {
+            return internal(tr!(
+                lang,
+                "daemon-update-checksums-download-failed",
+                error = e.to_string()
+            ))
+        }
     };
 
     if let Err(e) = verify_sha256(&artifact, &sums, &sel.artifact.name) {
-        return internal(format!("checksum verification failed: {e}"));
+        return internal(tr!(
+            lang,
+            "daemon-update-checksum-failed",
+            error = e.to_string()
+        ));
     }
     if let Err(e) = verify_minisign(public_key, &sig, &artifact) {
-        return internal(format!("signature verification failed: {e}"));
+        return internal(tr!(
+            lang,
+            "daemon-update-signature-failed",
+            error = e.to_string()
+        ));
     }
 
     if !is_safe_filename(&sel.artifact.name) {
-        return internal(format!("unsafe asset filename: {:?}", sel.artifact.name));
+        return internal(tr!(
+            lang,
+            "daemon-update-unsafe-filename",
+            name = format!("{:?}", sel.artifact.name)
+        ));
     }
 
     let dir = state.dirs.cache.join("update");
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
-        return internal(format!("could not create staging dir: {e}"));
+        return internal(tr!(
+            lang,
+            "daemon-update-staging-dir-failed",
+            error = e.to_string()
+        ));
     }
     let path = dir.join(&sel.artifact.name);
     if let Err(e) = tokio::fs::write(&path, &artifact).await {
-        return internal(format!("could not write staged artifact: {e}"));
+        return internal(tr!(
+            lang,
+            "daemon-update-write-artifact-failed",
+            error = e.to_string()
+        ));
     }
     let sig_path = dir.join(format!("{}.minisig", sel.artifact.name));
     if let Err(e) = tokio::fs::write(&sig_path, sig.as_bytes()).await {
-        return internal(format!("could not write staged signature: {e}"));
+        return internal(tr!(
+            lang,
+            "daemon-update-write-signature-failed",
+            error = e.to_string()
+        ));
     }
 
     let kind = match sel.kind {
@@ -475,10 +551,18 @@ pub async fn set_update_channel(channel: yerd_ipc::Channel, state: &DaemonState)
     let mut new = cfg_guard.clone();
     new.update_channel.clone_from(&value);
     if let Err(e) = new.validate() {
-        return internal(format!("config validation failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-update-config-invalid",
+            error = e.to_string()
+        ));
     }
     if let Err(e) = new.save(&state.config_path) {
-        return internal(format!("config save failed: {e}"));
+        return internal(tr!(
+            state.lang(),
+            "daemon-update-config-save-failed",
+            error = e.to_string()
+        ));
     }
     *cfg_guard = new;
     tracing::info!(channel = %value, "set update channel");

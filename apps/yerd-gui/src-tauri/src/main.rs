@@ -7,6 +7,7 @@ mod daemon;
 mod elevate;
 mod error;
 mod ipc;
+mod language;
 #[cfg(target_os = "macos")]
 mod launch_probe;
 #[cfg(target_os = "linux")]
@@ -20,6 +21,7 @@ mod mail_window;
 #[cfg(target_os = "macos")]
 mod smappservice;
 mod tray;
+mod tray_panel;
 mod window_fit;
 
 #[cfg(target_os = "macos")]
@@ -75,6 +77,7 @@ fn main() {
             commands::list_parked,
             commands::unpark,
             commands::set_php,
+            commands::clear_php,
             commands::set_secure,
             commands::set_web_root,
             commands::add_domain,
@@ -96,7 +99,26 @@ fn main() {
             commands::remove_response_header,
             commands::project_config_draft,
             commands::apply_project_config,
+            commands::migration_preview,
+            commands::migration_candidates,
+            commands::migration_plan,
+            commands::apply_migration,
             commands::export_project_config,
+            commands::list_site_processes,
+            commands::start_site_processes,
+            commands::stop_site_processes,
+            commands::restart_site_process,
+            commands::site_process_logs,
+            commands::add_site_process,
+            commands::update_site_process,
+            commands::remove_site_process,
+            commands::set_site_process_settings,
+            commands::get_site_process_defaults,
+            commands::set_site_process_defaults,
+            commands::set_laravel_rust_server,
+            commands::laravel_rust_status,
+            commands::set_laravel_go_server,
+            commands::laravel_go_status,
             commands::list_groups,
             commands::create_group,
             commands::delete_group,
@@ -124,9 +146,15 @@ fn main() {
             commands::add_php_extension,
             commands::remove_php_extension,
             commands::restart_php,
+            commands::php_logs,
             commands::restart_all_php,
             commands::uninstall_php,
             commands::restart_daemon,
+            commands::set_lan_enabled,
+            commands::mint_remote_setup_code,
+            commands::list_lan_sites,
+            commands::set_site_lan,
+            commands::qr_svg,
             commands::list_services,
             commands::available_services,
             commands::available_wordpress_versions,
@@ -136,6 +164,7 @@ fn main() {
             commands::wordpress_admin_users,
             commands::install_service,
             commands::change_service_version,
+            commands::update_service,
             commands::uninstall_service,
             commands::start_service,
             commands::stop_service,
@@ -151,9 +180,17 @@ fn main() {
             commands::set_service_site,
             commands::create_database,
             commands::list_databases,
+            commands::open_adminer,
+            commands::set_web_tool_domain,
             commands::drop_database,
             commands::backup_database,
             commands::restore_database,
+            commands::create_db_snapshot,
+            commands::list_db_snapshots,
+            commands::restore_db_snapshot,
+            commands::delete_db_snapshot,
+            commands::import_database,
+            commands::set_db_snapshot_keep,
             commands::list_buckets,
             commands::create_bucket,
             commands::drop_bucket,
@@ -170,6 +207,9 @@ fn main() {
             commands::set_mail_enabled,
             commands::set_symlink_protection,
             commands::set_mcp_enabled,
+            commands::client_language,
+            commands::set_language,
+            commands::choose_language,
             commands::get_network_settings,
             commands::set_network_settings,
             commands::test_network,
@@ -184,6 +224,8 @@ fn main() {
             commands::elevate_all,
             commands::elevate_resolver_ports,
             commands::unelevate,
+            commands::check_tld,
+            commands::change_tld,
             commands::trust_ca,
             commands::untrust_ca,
             commands::list_dumps,
@@ -194,7 +236,16 @@ fn main() {
             commands::set_dumps_port,
             commands::set_dump_feature,
             commands::dumps_status,
+            commands::insights_status,
+            commands::set_insights_enabled,
+            commands::set_insights_thresholds,
+            commands::insights_overview,
+            commands::list_insights_requests,
+            commands::get_insights_request,
+            commands::dismiss_insights_issue,
+            commands::clear_insights,
             commands::list_tools,
+            commands::check_tool_updates,
             commands::install_tool,
             commands::uninstall_tool,
             commands::set_tool_path,
@@ -233,9 +284,12 @@ fn main() {
             commands::create_site,
             commands::job_status,
             commands::job_cancel,
+            commands::run_tinker,
             commands::save_mail_attachment,
             show_dumps_window,
             toggle_window_zoom,
+            tray_panel::hide_tray_panel,
+            tray_panel::open_main_from_panel,
             daemon::daemon_installed,
             daemon::daemon_diagnostics,
             daemon::start_daemon,
@@ -248,6 +302,9 @@ fn main() {
             autostart::set_autostart_daemon,
             autostart::set_autostart_gui,
             autostart::set_gui_minimized,
+            autostart::get_app_lifecycle,
+            autostart::set_start_daemon_with_app,
+            autostart::set_stop_daemon_on_quit,
             autostart::set_gui_maximized,
             commands::get_installed_ides,
             autostart::get_tray_icon_variant,
@@ -282,38 +339,56 @@ fn main() {
                     "close-window" => {
                         let _ = win.close();
                     }
-                    "minimize-window" => {
+                    "minimize-window" if win.label() != tray_panel::PANEL_LABEL => {
                         let _ = win.minimize();
                     }
                     _ => {}
                 }
             }
         })
-        // Close-to-tray: hide instead of quitting; the tray's Quit item exits.
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let _ = window.hide();
-                if window.label() == "main" {
-                    set_dock_visible(window.app_handle(), false);
+        // Close-to-tray: hide instead of quitting; the tray's Quit item exits. The
+        // tray panel also hides when it loses focus.
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                if window.label() == tray_panel::PANEL_LABEL {
+                    tray_panel::dismiss(window.app_handle());
+                } else {
+                    let _ = window.hide();
+                    if window.label() == "main" {
+                        set_dock_visible(window.app_handle(), false);
+                    }
                 }
                 api.prevent_close();
             }
+            WindowEvent::Focused(false) if window.label() == tray_panel::PANEL_LABEL => {
+                tray_panel::hide_on_blur(window);
+            }
+            _ => {}
         })
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .unwrap_or_else(|e| {
             eprintln!("yerd-gui: fatal error while running: {e}");
             std::process::exit(1);
+        })
+        .run(|_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                daemon::stop_on_exit();
+            }
         });
 }
 
 /// One-time app setup, pulled out of `main`'s builder chain: window icon, the
 /// Linux zoom-disable workaround, the tray, and initial window visibility.
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "macos")]
+    app.handle().plugin(tauri_nspanel::init())?;
     set_main_window_icon(app);
     #[cfg(target_os = "linux")]
     disable_webview_zoom(app);
+    language::seed(app.handle());
+    language::apply_window_titles(app.handle(), language::get());
     #[cfg(target_os = "macos")]
-    app.set_menu(build_app_menu(app.handle())?)?;
+    app.set_menu(build_app_menu(app.handle(), language::get())?)?;
     tray::build_tray(app.handle())?;
     tray::spawn_tray_poller(app.handle().clone());
     tray::spawn_launch_update_check(app.handle().clone());
@@ -342,9 +417,15 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 /// custom `close-window` item (Cmd+W). The predefined Close fires AppKit's
 /// `performClose:`, which our borderless transparent windows ignore (no closable
 /// style mask), so Cmd+W routes through `window.close()` in `on_menu_event`
-/// instead, giving the same close-to-tray gesture as the titlebar button.
+/// instead, giving the same close-to-tray gesture as the titlebar button. Every
+/// label is rendered in `lang`; `language::observe` rebuilds the menu when it
+/// changes.
 #[cfg(target_os = "macos")]
-fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+fn build_app_menu(
+    app: &tauri::AppHandle,
+    lang: yerd_core::Language,
+) -> tauri::Result<Menu<tauri::Wry>> {
+    use yerd_i18n::tr;
     let pkg = app.package_info();
     let config = app.config();
     let about = AboutMetadata {
@@ -358,58 +439,78 @@ fn build_app_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     // Custom Cmd+W / Cmd+M items (handled in on_menu_event): the predefined
     // Close/Minimize no-op on our borderless windows, so these route to the Tauri
     // close()/minimize() APIs instead.
-    let close = MenuItem::with_id(app, "close-window", "Close", true, Some("CmdOrCtrl+W"))?;
+    let close = MenuItem::with_id(
+        app,
+        "close-window",
+        tr!(lang, "desktop-menu-close"),
+        true,
+        Some("CmdOrCtrl+W"),
+    )?;
     let minimize = MenuItem::with_id(
         app,
         "minimize-window",
-        "Minimize",
+        tr!(lang, "desktop-menu-minimize"),
         true,
         Some("CmdOrCtrl+M"),
     )?;
+    let app_name = pkg.name.clone();
 
     let app_menu = Submenu::with_items(
         app,
         pkg.name.clone(),
         true,
         &[
-            &PredefinedMenuItem::about(app, None, Some(about))?,
+            &PredefinedMenuItem::about(
+                app,
+                Some(&tr!(lang, "desktop-menu-about", app = app_name.as_str())),
+                Some(about),
+            )?,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::services(app, None)?,
+            &PredefinedMenuItem::services(app, Some(&tr!(lang, "desktop-menu-services")))?,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::hide(app, None)?,
-            &PredefinedMenuItem::hide_others(app, None)?,
+            &PredefinedMenuItem::hide(
+                app,
+                Some(&tr!(lang, "desktop-menu-hide", app = app_name.as_str())),
+            )?,
+            &PredefinedMenuItem::hide_others(app, Some(&tr!(lang, "desktop-menu-hide-others")))?,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::quit(app, None)?,
+            &PredefinedMenuItem::quit(
+                app,
+                Some(&tr!(lang, "desktop-menu-quit", app = app_name.as_str())),
+            )?,
         ],
     )?;
-    let file_menu = Submenu::with_items(app, "File", true, &[&close])?;
+    let file_menu = Submenu::with_items(app, tr!(lang, "desktop-menu-file"), true, &[&close])?;
     let edit_menu = Submenu::with_items(
         app,
-        "Edit",
+        tr!(lang, "desktop-menu-edit"),
         true,
         &[
-            &PredefinedMenuItem::undo(app, None)?,
-            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::undo(app, Some(&tr!(lang, "desktop-menu-undo")))?,
+            &PredefinedMenuItem::redo(app, Some(&tr!(lang, "desktop-menu-redo")))?,
             &PredefinedMenuItem::separator(app)?,
-            &PredefinedMenuItem::cut(app, None)?,
-            &PredefinedMenuItem::copy(app, None)?,
-            &PredefinedMenuItem::paste(app, None)?,
-            &PredefinedMenuItem::select_all(app, None)?,
+            &PredefinedMenuItem::cut(app, Some(&tr!(lang, "desktop-menu-cut")))?,
+            &PredefinedMenuItem::copy(app, Some(&tr!(lang, "desktop-menu-copy")))?,
+            &PredefinedMenuItem::paste(app, Some(&tr!(lang, "desktop-menu-paste")))?,
+            &PredefinedMenuItem::select_all(app, Some(&tr!(lang, "desktop-menu-select-all")))?,
         ],
     )?;
     let view_menu = Submenu::with_items(
         app,
-        "View",
+        tr!(lang, "desktop-menu-view"),
         true,
-        &[&PredefinedMenuItem::fullscreen(app, None)?],
+        &[&PredefinedMenuItem::fullscreen(
+            app,
+            Some(&tr!(lang, "desktop-menu-fullscreen")),
+        )?],
     )?;
     let window_menu = Submenu::with_items(
         app,
-        "Window",
+        tr!(lang, "desktop-menu-window"),
         true,
         &[
             &minimize,
-            &PredefinedMenuItem::maximize(app, None)?,
+            &PredefinedMenuItem::maximize(app, Some(&tr!(lang, "desktop-menu-zoom")))?,
             &PredefinedMenuItem::separator(app)?,
             &close,
         ],
@@ -582,6 +683,7 @@ fn focused_webview_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow
 /// Reveal and focus the main window (from the tray or a window-control handler),
 /// restoring the dock icon. On macOS it first moves to the active Space.
 pub(crate) fn show_main(app: &tauri::AppHandle) {
+    unhide_app(app);
     set_dock_visible(app, true);
     if let Some(win) = app.get_webview_window("main") {
         // Must run before show()/set_focus() so the window lands on the active
@@ -620,6 +722,19 @@ fn move_window_to_active_space(win: &tauri::WebviewWindow) {
     ns_window.setCollectionBehavior(behavior);
 }
 
+/// Unhide the app (`NSApp unhide`) before revealing a window, in case the user
+/// hid Yerd (Cmd+H): tao's `set_focus` only activates a window that is already
+/// visible, which a window of a hidden app is not. A no-op when the app isn't
+/// hidden, and on other platforms.
+pub(crate) fn unhide_app(app: &tauri::AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.show();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
+}
+
 /// Reveal an auxiliary window (mails/dumps): if it's already open just focus it,
 /// otherwise center it on the monitor under the cursor (the user's active screen)
 /// before showing. `cfg_w`/`cfg_h` are the window's configured *logical* size - a
@@ -629,6 +744,7 @@ fn move_window_to_active_space(win: &tauri::WebviewWindow) {
 /// Must run on the main thread (it calls `move_window_to_active_space`, which does
 /// AppKit mutation): only call from synchronous commands / menu-event handlers.
 pub(crate) fn reveal_aux_window(win: &tauri::WebviewWindow, cfg_w: f64, cfg_h: f64) {
+    unhide_app(win.app_handle());
     if win.is_visible().unwrap_or(false) {
         let _ = win.set_focus();
         return;
@@ -677,7 +793,7 @@ pub(crate) fn show_dumps(app: &tauri::AppHandle) -> tauri::Result<()> {
         "dumps",
         tauri::WebviewUrl::App("index.html#/dumps-window".into()),
     )
-    .title("Yerd Dumps")
+    .title(language::dumps_title(language::get()))
     .inner_size(900.0, 640.0)
     .min_inner_size(640.0, 420.0)
     .decorations(false)

@@ -5,6 +5,7 @@
 //! ever sees a success variant or a typed failure. There is no business logic
 //! here - that lives in the daemon and its crates (the thin-client rule).
 
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,8 +13,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tauri::Manager;
-use yerd_core::{PhpVersion, XdebugMode, XdebugStart};
-use yerd_ipc::{ErrorCode, Request, Response, SiteEntry};
+use yerd_core::{PhpVersion, Tld, XdebugMode, XdebugStart};
+use yerd_ipc::{ErrorCode, MigrationTool, Request, Response, SiteEntry, TldChangeStage};
 use yerd_platform::{
     DetectedIde, IdeErrorReason, IdeLauncher, PlatformError, SystemOpener, TerminalLauncher,
 };
@@ -119,6 +120,12 @@ pub async fn unpark(path: String) -> Result<Response, GuiError> {
 #[tauri::command]
 pub async fn set_php(name: String, version: PhpVersion) -> Result<Response, GuiError> {
     finish(exchange(&Request::SetPhp { name, version }).await?)
+}
+
+/// Clears a site's PHP pin so it follows the global default.
+#[tauri::command]
+pub async fn clear_php(name: String) -> Result<Response, GuiError> {
+    finish(exchange(&Request::ClearPhp { name }).await?)
 }
 
 #[tauri::command]
@@ -278,13 +285,80 @@ pub async fn project_config_draft(path: String) -> Result<Response, GuiError> {
 }
 
 /// Apply the existing `.yerd.toml` in `path` as a background job; replies
-/// `JobStarted` for the client to poll via `job_status`.
+/// `JobStarted` for the client to poll via `job_status`. `trust_processes` is
+/// the draft's `processes_digest` the user confirmed. `None` gives no new
+/// confirmation: the daemon still imports processes the site already trusts
+/// (an approved digest, or definitions it already runs) and skips the rest.
+/// With `contents` (an imported `.yerd.toml`), the daemon writes the file
+/// first and refuses when one already exists.
 #[tauri::command]
-pub async fn apply_project_config(path: String) -> Result<Response, GuiError> {
+pub async fn apply_project_config(
+    path: String,
+    trust_processes: Option<String>,
+    contents: Option<String>,
+) -> Result<Response, GuiError> {
     finish(
         exchange(&Request::ApplyProjectConfig {
             path: PathBuf::from(path),
-            contents: None,
+            contents,
+            trust_processes,
+        })
+        .await?,
+    )
+}
+
+// ── settings import from other tools ───────────────────────────────────────
+
+/// Detect another tool's settings in `path` and preview the `.yerd.toml` they
+/// translate to; `tool` picks one when several match.
+#[tauri::command]
+pub async fn migration_preview(
+    path: String,
+    tool: Option<MigrationTool>,
+) -> Result<Response, GuiError> {
+    finish(
+        exchange(&Request::MigrationPreview {
+            path: PathBuf::from(path),
+            tool,
+        })
+        .await?,
+    )
+}
+
+/// The sites (all, or under `root`) whose settings another tool can import,
+/// and the tools a bulk import is offered for.
+#[tauri::command]
+pub async fn migration_candidates(root: Option<String>) -> Result<Response, GuiError> {
+    finish(
+        exchange(&Request::MigrationCandidates {
+            root: root.map(PathBuf::from),
+        })
+        .await?,
+    )
+}
+
+/// A dry run of importing every site `tool` knows.
+#[tauri::command]
+pub async fn migration_plan(tool: MigrationTool) -> Result<Response, GuiError> {
+    finish(exchange(&Request::MigrationPlan { tool }).await?)
+}
+
+/// Start the bulk import of every site `tool` knows; replies `JobStarted`.
+/// `trust_processes` maps each folder to the process digest the user allowed.
+#[tauri::command]
+pub async fn apply_migration(
+    tool: MigrationTool,
+    trust_processes: Option<BTreeMap<String, String>>,
+) -> Result<Response, GuiError> {
+    let trust_processes = trust_processes
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(path, digest)| (PathBuf::from(path), digest))
+        .collect();
+    finish(
+        exchange(&Request::ApplyMigration {
+            tool,
+            trust_processes,
         })
         .await?,
     )
@@ -294,6 +368,167 @@ pub async fn apply_project_config(path: String) -> Result<Response, GuiError> {
 #[tauri::command]
 pub async fn export_project_config(site: String) -> Result<Response, GuiError> {
     finish(exchange(&Request::ExportProjectConfig { site }).await?)
+}
+
+// ── site processes ─────────────────────────────────────────────────────────
+
+/// List every site's processes with their status.
+#[tauri::command]
+pub async fn list_site_processes() -> Result<Response, GuiError> {
+    finish(exchange(&Request::ListSiteProcesses).await?)
+}
+
+/// Start one of `site`'s processes, or warm the whole site when `name` is
+/// `None`. The daemon replies once the processes are ready or failed.
+#[tauri::command]
+pub async fn start_site_processes(
+    site: String,
+    name: Option<String>,
+) -> Result<Response, GuiError> {
+    finish(exchange(&Request::StartSiteProcesses { site, name }).await?)
+}
+
+/// Stop one of `site`'s processes, or every running one when `name` is
+/// `None`.
+#[tauri::command]
+pub async fn stop_site_processes(site: String, name: Option<String>) -> Result<Response, GuiError> {
+    finish(exchange(&Request::StopSiteProcesses { site, name }).await?)
+}
+
+/// Restart one of `site`'s running processes on its own. The daemon replies
+/// once the new process is ready or failed.
+#[tauri::command]
+pub async fn restart_site_process(site: String, name: String) -> Result<Response, GuiError> {
+    finish(exchange(&Request::RestartSiteProcess { site, name }).await?)
+}
+
+/// The trailing `lines` lines of one process's log.
+#[tauri::command]
+pub async fn site_process_logs(
+    site: String,
+    name: String,
+    lines: u32,
+) -> Result<Response, GuiError> {
+    finish(exchange(&Request::SiteProcessLogs { site, name, lines }).await?)
+}
+
+/// Add a process definition to `site`.
+#[tauri::command]
+pub async fn add_site_process(
+    site: String,
+    process: yerd_ipc::SiteProcessSpec,
+) -> Result<Response, GuiError> {
+    finish(exchange(&Request::AddSiteProcess { site, process }).await?)
+}
+
+/// Replace `site`'s process `name` with `process`, keeping its position.
+#[tauri::command]
+pub async fn update_site_process(
+    site: String,
+    name: String,
+    process: yerd_ipc::SiteProcessSpec,
+) -> Result<Response, GuiError> {
+    finish(
+        exchange(&Request::UpdateSiteProcess {
+            site,
+            name,
+            process,
+        })
+        .await?,
+    )
+}
+
+/// Remove `site`'s process `name`, stopping it first.
+#[tauri::command]
+pub async fn remove_site_process(site: String, name: String) -> Result<Response, GuiError> {
+    finish(exchange(&Request::RemoveSiteProcess { site, name }).await?)
+}
+
+/// Change `site`'s idle timeout and `wake_on_shared` overrides; a reset flag
+/// clears its override so the global default applies.
+#[tauri::command]
+pub async fn set_site_process_settings(
+    site: String,
+    idle_timeout_minutes: Option<u32>,
+    wake_on_shared: Option<bool>,
+    reset_idle_timeout: Option<bool>,
+    reset_wake_on_shared: Option<bool>,
+) -> Result<Response, GuiError> {
+    finish(
+        exchange(&Request::SetSiteProcessSettings {
+            site,
+            idle_timeout_minutes,
+            wake_on_shared,
+            reset_idle_timeout: reset_idle_timeout.unwrap_or(false),
+            reset_wake_on_shared: reset_wake_on_shared.unwrap_or(false),
+        })
+        .await?,
+    )
+}
+
+/// Read the global site-process defaults and their built-in values.
+#[tauri::command]
+pub async fn get_site_process_defaults() -> Result<Response, GuiError> {
+    finish(exchange(&Request::GetSiteProcessDefaults).await?)
+}
+
+/// Change the global site-process defaults: fields in `reset` go back to
+/// their built-in values, then each provided value is applied.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn set_site_process_defaults(
+    idle_minutes: Option<u32>,
+    hold_secs: Option<u32>,
+    failure_cooldown_secs: Option<u32>,
+    run_timeout_secs: Option<u32>,
+    alive_secs: Option<u32>,
+    stop_grace_secs: Option<u32>,
+    wake_on_shared: Option<bool>,
+    log_max_mb: Option<u32>,
+    reset: Option<Vec<yerd_ipc::SiteProcessDefaultField>>,
+) -> Result<Response, GuiError> {
+    finish(
+        exchange(&Request::SetSiteProcessDefaults {
+            idle_minutes,
+            hold_secs,
+            failure_cooldown_secs,
+            run_timeout_secs,
+            alive_secs,
+            stop_grace_secs,
+            wake_on_shared,
+            log_max_mb,
+            reset: reset.unwrap_or_default(),
+        })
+        .await?,
+    )
+}
+
+// ── laravel rust ───────────────────────────────────────────────────────────
+
+/// Turn Yerd-managed serving of the Laravel Rust site `site` on or off.
+#[tauri::command]
+pub async fn set_laravel_rust_server(site: String, enabled: bool) -> Result<Response, GuiError> {
+    finish(exchange(&Request::SetLaravelRustServer { site, enabled }).await?)
+}
+
+/// The Laravel Rust site `site`'s port, managed state and hints.
+#[tauri::command]
+pub async fn laravel_rust_status(site: String) -> Result<Response, GuiError> {
+    finish(exchange(&Request::LaravelRustStatus { site }).await?)
+}
+
+// ── laravel go ─────────────────────────────────────────────────────────────
+
+/// Turn Yerd-managed serving of the Laravel Go site `site` on or off.
+#[tauri::command]
+pub async fn set_laravel_go_server(site: String, enabled: bool) -> Result<Response, GuiError> {
+    finish(exchange(&Request::SetLaravelGoServer { site, enabled }).await?)
+}
+
+/// The Laravel Go site `site`'s port, managed state, hints and Go problem.
+#[tauri::command]
+pub async fn laravel_go_status(site: String) -> Result<Response, GuiError> {
+    finish(exchange(&Request::LaravelGoStatus { site }).await?)
 }
 
 // ── site groups ────────────────────────────────────────────────────────────
@@ -432,6 +667,9 @@ pub async fn set_update_channel(channel: String) -> Result<Response, GuiError> {
 /// `pkexec dpkg -i` (`.deb`) or `pkexec pacman -U` (`.pkg.tar.zst`), which prompt
 /// via the desktop polkit agent. The `kind_str` mapping below must stay in sync
 /// with the `YERD_APPLY_KIND` parser in `bin/yerd/src/apply.rs`.
+///
+/// The exit is flagged as the self-update relaunch so the quit-time "stop the
+/// daemon" preference doesn't stop the daemon.
 #[tauri::command]
 pub async fn apply_update(app: tauri::AppHandle, channel: Option<String>) -> Result<(), GuiError> {
     let channel = channel.as_deref().map(parse_channel).transpose()?;
@@ -453,6 +691,7 @@ pub async fn apply_update(app: tauri::AppHandle, channel: Option<String>) -> Res
         }
     };
     spawn_applier(&yerd, &path, kind_str)?;
+    crate::daemon::mark_self_update_exit();
     app.exit(0);
     Ok(())
 }
@@ -589,6 +828,12 @@ pub async fn restart_php(version: PhpVersion) -> Result<Response, GuiError> {
     finish(exchange(&Request::RestartPhp { version }).await?)
 }
 
+/// The trailing `lines` lines of a PHP version's FPM log for this daemon run.
+#[tauri::command]
+pub async fn php_logs(version: PhpVersion, lines: u32) -> Result<Response, GuiError> {
+    finish(exchange(&Request::PhpLogs { version, lines }).await?)
+}
+
 #[tauri::command]
 pub async fn restart_all_php() -> Result<Response, GuiError> {
     finish(exchange(&Request::RestartAllPhp).await?)
@@ -602,6 +847,53 @@ pub async fn uninstall_php(version: PhpVersion) -> Result<Response, GuiError> {
 #[tauri::command]
 pub async fn restart_daemon() -> Result<Response, GuiError> {
     finish(exchange(&Request::RestartDaemon).await?)
+}
+
+// ── LAN ──────────────────────────────────────────────────────────────────────
+
+/// Persist LAN mode. The daemon applies it on its next start, so the caller
+/// restarts it afterwards.
+#[tauri::command]
+pub async fn set_lan_enabled(enabled: bool) -> Result<Response, GuiError> {
+    finish(exchange(&Request::SetLanEnabled { enabled }).await?)
+}
+
+/// Mint a one-time remote-setup code for another device on the LAN.
+#[tauri::command]
+pub async fn mint_remote_setup_code() -> Result<Response, GuiError> {
+    finish(exchange(&Request::MintRemoteSetupCode).await?)
+}
+
+/// The sites open on the LAN, with their ports, URLs and warnings.
+#[tauri::command]
+pub async fn list_lan_sites() -> Result<Response, GuiError> {
+    finish(exchange(&Request::ListLanSites).await?)
+}
+
+/// Open a site on its own LAN port, or close it.
+#[tauri::command]
+pub async fn set_site_lan(site: String, open: bool) -> Result<Response, GuiError> {
+    finish(exchange(&Request::SetSiteLan { site, open }).await?)
+}
+
+/// An SVG QR code for `text` (a LAN or share URL), so the webview needs no QR
+/// library of its own.
+#[tauri::command]
+pub fn qr_svg(text: String) -> Result<String, GuiError> {
+    qr_svg_of(&text)
+}
+
+fn qr_svg_of(text: &str) -> Result<String, GuiError> {
+    use qrcode::render::svg;
+    let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::M)
+        .map_err(|e| GuiError::internal(e.to_string()))?;
+    Ok(code
+        .render::<svg::Color<'_>>()
+        .min_dimensions(160, 160)
+        .dark_color(svg::Color("#000000"))
+        .light_color(svg::Color("#ffffff"))
+        .quiet_zone(true)
+        .build())
 }
 
 // ── services (databases / caches) ────────────────────────────────────────────
@@ -663,6 +955,11 @@ pub async fn change_service_version(
     version: String,
 ) -> Result<Response, GuiError> {
     finish(exchange(&Request::ChangeServiceVersion { service, version }).await?)
+}
+
+#[tauri::command]
+pub async fn update_service(service: String) -> Result<Response, GuiError> {
+    finish(exchange(&Request::UpdateService { service }).await?)
 }
 
 #[tauri::command]
@@ -772,6 +1069,18 @@ pub async fn list_databases(service: String) -> Result<Response, GuiError> {
     finish(exchange(&Request::ListDatabases { service }).await?)
 }
 
+/// Mint a single-use Adminer login URL for a running SQL service.
+#[tauri::command]
+pub async fn open_adminer(service: String, database: Option<String>) -> Result<Response, GuiError> {
+    finish(exchange(&Request::OpenAdminer { service, database }).await?)
+}
+
+/// Move a web tool (only `adminer`) to another `.test` domain.
+#[tauri::command]
+pub async fn set_web_tool_domain(tool: String, domain: String) -> Result<Response, GuiError> {
+    finish(exchange(&Request::SetWebToolDomain { tool, domain }).await?)
+}
+
 #[tauri::command]
 pub async fn drop_database(service: String, name: String) -> Result<Response, GuiError> {
     finish(exchange(&Request::DropDatabase { service, name }).await?)
@@ -804,9 +1113,86 @@ pub async fn restore_database(
             service,
             name,
             path: PathBuf::from(path),
+            replace: true,
+            skip_snapshot: false,
         })
         .await?,
     )
+}
+
+/// Start a gzip snapshot of a database as a job.
+#[tauri::command]
+pub async fn create_db_snapshot(
+    service: String,
+    name: String,
+    snapshot_name: Option<String>,
+) -> Result<Response, GuiError> {
+    finish(
+        exchange(&Request::CreateDbSnapshot {
+            service,
+            name,
+            snapshot_name,
+        })
+        .await?,
+    )
+}
+
+/// List a database's snapshots, newest first, with the keep-count.
+#[tauri::command]
+pub async fn list_db_snapshots(service: String, name: String) -> Result<Response, GuiError> {
+    finish(exchange(&Request::ListDbSnapshots { service, name }).await?)
+}
+
+/// Restore a snapshot as a job. The daemon saves the database's current state
+/// as a snapshot, then drops and recreates it.
+#[tauri::command]
+pub async fn restore_db_snapshot(
+    service: String,
+    name: String,
+    id: String,
+) -> Result<Response, GuiError> {
+    finish(
+        exchange(&Request::RestoreDbSnapshot {
+            service,
+            name,
+            id,
+            skip_snapshot: false,
+        })
+        .await?,
+    )
+}
+
+/// Delete one snapshot of a database.
+#[tauri::command]
+pub async fn delete_db_snapshot(
+    service: String,
+    name: String,
+    id: String,
+) -> Result<Response, GuiError> {
+    finish(exchange(&Request::DeleteDbSnapshot { service, name, id }).await?)
+}
+
+/// Import a `.sql` or `.sql.gz` file into a database as a job.
+#[tauri::command]
+pub async fn import_database(
+    service: String,
+    name: String,
+    path: String,
+) -> Result<Response, GuiError> {
+    finish(
+        exchange(&Request::ImportDatabase {
+            service,
+            name,
+            path: PathBuf::from(path),
+        })
+        .await?,
+    )
+}
+
+/// Set how many unnamed snapshots are kept per database.
+#[tauri::command]
+pub async fn set_db_snapshot_keep(keep: u32) -> Result<Response, GuiError> {
+    finish(exchange(&Request::SetDbSnapshotKeep { keep }).await?)
 }
 
 // ── S3 storage (versitygw) ─────────────────────────────────────────────────
@@ -897,6 +1283,49 @@ pub async fn set_symlink_protection(enabled: bool) -> Result<Response, GuiError>
 #[tauri::command]
 pub async fn set_mcp_enabled(enabled: bool) -> Result<Response, GuiError> {
     finish(exchange(&Request::SetMcpEnabled { enabled }).await?)
+}
+
+/// The language the desktop app is rendering in (seeded from config or the OS,
+/// then kept in step with the daemon), so a webview can localise its first
+/// paint without waiting for a status poll.
+#[tauri::command]
+pub fn client_language() -> String {
+    crate::language::get().as_str().to_owned()
+}
+
+/// Persist a new interface language in the daemon, then switch the tray, the
+/// native menus and every webview to it.
+#[tauri::command]
+pub async fn set_language(
+    app: tauri::AppHandle,
+    language: yerd_core::Language,
+) -> Result<Response, GuiError> {
+    let resp = finish(exchange(&Request::SetLanguage { language }).await?)?;
+    crate::language::observe(&app, language);
+    crate::tray::spawn_refresh(app);
+    Ok(resp)
+}
+
+/// Like [`set_language`], for first-run onboarding: while the daemon is down
+/// the choice applies to the app at once and is saved to the daemon when it
+/// comes up.
+#[tauri::command]
+pub async fn choose_language(
+    app: tauri::AppHandle,
+    language: yerd_core::Language,
+) -> Result<(), GuiError> {
+    match exchange(&Request::SetLanguage { language }).await {
+        Err(e) if e.code == "unreachable" => {
+            crate::language::queue(&app, language);
+            Ok(())
+        }
+        reply => {
+            finish(reply?)?;
+            crate::language::observe(&app, language);
+            crate::tray::spawn_refresh(app);
+            Ok(())
+        }
+    }
 }
 
 // ── outbound proxy ─────────────────────────────────────────────────────────
@@ -996,6 +1425,32 @@ pub async fn unelevate(target: String) -> Result<(), GuiError> {
     crate::elevate::run("unelevate", &target).await
 }
 
+/// Check a TLD change with the daemon. Side-effect free; the reply is `Ok` or
+/// the daemon's typed reason the change would be refused.
+#[tauri::command]
+pub async fn check_tld(tld: String) -> Result<Response, GuiError> {
+    finish(
+        exchange(&Request::SetTld {
+            tld,
+            stage: TldChangeStage::Check,
+        })
+        .await?,
+    )
+}
+
+/// Change the TLD by running `yerd tld set <tld>` under OS elevation. The
+/// elevated CLI drives the change and waits for the daemon to restart onto it.
+#[tauri::command]
+pub async fn change_tld(tld: String) -> Result<(), GuiError> {
+    let tld = selectable_tld(&tld)?;
+    crate::elevate::run_tld(&tld).await
+}
+
+/// Validate a user-chosen TLD before it reaches the elevation argv.
+fn selectable_tld(raw: &str) -> Result<Tld, GuiError> {
+    Tld::new_selectable(raw).map_err(|e| GuiError::daemon("invalid_setting", e.to_string()))
+}
+
 /// Trust the local CA for the current user, in-process (macOS only). Unlike
 /// `elevate("trust")` this needs no root and prompts as "Yerd"; see `mac_trust`.
 ///
@@ -1080,11 +1535,100 @@ pub async fn dumps_status() -> Result<Response, GuiError> {
     finish(exchange(&Request::DumpsStatus).await?)
 }
 
+// ── insights (per-site request performance) ─────────────────────────────────
+
+#[tauri::command]
+pub async fn insights_status() -> Result<Response, GuiError> {
+    finish(exchange(&Request::InsightsStatus).await?)
+}
+
+#[tauri::command]
+pub async fn set_insights_enabled(site: String, enabled: bool) -> Result<Response, GuiError> {
+    finish(exchange(&Request::SetInsightsEnabled { site, enabled }).await?)
+}
+
+#[tauri::command]
+pub async fn set_insights_thresholds(
+    thresholds: yerd_ipc::InsightsThresholds,
+) -> Result<Response, GuiError> {
+    finish(exchange(&Request::SetInsightsThresholds { thresholds }).await?)
+}
+
+#[tauri::command]
+pub async fn insights_overview(
+    site: String,
+    range: yerd_ipc::InsightsRange,
+) -> Result<Response, GuiError> {
+    finish(exchange(&Request::InsightsOverview { site, range }).await?)
+}
+
+#[tauri::command]
+pub async fn list_insights_requests(
+    site: String,
+    range: yerd_ipc::InsightsRange,
+    query: Option<String>,
+    sort: yerd_ipc::InsightsSort,
+    limit: u32,
+) -> Result<Response, GuiError> {
+    finish(
+        exchange(&Request::ListInsightsRequests {
+            site,
+            range,
+            query,
+            sort,
+            limit,
+        })
+        .await?,
+    )
+}
+
+#[tauri::command]
+pub async fn get_insights_request(
+    site: String,
+    request_id: String,
+    ts_ms: u64,
+) -> Result<Response, GuiError> {
+    finish(
+        exchange(&Request::GetInsightsRequest {
+            site,
+            request_id,
+            ts_ms,
+        })
+        .await?,
+    )
+}
+
+#[tauri::command]
+pub async fn dismiss_insights_issue(
+    site: String,
+    key: String,
+    dismissed: bool,
+) -> Result<Response, GuiError> {
+    finish(
+        exchange(&Request::DismissInsightsIssue {
+            site,
+            key,
+            dismissed,
+        })
+        .await?,
+    )
+}
+
+#[tauri::command]
+pub async fn clear_insights(site: String) -> Result<Response, GuiError> {
+    finish(exchange(&Request::ClearInsights { site }).await?)
+}
+
 // ── dev tools (composer / node / bun) ────────────────────────────────────────
 
 #[tauri::command]
 pub async fn list_tools() -> Result<Response, GuiError> {
     finish(exchange(&Request::ListTools).await?)
+}
+
+#[tauri::command]
+pub async fn check_tool_updates() -> Result<Response, GuiError> {
+    finish(exchange(&Request::CheckToolUpdates).await?)
 }
 
 #[tauri::command]
@@ -1107,7 +1651,6 @@ pub async fn set_tool_path(tool: String, path: Option<String>) -> Result<Respons
     finish(exchange(&Request::SetToolPath { tool, path }).await?)
 }
 
-// ── tunnels (Cloudflare Tunnel integration) ──────────────────────────────────
 // ── Node versions ────────────────────────────────────────────────────────────
 
 /// Installed Node releases with their default marker, update, and uninstall effects.
@@ -1122,7 +1665,7 @@ pub async fn available_node() -> Result<Response, GuiError> {
     finish(exchange(&Request::AvailableNode).await?)
 }
 
-/// Install a Node release as a background job; `update` may move the global default.
+/// Install a Node release as a background job; `update` replaces the older patch.
 #[tauri::command]
 pub async fn install_node_streamed(version: String, update: bool) -> Result<Response, GuiError> {
     finish(exchange(&Request::InstallNodeStreamed { version, update }).await?)
@@ -1319,6 +1862,13 @@ pub async fn job_status(job_id: String, cursor: u64) -> Result<Response, GuiErro
 #[tauri::command]
 pub async fn job_cancel(job_id: String) -> Result<Response, GuiError> {
     finish(exchange(&Request::JobCancel { job_id }).await?)
+}
+
+/// Start a Tinker run of `code` in `site`'s application context; replies with
+/// the job to poll via [`job_status`].
+#[tauri::command]
+pub async fn run_tinker(site: String, code: String) -> Result<Response, GuiError> {
+    finish(exchange(&Request::RunTinker { site, code }).await?)
 }
 
 // ── host helpers ───────────────────────────────────────────────────────────
@@ -1597,60 +2147,58 @@ fn write_mail_attachment_file(
 /// Kept local to avoid a new dependency for this one host helper (mirrors the
 /// encoder in `yerd-mail`'s MIME path).
 fn base64_decode(input: &str) -> Result<Vec<u8>, GuiError> {
-    fn sextet(c: u8) -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-
     let raw = input.as_bytes();
     if raw.len() % 4 != 0 {
-        return Err(GuiError::internal("attachment data is not valid base64"));
+        return Err(invalid_base64());
     }
     let mut out = Vec::with_capacity(raw.len() / 4 * 3);
     let quartets = raw.len() / 4;
     for (i, chunk) in raw.chunks_exact(4).enumerate() {
-        let [c0, c1, c2, c3] = <[u8; 4]>::try_from(chunk)
-            .map_err(|_| GuiError::internal("attachment data is not valid base64"))?;
-        let pad2 = c2 == b'=';
-        let pad3 = c3 == b'=';
-        if pad2 && !pad3 {
-            return Err(GuiError::internal("attachment data is not valid base64"));
-        }
-        let is_last = i + 1 == quartets;
-        if (pad2 || pad3) && !is_last {
-            return Err(GuiError::internal("attachment data is not valid base64"));
-        }
-        let s0 =
-            sextet(c0).ok_or_else(|| GuiError::internal("attachment data is not valid base64"))?;
-        let s1 =
-            sextet(c1).ok_or_else(|| GuiError::internal("attachment data is not valid base64"))?;
-        let s2 = if pad2 {
-            0
-        } else {
-            sextet(c2).ok_or_else(|| GuiError::internal("attachment data is not valid base64"))?
-        };
-        let s3 = if pad3 {
-            0
-        } else {
-            sextet(c3).ok_or_else(|| GuiError::internal("attachment data is not valid base64"))?
-        };
-        let n =
-            (u32::from(s0) << 18) | (u32::from(s1) << 12) | (u32::from(s2) << 6) | u32::from(s3);
-        out.push(((n >> 16) & 0xff) as u8);
-        if !pad2 {
-            out.push(((n >> 8) & 0xff) as u8);
-        }
-        if !pad3 {
-            out.push((n & 0xff) as u8);
-        }
+        decode_quartet(chunk, i + 1 == quartets, &mut out)?;
     }
     Ok(out)
+}
+
+fn invalid_base64() -> GuiError {
+    GuiError::internal("attachment data is not valid base64")
+}
+
+fn base64_sextet(c: u8) -> Result<u8, GuiError> {
+    match c {
+        b'A'..=b'Z' => Ok(c - b'A'),
+        b'a'..=b'z' => Ok(c - b'a' + 26),
+        b'0'..=b'9' => Ok(c - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(invalid_base64()),
+    }
+}
+
+/// Decode one four-character group into `out`. `=` padding may only end the
+/// `is_last` group, and a padded third character needs a padded fourth.
+fn decode_quartet(chunk: &[u8], is_last: bool, out: &mut Vec<u8>) -> Result<(), GuiError> {
+    let [c0, c1, c2, c3] = <[u8; 4]>::try_from(chunk).map_err(|_| invalid_base64())?;
+    let pad2 = c2 == b'=';
+    let pad3 = c3 == b'=';
+    if pad2 && !pad3 {
+        return Err(invalid_base64());
+    }
+    if (pad2 || pad3) && !is_last {
+        return Err(invalid_base64());
+    }
+    let s0 = base64_sextet(c0)?;
+    let s1 = base64_sextet(c1)?;
+    let s2 = if pad2 { 0 } else { base64_sextet(c2)? };
+    let s3 = if pad3 { 0 } else { base64_sextet(c3)? };
+    let n = (u32::from(s0) << 18) | (u32::from(s1) << 12) | (u32::from(s2) << 6) | u32::from(s3);
+    out.push(((n >> 16) & 0xff) as u8);
+    if !pad2 {
+        out.push(((n >> 8) & 0xff) as u8);
+    }
+    if !pad3 {
+        out.push((n & 0xff) as u8);
+    }
+    Ok(())
 }
 
 fn safe_attachment_filename(name: &str) -> String {
@@ -1681,6 +2229,14 @@ mod tests {
 
     use yerd_platform::{FakeIdeLauncher, FakeSystemOpener, LaunchTarget};
 
+    #[test]
+    fn qr_svg_renders_an_svg_document() {
+        let svg = qr_svg_of("http://192.168.1.4:7400").unwrap();
+        assert!(svg.contains("<svg"), "{svg}");
+        assert!(svg.contains("#000000"));
+        assert!(svg.contains("#ffffff"));
+    }
+
     fn detected(id: &'static str, display_name: &'static str) -> DetectedIde {
         DetectedIde {
             id,
@@ -1691,6 +2247,7 @@ mod tests {
 
     fn site_entry(name: &str, root: &str) -> SiteEntry {
         SiteEntry {
+            php_pinned: false,
             site: yerd_core::Site::linked(name, PathBuf::from(root), PhpVersion::new(8, 3))
                 .expect("valid site"),
             is_wordpress: false,
@@ -1702,6 +2259,7 @@ mod tests {
             favourite: false,
             framework: None,
             added_at: None,
+            lan_port: None,
         }
     }
 
@@ -1836,6 +2394,29 @@ mod tests {
         assert_eq!(
             err.message,
             "project path is not a directory: /path/that/does/not/exist"
+        );
+    }
+
+    #[test]
+    fn selectable_tld_rejects_unsafe_and_public_labels() {
+        for raw in [
+            "com", "a;b", "a\"b", "a b", "local", "dev.test", "", "123", "0x1f",
+        ] {
+            let err = selectable_tld(raw).expect_err(raw);
+            assert_eq!(err.code, "invalid_setting", "{raw}");
+        }
+    }
+
+    #[test]
+    fn selectable_tld_lowercases_a_private_label() {
+        assert_eq!(selectable_tld("Yerd").unwrap().as_str(), "yerd");
+    }
+
+    #[test]
+    fn code_str_renders_tld_elevation_required() {
+        assert_eq!(
+            code_str(&ErrorCode::TldElevationRequired),
+            "tld_elevation_required"
         );
     }
 

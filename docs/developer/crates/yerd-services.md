@@ -3,7 +3,7 @@
 `yerd-services` owns Yerd's **local database and cache services**: installing
 prebuilt service binaries, supervising one instance per engine, reporting their
 live state, and performing SQL database administration (create / drop / list /
-backup / restore). It is the services counterpart to [`yerd-php`](./yerd-php) and
+backup / restore / import / snapshots). It is the services counterpart to [`yerd-php`](./yerd-php) and
 is structured the same way - every *decision* is pure and unit-testable; every
 byte of I/O sits behind the [`yerd-supervise`](./yerd-supervise) trait seams.
 
@@ -21,6 +21,20 @@ Meilisearch (`meilisearch`, `Search`) and Laravel Reverb (`reverb:<site>`,
 `AppServer` - one instance per linked Laravel site, running against that site's
 PHP rather than a downloaded binary). Both are argv/env driven, so both accept
 no [configuration overrides](#configuration-overrides).
+
+MongoDB (`mongodb`, `Document`, port 27017, server binary `mongod`) is
+argv-driven too and accepts no overrides. It is the one engine whose builds do
+not come from Yerd's own listing: its `release_source()` is
+`ReleaseSource::MongoDbFeed`, and the pure [`mongodb.rs`](#mongodb-rs-mongodb-s-own-feeds-pure)
+module reads MongoDB's downloads feeds instead. Its datadir is
+`DatadirScope::ReleaseLine` (`data-<major>.<minor>`, for example `data-8.0`;
+`data-<major>` for a label with no minor), one per release line, because mongod
+only opens data whose `featureCompatibilityVersion` its own or the previous
+release line wrote. Readiness is a TCP connect, and the
+install bundles the official `mongosh` into the same `bin/` so the client-shim
+machinery links it like any other engine's client. `ServiceKind::Document`
+exists so it never claims the SQL `Database` surface (`as_database()` is `None`,
+so `supports_databases` is false).
 
 ::: info Redis is served by Valkey
 The "Redis" slot is filled by **Valkey** - the BSD-licensed fork - because Redis
@@ -49,6 +63,7 @@ src/
 ├── database.rs       # pure SQL-admin logic (name validation, quoting, argv)
 ├── config_render.rs  # pure config rendering (redis.conf / my.cnf / postgresql.conf)
 ├── release.rs        # pure artifact resolution from the hosted listing
+├── mongodb.rs        # pure MongoDB feed parsing, build choice, SHA-256 check
 ├── version.rs        # version labels + on-disk path layout; discover_installed
 ├── port.rs           # candidate_ports - free-port selection for a new instance
 ├── health.rs         # readiness probes (Redis PING, MySQL/Postgres handshake)
@@ -56,7 +71,7 @@ src/
 └── error.rs          # ServiceError
 ```
 
-Pure modules: `service`, `database`, `config_render`, `release`, plus the path
+Pure modules: `service`, `database`, `config_render`, `release`, `mongodb`, plus the path
 builders in `version` and `error`. I/O lives in `manager` (spawning, fs, ports),
 `health` (sockets), and `version::discover_installed`.
 
@@ -95,11 +110,14 @@ never through a shell.
   `[A-Za-z0-9_]`. Returns `DbNameError` (`Empty`, `TooLong`, `BadStart`,
   `BadChar(char)`). This policy applies only to databases Yerd creates.
 - **`validate_existing_db_name(name)`** - accepts engine-created names selected
-  for drop, backup, or restore, including whitespace, punctuation, Unicode, and
-  quoting characters. It rejects only empty strings and embedded NUL characters.
+  for drop, backup, restore, import, or snapshots, including whitespace,
+  punctuation, Unicode, and quoting characters. It rejects only empty strings and
+  embedded NUL characters. A restore or import that has to create a missing
+  database still applies `validate_db_name` to it.
 - **`is_system_database(service, name)`** - case-insensitive guard. MySQL/MariaDB:
   `information_schema`, `performance_schema`, `mysql`, `sys`; Postgres: `postgres`,
-  `template0`, `template1`. System databases cannot be dropped or restored over.
+  `template0`, `template1`. System databases cannot be dropped, restored over
+  (restore drops and recreates its target), or imported into.
 - **`quote_ident(service, name)`** - backticks for MySQL/MariaDB, double-quotes
   for Postgres (each doubling the quote char).
 - **`create_sql` / `drop_sql` / `list_sql`** - per-engine statements. Postgres
@@ -113,6 +131,35 @@ never through a shell.
   dump binary.
 - **`parse_db_list(service, stdout)`** - decodes hexadecimal names, filters system
   DBs, sorts, and deduplicates without altering database names.
+- **`format_for_path(path)` / `check_source_format(expected, head)`** - pick
+  `SqlFileFormat::{Plain, Gzip}` from a `.gz` extension, and check a source file's
+  first bytes against it (gzip magic `1f 8b`) so a mis-named file is refused
+  before a restore drops anything (`SourceFormatError`). `looks_like_sql_text`
+  then checks the first 8 KiB of decoded content: no NUL byte and no archive or
+  compression magic, and not empty or all whitespace unless the caller allows it
+  (only a replacing restore refuses such a file).
+
+## `snapshot.rs` - database snapshot names, ids and retention (pure)
+
+Snapshot files live at `<data>/snapshots/<service>/<db segment>/<id>.sql.gz`, and the file
+name is the only metadata. `snapshot_id` / `format_stamp` build the id
+(`YYYYMMDDTHHMMSSmmmZ` UTC from Unix milliseconds the daemon passes in, plus
+`-<name>`; `SnapshotEntry::created_at` stays in seconds),
+`validate_snapshot_name` enforces `[A-Za-z0-9_-]{1,64}` starting alphanumeric,
+`db_dir_segment` / `snapshot_dir` make the database name a safe path segment
+that stays unique on case- and normalisation-insensitive filesystems (names of
+only `[a-z0-9_]` as is, any other name `x-` plus the lowercase hex of its UTF-8
+bytes, or `h-` plus the hex SHA-256 when that would exceed 255 bytes; an empty
+name is refused),
+`parse_snapshot_file` / `parse_snapshot_id` reject anything that isn't a valid
+finished snapshot (so `.yerd-part` files and traversal ids never match),
+`sort_newest_first` orders entries, and `prune_victims(entries, keep, protect)`
+picks the unnamed snapshots beyond the keep-count (named ones, and every id in
+`protect`, are never returned: the snapshot just taken, or a restore's safety
+snapshot and the snapshot being restored; protected ones still count toward
+`keep`).
+`format_utc_display` renders the CLI's CREATED column. Errors are
+`SnapshotError`.
 
 ## `config_render.rs` - pure config rendering
 
@@ -190,6 +237,50 @@ The daemon performs the actual HTTPS download (via the `Downloader` seam) and
 hands the bytes back; integrity rests on HTTPS to the host (there is no separate
 checksum sidecar for service builds).
 
+### Release sources
+
+Every `ServiceDefinition` names where its builds come from with
+`release_source()`. The default, `ReleaseSource::YerdListing`, is the
+`services.json` path above. `ReleaseSource::MongoDbFeed` (MongoDB only) sends
+the daemon's version listing and install to `bin/yerdd/src/mongodb_install.rs`,
+which uses the pure functions in `mongodb.rs`. A definition can also carry a
+`license_notice_id()`: the `yerd-i18n` message id of a licence notice
+(MongoDB's SSPL line, `common-mongodb-license-notice`). The CLI, the GUI Add
+Service dialog (via `AddableServiceType.license_notice`) and the `.yerd.toml`
+apply job render it in the user's language and show it before an install.
+
+## `mongodb.rs` - MongoDB's own feeds (pure)
+
+Yerd hosts nothing for MongoDB. Versions come from MongoDB's downloads feed
+(`MONGODB_FEED_URL`, `current.json`: the newest patch of each release line) and
+the shell from the `mongosh` feed (`MONGOSH_FEED_URL`). The daemon fetches the
+feeds and archives through `network::downloader`, reads `os-release`, and
+unpacks; this module only parses and decides:
+
+| Function | Purpose |
+| --- | --- |
+| `parse_os_release(text)` | `ID`, `ID_LIKE` and `VERSION_ID`, lowercased, from an `os-release` body. |
+| `server_versions(feed, host)` | Production releases with a community build for `host`, ascending. Empty on a malformed feed. |
+| `resolve_server(feed, version, host)` | The archive URL, SHA-256 and kind for an exact version. Errors `ListingParse` / `VersionUnavailable`. |
+| `shell_candidates(feed, host)` | Stable `mongosh` archives, newest first: a zip on macOS, the self-contained (non `-openssl`) tarball on Linux. The installer takes the first of up to three whose digest matches, because the feed has shipped a wrong digest for its newest release. |
+| `strip_archive_root` / `keep_server_member` / `keep_shell_member` | Map archive members under the install root, dropping `mongos` and `install_compass`. |
+| `verify_sha256(bytes, want, what)` | Errors `ServiceError::Integrity` on a mismatch. |
+
+Build choice: macOS takes the `base` `macos` build for the host arch. Linux takes
+the `targeted` build for the distro family found by `ID`, then `ID_LIKE`
+(Ubuntu, Debian, RHEL and rebuilds, Amazon Linux, SUSE), with RHEL hosts using
+the highest `rhel{M}{d}` not above their minor. When the host has no build of
+its own, the fallback is the lowest `ubuntuNNNN` at or above `ubuntu2204`, but
+only where it can run: an unrecognised distro (or no `os-release`), Ubuntu
+22.04 or later, Debian 12 or later (or Debian testing/unstable, which have no
+`VERSION_ID`), and Ubuntu or Debian derivatives found through `ID_LIKE` (their
+`VERSION_ID` is their own numbering). The RHEL family, Amazon Linux, SUSE and
+older Ubuntu or Debian releases never fall back, so a release line without
+their build is not listed and resolves `VersionUnavailable`. Enterprise and subscription
+editions are never picked, and an entry is only eligible when it carries a
+SHA-256 and its URL is on `SERVER_ARCHIVE_PREFIX` (or `SHELL_ARCHIVE_PREFIX`
+for the shell), so a feed entry can never point an install at another host.
+
 ## `version.rs` - layout & discovery
 
 `ServiceVersion` is an opaque, validated version label (services don't share PHP's
@@ -211,7 +302,7 @@ resolve their runtime data. The on-disk layout under `PlatformDirs`:
 
 ```text
 {data}/services/<id>/<version>/bin/<server_binary>   # the install (per version/label)
-{data}/services/<id>/data                  (or data-<major> for Postgres) # shared datadir
+{data}/services/<id>/data                  (data-<major> for Postgres, data-<major>.<minor> for MongoDB) # datadir
 {state}/services/<id>/<id>.conf            # rendered config
 {state}/services/<id>/<id>.log             # captured stdout/stderr
 {state}/services/<id>/conf.d/10-yerd.<ext> # rendered overrides (rewritten every start)
@@ -268,17 +359,29 @@ crate over IPC:
 - **`bin/yerdd/src/services.rs`** handles `ListServices`, `AvailableServices`
   (downloads the listing on demand), `InstallService` (download + unpack, then
   start), `ChangeServiceVersion` (install → restart → remove old,
-  keeping the datadir), `UninstallService` (optional `--purge` deletes data),
-  `StartService` / `StopService` (toggle the status-only `enabled` flag; boot
-  auto-start keys on installed versions, not this flag), `RestartService`,
+  keeping the datadir), `UninstallService` (optional `--purge` deletes data, refused with
+  `DatadirShared` while another installed version uses the same datadir),
+  `StartService` / `StopService` (start or stop now and
+  leave the `enabled` flag as it is; a missing entry is created with it on the
+  first time any setting is saved, unless the operation sets it explicitly, as
+  `SetServiceAutostart` does. Boot auto-start honours `enabled`, set with `SetServiceAutostart`), `RestartService`,
   `SetServicePort`, and `ServiceLogs`. The per-service status reports
   `supports_databases` from `ServiceKind`.
 - **`bin/yerdd/src/db_admin.rs`** is the I/O edge for database administration. It
   requires a *running* SQL engine with a client binary present, passes the pure
   SQL as a single argv element (no shell), streams `BackupDatabase` to a temp
-  sibling and atomically renames it (never truncating the target), and streams
-  `RestoreDatabase` into the client's stdin. Create uses the portable name
-  allowlist; drop/backup/restore use exact existing names after empty/NUL checks.
+  sibling and atomically renames it (never truncating the target), gzip-compressing
+  when the path ends in `.gz`. `RestoreDatabase` drops and recreates the target
+  (creating a missing one) and streams the file, gunzipped when it ends in `.gz`,
+  into the client's stdin. `ImportDatabase`, `CreateDbSnapshot` and
+  `RestoreDbSnapshot` run the same dump and replay core as `JobRegistry` jobs
+  with byte progress and cancel; snapshot directories are created `0700`. A
+  replacing restore (`RestoreDatabase` with `replace`, or `RestoreDbSnapshot`)
+  first dumps an existing target into an unnamed safety snapshot (next
+  millisecond on an id clash, a few times at most) unless `skip_snapshot`; a
+  failure or cancel there removes the part file and drops nothing. Create
+  uses the portable name allowlist; drop/backup/restore/import use exact existing
+  names after empty/NUL checks.
   Engine errors are classified into
   typed `ErrorCode`s (`AlreadyExists` / `NotFound` / `Internal`).
 
@@ -291,7 +394,10 @@ See [IPC Protocol](../ipc-protocol) for the full service/database message set.
 `DiscoveryIo`, `Init`, `Spawn`, `ConfigWrite`, `HealthCheckTimedOut`,
 `PermanentFailure`, `PortInUse`, `Bind`, `Kill`, `VersionUnavailable`,
 `UnsupportedPlatform`, `ListingParse`, `UnsupportedListingSchema`,
-`Download(DownloadError)`, and `Extract`.
+`Download(DownloadError)`, `Extract`, `Integrity` (a downloaded archive's
+SHA-256 doesn't match the one its feed published; MongoDB only), `Credentials`,
+and `DatadirShared` (a purge refused because another installed version still
+uses the same datadir).
 
 ::: tip Engine availability is a distribution question, not a code one
 All four engines are implemented end-to-end - supervision, init, config rendering,

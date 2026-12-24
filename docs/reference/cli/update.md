@@ -44,6 +44,10 @@ automated downgrade isn't implemented yet - it currently just says so.
 1. Persists the channel override, if `--edge`/`--stable` was given.
 2. Asks the daemon to check the channel (`yerd_ipc::Request::CheckUpdate`). If
    nothing is available, it reports and exits `0` - no download happens.
+   If the update server's data doesn't match its signature (for example a CDN
+   edge that hasn't caught up with a release yet), it reports that it couldn't
+   verify the update information and exits `1` without downloading anything.
+   Try again in a few minutes.
 3. Otherwise asks the daemon to download and verify the target release's
    artifact (`Request::StageUpdate`): the daemon fetches the platform-specific
    asset (macOS `.app.tar.gz`, Linux `.deb`/`.pkg.tar.zst`/`.rpm`, or the
@@ -112,6 +116,15 @@ reports a different directory with the staged update, or the registered
 daemon service (the systemd unit's `ExecStart=`, or the macOS LaunchDaemon's
 program) runs a `yerdd` from a different directory. Updating this install's
 files would leave that daemon on its old version.
+
+On Linux, a unit in `~/.config/systemd/user` is the registered service, since
+it shadows one that the system configuration provides. Without one, the
+check uses `/etc/systemd/user/yerd.service` through the command that systemd
+has loaded (`systemctl --user show yerd`), so a drop-in that replaces
+`ExecStart=` counts. A registered path that is a symlink to this install's
+`yerdd` passes. The system unit isn't checked when no systemd user manager
+answers, or when its command isn't a plain path to `yerdd` (a wrapper such as
+`env`), because there is nothing to compare.
 
 The CLI refuses to apply an update that belongs to the other kind of install:
 a desktop app `yerd` talking to a headless daemon is told to run the headless

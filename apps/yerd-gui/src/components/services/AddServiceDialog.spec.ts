@@ -58,6 +58,15 @@ const S3_TYPE = type({
   suggested_port: 7070,
 });
 
+const MONGODB_TYPE = type({
+  type_id: "mongodb",
+  display_name: "MongoDB",
+  available_versions: ["7.0.48", "8.0.38"],
+  default_port: 27017,
+  suggested_port: 27017,
+  license_notice: "MongoDB Community Server is licensed by MongoDB, Inc. under the SSPL.",
+});
+
 function site(name: string, laravel = true): SiteEntry {
   return { name, document_root: `/srv/${name}`, php: "8.4", secure: false, kind: "linked", is_laravel: laravel };
 }
@@ -136,6 +145,25 @@ describe("AddServiceDialog", () => {
     expect(w.find('[data-testid="next-free"]').exists()).toBe(false);
   });
 
+  it("offers only the newest patch of each line, base before -full, preselecting the newest base", async () => {
+    client.addableServiceTypes.mockResolvedValue([
+      type({
+        type_id: "postgres",
+        display_name: "PostgreSQL",
+        available_versions: ["17.10", "17.10-full", "17.12-full", "17.12", "18.4", "18.7-full", "18.7"],
+        latest_versions: ["17.12-full", "17.12", "18.7-full", "18.7"],
+        default_port: 5432,
+        suggested_port: 5432,
+      }),
+    ]);
+    const w = await mountDialog();
+    await pick(w, "postgres");
+    const picker = w.get('select[aria-label="Version"]');
+    const values = picker.findAll("option").map((o) => (o.element as HTMLOptionElement).value);
+    expect(values).toEqual(["17.12", "17.12-full", "18.7", "18.7-full"]);
+    expect((picker.element as HTMLSelectElement).value).toBe("18.7");
+  });
+
   it("offers Laravel sites without a Reverb as domains and names the site's PHP", async () => {
     const w = await mountDialog({ services: [reverbInstance("codestash")] });
     await pick(w, "reverb");
@@ -196,6 +224,17 @@ describe("AddServiceDialog", () => {
       { type_id: "versitygw", site: null, port: 7070, version: "1.7.0", autostart: false },
       "S3 (versitygw)",
     ]);
+  });
+
+  it("shows the licence notice only for a type that carries one", async () => {
+    client.addableServiceTypes.mockResolvedValue([...TYPES, MONGODB_TYPE]);
+    const w = await mountDialog();
+    await pick(w, "mongodb");
+    expect(w.get('[data-testid="license-notice"]').text()).toBe(
+      "MongoDB Community Server is licensed by MongoDB, Inc. under the SSPL.",
+    );
+    await pick(w, "meilisearch");
+    expect(w.find('[data-testid="license-notice"]').exists()).toBe(false);
   });
 
   it("locks every control and ignores dismissal while adding", async () => {

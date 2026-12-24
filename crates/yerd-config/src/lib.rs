@@ -16,6 +16,8 @@
 #![forbid(unsafe_code)]
 
 mod error;
+#[cfg(feature = "import")]
+pub mod import;
 mod io;
 mod migrate;
 mod parse;
@@ -23,6 +25,8 @@ mod project;
 mod schema;
 mod serialize;
 
+#[cfg(feature = "import")]
+pub use error::ImportError;
 pub use error::{ConfigError, MigrationErrorReason, ProjectError, ValidateErrorReason};
 pub use project::{
     ends_with_tld, extension_satisfied, newest_matching, normalise_module, plan, service_action,
@@ -31,10 +35,12 @@ pub use project::{
 };
 pub use schema::{
     AddedSection, Config, DomainDelta, DomainsSection, DumpsSection, ExtEntry, FavouritesSection,
-    GroupsSection, MailSection, NetworkSection, NgrokSettings, NodeSection, ParkedClaim,
-    ParkedSection, PhpSection, Ports, ResponseHeadersSection, ServiceInstance, ServicesSection,
-    SiteOverride, TunnelSection, DEFAULT_DNS_PORT, DEFAULT_DUMP_PORT, DEFAULT_MAIL_PORT,
-    RESERVED_GROUP_NAME,
+    GroupsSection, InsightsSection, InsightsThresholds, LanPortsSection, LaravelRustSection,
+    MailSection, NetworkSection, NgrokSettings, NodeSection, ParkedClaim, ParkedSection,
+    PhpSection, Ports, ResponseHeadersSection, ServiceInstance, ServicesSection, SiteOverride,
+    SiteProcessesConfigEntry, SiteProcessesSection, TunnelSection, WebToolSettings,
+    WebToolsSection, DEFAULT_DB_SNAPSHOT_KEEP, DEFAULT_DNS_PORT, DEFAULT_DUMP_PORT,
+    DEFAULT_MAIL_PORT, RESERVED_GROUP_NAME,
 };
 
 /// The on-disk schema version this crate writes. Bumped together with a new
@@ -140,8 +146,47 @@ pub use schema::{
 /// v32→v33 is a bare bump too. v34 added the optional `[added]` table
 /// ([`Config::added`]) of per-site added times; v33→v34 is structural because
 /// it copies the parked roots into `[added] baseline_pending` so existing parked
-/// sites are recorded as undated rather than recently added.
+/// sites are recorded as undated rather than recently added. v35 added the
+/// optional `[insights]` table ([`Config::insights`]) and turned
+/// `[dumps] enabled` on by default; v34→v35 is structural because it forces
+/// `dumps.enabled = true` once, overriding an explicit `false`.
+///
+/// v36 added the optional `[site_processes]` table ([`Config::site_processes`])
+/// of per-site on-demand process definitions and the optional
+/// `[site_process_defaults]` table ([`Config::site_process_defaults`]) of
+/// user-tunable global defaults. Both default when absent, so v35→v36 is a bare
+/// bump.
+///
+/// v37 added the optional `[laravel_rust]` table ([`Config::laravel_rust`]) of
+/// per-site loopback ports for Laravel Rust sites. It defaults to empty when
+/// absent, so v36→v37 is a bare bump.
+///
+/// v38 added the optional `[laravel_go]` table ([`Config::laravel_go`]) of
+/// per-site loopback ports for Laravel Go sites. It defaults to empty when
+/// absent, so v37→v38 is a bare bump.
+///
+/// v39 added the optional top-level `language` scalar ([`Config::language`]),
+/// the user-interface language. A fresh install has no file and the daemon
+/// seeds it from the OS locale, but a pre-v39 file predates translations, so
+/// v38→v39 inserts `language = "en"` when absent to keep upgraders in English.
+///
+/// v40 added the optional top-level `db_snapshot_keep` scalar
+/// ([`Config::db_snapshot_keep`]), the global keep-count for unnamed database
+/// snapshots. It is `None` (the default of 10) when absent, so v39→v40 is a
+/// bare bump.
+///
+/// v41 added the optional `[web_tools]` table ([`Config::web_tools`]) of
+/// per-web-tool settings (today the Adminer domain). It defaults to empty when
+/// absent, so v40→v41 is a bare bump.
+///
+/// v42 added the optional `[lan_ports]` table ([`Config::lan_ports`]), the LAN
+/// port of each site opened on the LAN. It defaults to empty when absent, so
+/// v41→v42 is a bare bump.
+///
+/// v43 made `php` optional on a `[[linked]]` entry: without it the site
+/// follows `[php] default`. Existing entries keep theirs, so v42→v43 is a bare
+/// bump.
 ///
 /// The per-version detail, including how to hand-edit a file back down for an
 /// older binary, lives in `docs/developer/config-schema-history.md`.
-pub const CURRENT_VERSION: u32 = 34;
+pub const CURRENT_VERSION: u32 = 43;

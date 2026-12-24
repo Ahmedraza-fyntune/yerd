@@ -7,24 +7,31 @@ import { useRoute, useRouter } from "vue-router";
 import AppShell from "@/components/AppShell.vue";
 import DumpsWindowView from "@/views/DumpsWindowView.vue";
 import MailsViewerView from "@/views/MailsViewerView.vue";
+import TrayPanelView from "@/views/TrayPanelView.vue";
 import WelcomeView from "@/views/WelcomeView.vue";
 import Toaster from "@/components/ui/Toaster.vue";
 import Spinner from "@/components/ui/Spinner.vue";
 import { useDaemon } from "@/composables/useDaemon";
 import { useDaemonStart } from "@/composables/useDaemonStart";
 import { useOnboarding } from "@/composables/useOnboarding";
+import { getAppLifecycle } from "@/ipc/client";
+import { shouldAutoStartDaemon } from "@/lib/settings";
 import { useShortcuts } from "@/lib/shortcuts/useShortcuts";
 import { sitesIntent } from "@/lib/shortcuts/sitesIntent";
 
-// The auxiliary "dumps" and "mails" windows render standalone viewers with no app
-// shell and must NOT run the daemon poller or the first-run auto-start (the main
-// window owns both). Branch on the window label, not the route (which is racy at
-// first paint: Vue Router's initial navigation is async, so `route.meta` is still
-// empty on first render and a route-based check would briefly fall through to the
-// main AppShell).
+// The auxiliary "dumps" and "mails" windows and the "tray-panel" quick panel
+// render standalone views with no app shell and must NOT run this component's
+// daemon poller or the first-run auto-start (the main window owns both). The
+// dumps window starts its own slow status poll in DumpsWindowView so it follows a
+// TLD change; the tray panel polls its own status and sites while shown; the
+// mails window polls nothing. Branch on the window label, not the route (which
+// is racy at first paint: Vue Router's initial navigation is async, so
+// `route.meta` is still empty on first render and a route-based check would
+// briefly fall through to the main AppShell).
 const windowLabel = getCurrentWindow().label;
 const isDumpsWindow = windowLabel === "dumps";
 const isMailsWindow = windowLabel === "mails";
+const isTrayPanel = windowLabel === "tray-panel";
 
 if (isDumpsWindow) useShortcuts("dumps");
 else if (isMailsWindow) useShortcuts("mails");
@@ -51,9 +58,23 @@ const standalone = computed(() => route.meta.standalone === true);
 // showing a static "not running" screen until a manual click retries it.
 // `useDaemonStart` is acquired here rather than at setup-time: unlike
 // `useDaemon`, merely calling it registers a `daemon-start-phase` listener as a
-// side effect, and this path never runs for the dumps/mails windows.
+// side effect, and this path never runs for the dumps/mails windows. The start
+// is skipped when the user turned off "start the daemon with the app"
+// (see `shouldAutoStartDaemon`); DaemonDownHero's Start button remains. Known
+// exception: on macOS the first launch after an update can still start the
+// daemon once, because the host's self-repair re-registers it from the new
+// bundle.
 async function autoStart(): Promise<void> {
   await useDaemonStart().start();
+}
+
+/** The "start the daemon with the app" preference, or `null` if it can't be read. */
+async function readStartWithApp(): Promise<boolean | null> {
+  try {
+    return (await getAppLifecycle()).startDaemonWithApp;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -86,16 +107,17 @@ async function registerTrayNav(): Promise<void> {
 }
 
 onMounted(async () => {
-  if (isDumpsWindow || isMailsWindow || standalone.value) return;
+  if (isDumpsWindow || isMailsWindow || isTrayPanel || standalone.value) return;
   start(4000);
   await registerTrayNav();
   const { reachable } = await probe();
   if (needsOnboarding.value) return;
-  if (!reachable) await autoStart();
+  const startWithApp = reachable ? null : await readStartWithApp();
+  if (shouldAutoStartDaemon(reachable, startWithApp)) await autoStart();
 });
 
 onUnmounted(() => {
-  if (isDumpsWindow || isMailsWindow || standalone.value) return;
+  if (isDumpsWindow || isMailsWindow || isTrayPanel || standalone.value) return;
   stop();
   unlistenNav?.();
   unlistenSitesIntent?.();
@@ -108,6 +130,8 @@ onUnmounted(() => {
   <!-- The standalone mails window renders its viewer directly (no SideNav).
        Branch on the window label, not the route, to avoid the first-paint race. -->
   <MailsViewerView v-else-if="isMailsWindow" />
+  <!-- The tray quick panel, also branched on the window label. -->
+  <TrayPanelView v-else-if="isTrayPanel" />
   <!-- Other standalone routes render bare - no shell. -->
   <RouterView v-else-if="standalone" />
   <!-- First-run probe in flight: a brief splash so we never flash the wrong

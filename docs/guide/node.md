@@ -8,9 +8,9 @@ One release is the **global default**; a project can ask for another with an
 
 ## In the desktop app
 
-Open the **Node** page from the sidebar (under **Environment**):
+Open the **Node** page from the sidebar:
 
-<ThemedImage light="/images/node-versions-light.png" dark="/images/node-versions-dark.png" alt="The Node page: Node 24.11.1 (the default, LTS Krypton, used by 7 sites) and Node 22.21.0 (LTS Jod, 2 sites), the How a site picks its Node card, and Sites not on the default listing api.test and crm.test on Node 22 and legacy-app.test with Node 18 missing" />
+<ThemedImage light="/images/node-versions-light.webp" dark="/images/node-versions-dark.webp" alt="The Node page: Node 24.11.1 (the default, LTS Krypton, used by 7 sites) and Node 22.21.0 (LTS Jod, 2 sites), the How a site picks its Node card, and Sites not on the default listing api.test and crm.test on Node 22 and legacy-app.test with Node 18 missing" />
 
 - **Refresh** and **Install** sit in the page toolbar. A banner notes that bare
   `node`, `npm` and `npx` always use the global default.
@@ -38,15 +38,19 @@ Open the **Node** page from the sidebar (under **Environment**):
   aren't offered. If the release schedule can't be fetched the list still
   loads, without EOL badges.
 
-<ThemedImage light="/images/node-install-light.png" dark="/images/node-install-dark.png" alt="The Install a Node version dialog, with the exact-version and end-of-life switches and Node 26 (LTS Lithium) preselected" />
+<ThemedImage light="/images/node-install-light.webp" dark="/images/node-install-dark.webp" alt="The Install a Node version dialog, with the exact-version and end-of-life switches and Node 26 (LTS Lithium) preselected" />
 
 - Installs run in the background with a live log; **Hide** closes it while the
   install keeps going, and the operations indicator keeps tracking it. Other version actions are disabled until the
   install finishes. The first install becomes the global default.
-- **Update** installs the newest patch of that major alongside the old one. The
-  global default moves to it only when the default currently resolves to an
-  older patch of that major. Saved site preferences are never changed, and the
-  old patch stays installed.
+- **Update** installs the newest patch of that major and replaces the old one:
+  the global default and saved site preferences that named the old version move
+  to the new patch, then the old patch is uninstalled. A project `.nvmrc` or
+  `.node-version` pinning the old exact version shows the usual install hint.
+  The first time Yerd starts after upgrading, it keeps only the newest
+  installed patch of each major, removing every older side-by-side patch (not
+  only ones left by earlier Updates); saved preferences that named a removed
+  patch move to the kept one.
 - **Uninstall** removes a single release. While other releases are installed, a
   release can't be removed if the global default would then resolve to nothing
   (for example an exact default naming it) - set another default first. Removing the last release is allowed and clears the default. Saved site
@@ -69,13 +73,13 @@ automatically: when the project file or saved preference names a version that
 isn't installed, the row shows the error with an **Install Node X** button that
 installs it right there (with live progress), and a link to the Node page.
 
-<ThemedImage light="/images/node-site-selectversion-light.png" dark="/images/node-site-selectversion-dark.png" alt="The inspector for api.test: Node version 24 saved as a preference, with a warning that the project's .nvmrc (22) takes precedence" />
+<ThemedImage light="/images/node-site-selectversion-light.webp" dark="/images/node-site-selectversion-dark.webp" alt="The inspector for api.test: Node version 24 saved as a preference, with a warning that the project's .nvmrc (22) takes precedence" />
 
 When you create a Laravel site from **New site**, its Options step has a **Node
 version** picker once two or more releases are installed: the build uses that
 release and it's saved as the new site's preference.
 
-<ThemedImage light="/images/node-newsite-version-light.png" dark="/images/node-newsite-version-dark.png" alt="The New Laravel site Options step with Node 22.21.0 picked as the Node version" />
+<ThemedImage light="/images/node-newsite-version-light.webp" dark="/images/node-newsite-version-dark.webp" alt="The New Laravel site Options step with Node 22.21.0 picked as the Node version" />
 
 ## From the command line
 

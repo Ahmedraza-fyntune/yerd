@@ -47,6 +47,13 @@ pub struct StatusReport {
     /// Whether the OS resolver routes `*.<tld>` to Yerd. `None` = the probe
     /// could not determine it (treat as "unknown", **not** as `false`).
     pub resolver_installed: Option<bool>,
+    /// The address the configured TLD's resolver file points at, set only when
+    /// that differs from [`Self::dns_addr`] (a stale or foreign resolver).
+    /// `None`/absent when the file points at Yerd, is missing, or is
+    /// unreadable. `#[serde(default, skip_serializing_if)]` keeps the wire
+    /// additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolver_points_to: Option<String>,
     /// Whether a privileged-port redirect is active so 80/443 reach the
     /// daemon's rootless ports (the macOS launchd port forwarder). `Some(true)` lets the doctor
     /// treat a port *fallback* as satisfied; `None` = not applicable (Linux,
@@ -191,6 +198,33 @@ pub struct StatusReport {
     /// wire additive.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub node_updates: u32,
+    /// Installed, Yerd-managed tools (Node excluded) with a newer release, from
+    /// the daemon's cached check (no network). Omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub tool_updates: u32,
+    /// Installed service engines with a newer patch label on their release
+    /// line, from the daemon's cached check (no network). Omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub service_updates: u32,
+    /// Unix seconds of the last tool update check; `None` if never checked
+    /// since the daemon started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_checked_at: Option<u64>,
+    /// The user-interface language the daemon renders in, which clients
+    /// follow. The daemon always sends it; `None` only comes from an older
+    /// daemon that lacks the key, and clients then keep their own language.
+    /// `#[serde(default, skip_serializing_if)]` keeps the wire additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<yerd_core::Language>,
+}
+
+impl StatusReport {
+    /// The language to render this report's text in: [`Self::language`],
+    /// else English.
+    #[must_use]
+    pub fn lang(&self) -> yerd_core::Language {
+        self.language.unwrap_or_default()
+    }
 }
 
 /// Destination ports `(http, https)` an installed macOS port forwarder (or
@@ -464,9 +498,10 @@ pub enum ServiceRunState {
 /// [`StatusReport::services`]. Every field is integer-only / string / bool so
 /// the enclosing `Response` keeps its `Eq` derive (no floats on the wire).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ServiceStatus {
-    /// Stable service id (`"redis"`, `"mysql"`, `"mariadb"`, `"postgres"`, `"meilisearch"`,
-    /// `"versitygw"`).
+    /// Stable service id (`"redis"`, `"mysql"`, `"mariadb"`, `"postgres"`, `"mongodb"`,
+    /// `"meilisearch"`, `"versitygw"`).
     pub service: String,
     /// Human-facing label (`"Redis (Valkey)"`, `"PostgreSQL"`, …).
     pub display_name: String,
@@ -507,6 +542,16 @@ pub struct ServiceStatus {
     /// older daemon's status reads as "no overrides" rather than failing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_overrides: bool,
+    /// The newer patch label on the installed release line, from the daemon's
+    /// cached update check (no network); `None` when up to date or unknown.
+    /// Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_available: Option<String>,
+    /// True for a single-instance engine whose config entry exists while no
+    /// version is installed; such an entry blocks Add Service until cleared.
+    /// Additive: omitted when `false`, and absent from older daemons.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale_entry: bool,
 }
 
 /// One installable service *type* for the "Add Service" dialog, returned in
@@ -534,6 +579,16 @@ pub struct AddableServiceType {
     /// The daemon's suggested next-free port for a new instance (validated again
     /// on submit).
     pub suggested_port: u16,
+    /// A licence notice to show before installing this type (`MongoDB`'s SSPL
+    /// line); `None` for every other type. Additive: skipped on the wire when
+    /// absent and defaulted on decode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_notice: Option<String>,
+    /// The newest label of each patch line and variant in `available_versions`,
+    /// the list the GUI offers. Additive: skipped when empty, and absent from
+    /// older daemons (clients fall back to `available_versions`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub latest_versions: Vec<String>,
 }
 
 /// What versions of a service are installed vs installable, returned in
@@ -546,6 +601,11 @@ pub struct ServiceAvailability {
     pub available: Vec<String>,
     /// Versions already installed on disk, ascending.
     pub installed: Vec<String>,
+    /// The newest label of each patch line and variant in `available`, the
+    /// list the GUI offers. Additive: skipped when empty, and absent from
+    /// older daemons (clients fall back to `available`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub latest: Vec<String>,
 }
 
 /// One `WordPress` core release line, returned in
@@ -577,6 +637,23 @@ pub struct WordPressVersionInfo {
 pub struct DatabaseSummary {
     /// The database name.
     pub name: String,
+}
+
+/// One database snapshot, returned in [`crate::Response::DbSnapshots`].
+///
+/// Field order is the wire contract (serde emits in declaration order); keep it
+/// stable and additive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbSnapshotSummary {
+    /// The snapshot id (its file name without `.sql.gz`).
+    pub id: String,
+    /// The user-given name, when the snapshot has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Creation time, seconds since the Unix epoch (UTC).
+    pub created_at: u64,
+    /// Size of the compressed snapshot file in bytes.
+    pub size_bytes: u64,
 }
 
 /// One bucket in the S3 gateway, returned in [`crate::Response::Buckets`].
@@ -613,11 +690,13 @@ pub struct ToolStatus {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub external: bool,
     /// Where the external tool was found on the user's `PATH` (e.g.
-    /// `/opt/homebrew/bin/node`), when `external` is `true`. Not guaranteed to
-    /// be absolute - it mirrors whatever `PATH` entry matched, which is
-    /// conventionally but not necessarily absolute. `None` when managed or not
-    /// installed. `#[serde(default, skip_serializing_if)]` keeps the wire
-    /// additive for older clients/daemons.
+    /// `/opt/homebrew/bin/node`), when `external` is `true`. Also set when a
+    /// copy was found that does not meet the tool's minimum version: then
+    /// `external` is `false` and `external_version` says what was found. Not
+    /// guaranteed to be absolute - it mirrors whatever `PATH` entry matched,
+    /// which is conventionally but not necessarily absolute. `None` when
+    /// managed or not installed. `#[serde(default, skip_serializing_if)]` keeps
+    /// the wire additive for older clients/daemons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_path: Option<String>,
     /// The newer published version of a Yerd-managed install, matching
@@ -625,6 +704,47 @@ pub struct ToolStatus {
     /// external or not installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_available: Option<String>,
+    /// Versions of the other commands a tool bundles (e.g. `cargo` and `rustc`
+    /// for rustup). Empty for most tools and skipped on the wire when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ToolComponent>,
+    /// The version of a copy found on the user's `PATH`, set only for tools
+    /// whose version Yerd checks (only `go` today). Skipped on the wire when
+    /// `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_version: Option<String>,
+    /// The web tool this tool is served as (only `adminer` today): the domain
+    /// it answers and whether a site or proxy shadows it. Skipped on the wire
+    /// when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_tool: Option<WebToolStatus>,
+    /// The default toolchain a detected rustup reports (`rustup default`),
+    /// set only when it isn't a stable channel (such as
+    /// `1.85.0-aarch64-apple-darwin` or `nightly-...`), so
+    /// `rustup update stable` won't move it. Only on `rustup`, and skipped on
+    /// the wire when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_toolchain: Option<String>,
+}
+
+/// A web tool's domain and any claim that shadows it, for
+/// [`ToolStatus::web_tool`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebToolStatus {
+    /// The full domain the tool answers (`adminer.test`).
+    pub domain: String,
+    /// The site or proxy that claims this domain, which wins over the tool.
+    /// `None` when the tool is reachable on it.
+    pub conflict: Option<String>,
+}
+
+/// One bundled command of a tool and its version, for [`ToolStatus::components`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolComponent {
+    /// The command name (e.g. `cargo`).
+    pub name: String,
+    /// Its reported version, or `None` when it could not be read.
+    pub version: Option<String>,
 }
 
 /// A single doctor finding.
@@ -740,6 +860,20 @@ pub enum DiagnosisCode {
     /// Yerd cannot evaluate PAC, so it connects directly. Remedy: set a manual
     /// proxy, or run a local PAC-aware proxy such as px.
     OutboundProxyPacUnsupported,
+    /// The configured TLD's resolver file sends queries somewhere other than
+    /// Yerd's DNS responder. See [`StatusReport::resolver_points_to`].
+    ResolverPointsElsewhere,
+    /// A Yerd resolver for a TLD other than the configured one is still
+    /// installed, left over from an earlier TLD.
+    StaleResolver,
+    /// The resolver is installed and points at Yerd, but a probe name under the
+    /// TLD does not resolve to Yerd.
+    TldNotResolving,
+    /// A single-instance service has no installed version, but Yerd still
+    /// keeps its config entry, which blocks Add Service. Remedy: `yerd doctor
+    /// fix` (auto-fixable; the service's data is kept). See
+    /// [`ServiceStatus::stale_entry`].
+    StaleServiceEntry,
     /// Everything checks out.
     AllGood,
 }

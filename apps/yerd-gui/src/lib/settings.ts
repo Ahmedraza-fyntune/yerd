@@ -1,7 +1,18 @@
 import type { AutostartState, StatusReport, UpdateStatusResponse } from "@/ipc/types";
+import { t } from "@/i18n";
 import { humaniseAgo } from "@/lib/utils";
 
 /** Pure derivations for the Settings screen and its About section. No I/O. */
+
+/**
+ * Whether the app should start the daemon on launch: never when it's already
+ * reachable, and otherwise unless the user turned off "start the daemon with
+ * the app". `null` (the setting couldn't be read) keeps the old always-start
+ * behaviour.
+ */
+export function shouldAutoStartDaemon(reachable: boolean, startWithApp: boolean | null): boolean {
+  return !reachable && startWithApp !== false;
+}
 
 /** Extract the port from a `host:port` socket address (e.g. `127.0.0.1:1053`). */
 export function portFromAddr(addr: string | undefined): number {
@@ -12,7 +23,7 @@ export function portFromAddr(addr: string | undefined): number {
 
 /** The update status line in the About section. */
 export interface UpdateHeadline {
-  tone: "ok" | "available" | "none";
+  tone: "ok" | "available" | "unverified" | "none";
   title: string;
   detail: string;
   /** The current / latest stable / latest edge figures, shown on hover. */
@@ -20,12 +31,17 @@ export interface UpdateHeadline {
 }
 
 /** The note for a build on a pre-release ahead of the stable channel. */
-export const PRERELEASE_NOTE = "On a pre-release ahead of stable.";
+export function prereleaseNote(): string {
+  return t("updates.prereleaseNote");
+}
 
 /**
  * The About section's update headline. A status that was never checked (no
  * timestamp and no figures) reads as "Not checked yet", or asks for the daemon
- * when it is down. `now` (epoch seconds) pins the "Last checked" age in tests.
+ * when it is down. An unverified check comes before an available update: the
+ * cached figures may still say one is available, but staging would fail the
+ * same signature check. `now` (epoch seconds) pins the "Last checked" age in
+ * tests.
  */
 export function updateHeadline(
   s: UpdateStatusResponse | null,
@@ -33,28 +49,40 @@ export function updateHeadline(
 ): UpdateHeadline {
   const none: UpdateHeadline = {
     tone: "none",
-    title: opts.running ? "Not checked yet." : "Start the daemon to check for updates.",
+    title: opts.running ? t("updates.notChecked") : t("updates.startDaemonToCheck"),
     detail: "",
     tooltip: null,
   };
   if (!s) return none;
-  const tooltip = `Current ${s.current} · stable ${s.latest_stable ?? "-"} · edge ${s.latest_edge ?? "-"}`;
+  const tooltip = t("updates.tooltip", {
+    current: s.current,
+    stable: s.latest_stable ?? "-",
+    edge: s.latest_edge ?? "-",
+  });
+  if (s.source === "unverified") {
+    return {
+      tone: "unverified",
+      title: t("updates.toastUnverifiedTitle"),
+      detail: t("updates.toastUnverifiedDetail"),
+      tooltip,
+    };
+  }
   if (!s.checked_at_epoch && !s.latest_stable && !s.latest_edge) return { ...none, tooltip };
   if (s.available && s.target) {
     return {
       tone: "available",
-      title: `Yerd ${s.target} is available`,
+      title: t("updates.available", { version: s.target }),
       detail: opts.applying
-        ? `Updating to ${s.target}. Yerd will restart…`
-        : `You're on ${s.current}. Yerd restarts to finish.`,
+        ? t("updates.applying", { version: s.target })
+        : t("updates.availableDetail", { current: s.current }),
       tooltip,
     };
   }
   const checked = s.checked_at_epoch
-    ? `Last checked ${humaniseAgo(s.checked_at_epoch, opts.now)}.`
+    ? t("updates.lastChecked", { ago: humaniseAgo(s.checked_at_epoch, opts.now) })
     : "";
-  const detail = s.ahead_of_stable ? `${PRERELEASE_NOTE}${checked ? ` ${checked}` : ""}` : checked;
-  return { tone: "ok", title: "Up to date", detail, tooltip };
+  const detail = s.ahead_of_stable ? `${prereleaseNote()}${checked ? ` ${checked}` : ""}` : checked;
+  return { tone: "ok", title: t("updates.upToDate"), detail, tooltip };
 }
 
 /** A warning shown at the top of the Settings column. */
@@ -81,8 +109,8 @@ export function settingsBanners(
     out.push({
       id: "daemon-approval",
       tone: "warning",
-      title: "Approve the Yerd background daemon",
-      body: "Yerd is registered but waiting for you to enable it in System Settings › Login Items.",
+      title: t("settings.banners.daemonApprovalTitle"),
+      body: t("settings.banners.daemonApprovalBody"),
       loginItems: true,
     });
   }
@@ -90,8 +118,8 @@ export function settingsBanners(
     out.push({
       id: "gui-approval",
       tone: "warning",
-      title: "Approve launching Yerd at login",
-      body: "“Open the Yerd app at login” is set, but macOS needs you to enable it under System Settings › Login Items (Open at Login).",
+      title: t("settings.banners.guiApprovalTitle"),
+      body: t("settings.banners.guiApprovalBody"),
       loginItems: true,
     });
   }
@@ -100,18 +128,18 @@ export function settingsBanners(
     out.push({
       id: "web-unbound",
       tone: "destructive",
-      title: "Yerd isn't serving any sites",
-      body: `Ports ${web.http}/${web.https} are in use by another process. Pick free HTTP and HTTPS ports and save.`,
+      title: t("settings.banners.webUnboundTitle"),
+      body: t("settings.banners.webUnboundBody", { http: web.http, https: web.https }),
       loginItems: false,
     });
   }
   const dns = report?.dns_unbound;
-  if (dns != null) {
+  if (report && dns != null) {
     out.push({
       id: "dns-unbound",
       tone: "destructive",
-      title: "Yerd can't resolve .test domains",
-      body: `Port ${dns} is in use by another process. Pick a free DNS port and save. You may need to re-run Trust afterwards so the system points at the new port.`,
+      title: t("settings.banners.dnsUnboundTitle", { tld: report.tld }),
+      body: t("settings.banners.dnsUnboundBody", { port: dns }),
       loginItems: false,
     });
   }

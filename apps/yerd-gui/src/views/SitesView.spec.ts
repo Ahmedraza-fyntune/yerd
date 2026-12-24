@@ -34,9 +34,13 @@ vi.mock("@/composables/useDaemon", async () => {
 
 import SitesView from "./SitesView.vue";
 import NewSiteDialog from "@/components/site-create/NewSiteDialog.vue";
+import BulkImportDialog from "@/components/sites/BulkImportDialog.vue";
+import ImportSettingsDialog from "@/components/sites/ImportSettingsDialog.vue";
 import LinkFolderDialog from "@/components/sites/LinkFolderDialog.vue";
+import ProcessTrustDialog from "@/components/sites/ProcessTrustDialog.vue";
 import SiteInspector from "@/components/sites/SiteInspector.vue";
 import { useDaemon } from "@/composables/useDaemon";
+import { useOperations } from "@/composables/useOperations";
 import { useToast } from "@/composables/useToast";
 import { resetResourceCache } from "@/composables/useResource";
 import { sitesSelectIntent } from "@/lib/shortcuts/sitesIntent";
@@ -99,6 +103,15 @@ function serve(world: World): void {
     get_installed_ides: () => [],
     get_preferred_ide: () => null,
     get_site_ide_overrides: () => ({}),
+    list_site_processes: () => ({ type: "site_processes", sites: [] }),
+    project_config_draft: (args) => ({
+      type: "project_config",
+      file: `${String(args?.path)}/.yerd.toml`,
+      exists: true,
+      site: null,
+      name: null,
+      contents: "",
+    }),
     ...world.routes,
   };
   invokeMock.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
@@ -295,6 +308,24 @@ describe("SitesView list", () => {
     expect(w.find('[data-testid="inspector-column"]').text()).toContain("member.test");
     expect(row(w, "member").attributes("aria-selected")).toBe("true");
     expect(w.find('[data-testid="row-node"]').exists()).toBe(false);
+  });
+
+  it("shows the bulk import button as an icon with a label in compact width", async () => {
+    serve(world());
+    const w = await mountSites();
+    const button = w.get('[data-testid="bulk-import-open"]');
+    expect(button.text()).toBe("");
+    expect(button.attributes("aria-label")).toBeTruthy();
+    expect(button.attributes("title")).toBe(button.attributes("aria-label"));
+  });
+
+  it("shows the bulk import button with its text when wide", async () => {
+    setWide(true);
+    serve(world());
+    const w = await mountSites();
+    const button = w.get('[data-testid="bulk-import-open"]');
+    expect(button.text()).not.toBe("");
+    expect(button.attributes("aria-label")).toBeUndefined();
   });
 });
 
@@ -884,6 +915,110 @@ describe("SitesView .yerd.toml", () => {
     expect(toasts()).toContain("install PHP 8.5: offline");
   });
 
+  const vite = {
+    name: "vite",
+    command: "npm run dev",
+    kind: "daemon",
+    mode: "on_request",
+    readiness: { tcp: 5173 },
+    stop_signal: "term",
+  };
+
+  function processWorld(draft: Record<string, unknown> | Error) {
+    serve({
+      sites: [site("acme", { kind: "linked", document_root: "/code/acme" })],
+      routes: {
+        project_config_draft: () => {
+          if (draft instanceof Error) throw draft;
+          return {
+            type: "project_config",
+            file: "/code/acme/.yerd.toml",
+            exists: true,
+            site: "acme",
+            name: null,
+            contents: "",
+            ...draft,
+          };
+        },
+        apply_project_config: () => ({ type: "job_started", job_id: "j1" }),
+        job_status: () => ({
+          type: "job_progress",
+          state: "succeeded",
+          phase: "Done",
+          log: ["done: 1 applied, 0 unchanged, 0 warning(s), 0 failed"],
+          next_cursor: 1,
+        }),
+      },
+    });
+  }
+
+  async function applyFromInspector(w: Sites) {
+    w.findComponent(SiteInspector).vm.$emit("applyProjectFile", site("acme", { document_root: "/code/acme" }));
+    await flushPromises();
+  }
+
+  it("asks before importing untrusted processes and passes the digest on Allow", async () => {
+    processWorld({ processes: [vite], processes_digest: "sha256:abc" });
+    const w = await mountSites();
+    await applyFromInspector(w);
+    const dialog = w.findComponent(ProcessTrustDialog);
+    expect(dialog.props("open")).toBe(true);
+    expect(dialog.props("processes")).toEqual([vite]);
+    expect(calls("apply_project_config")).toEqual([]);
+    dialog.vm.$emit("decide", "trust");
+    await flushPromises();
+    expect(calls("apply_project_config")).toEqual([{ path: "/code/acme", trustProcesses: "sha256:abc" }]);
+    expect(toasts()).toContain("Applied .yerd.toml for acme");
+  });
+
+  it("applies without the digest on Skip", async () => {
+    processWorld({ processes: [vite], processes_digest: "sha256:abc" });
+    const w = await mountSites();
+    await applyFromInspector(w);
+    w.findComponent(ProcessTrustDialog).vm.$emit("decide", "skip");
+    await flushPromises();
+    expect(calls("apply_project_config")).toEqual([{ path: "/code/acme" }]);
+  });
+
+  it("applies nothing on Cancel and ends the operation", async () => {
+    processWorld({ processes: [vite], processes_digest: "sha256:abc" });
+    const w = await mountSites();
+    await applyFromInspector(w);
+    w.findComponent(ProcessTrustDialog).vm.$emit("decide", "cancel");
+    await flushPromises();
+    expect(calls("apply_project_config")).toEqual([]);
+    expect(useOperations().isRunning("project-apply:/code/acme")).toBe(false);
+  });
+
+  it("cancels a pending confirmation when the view unmounts", async () => {
+    processWorld({ processes: [vite], processes_digest: "sha256:abc" });
+    const w = await mountSites();
+    await applyFromInspector(w);
+    expect(useOperations().isRunning("project-apply:/code/acme")).toBe(true);
+    w.unmount();
+    await flushPromises();
+    expect(calls("apply_project_config")).toEqual([]);
+    expect(useOperations().isRunning("project-apply:/code/acme")).toBe(false);
+  });
+
+  it("skips the dialog when the site already trusts the processes", async () => {
+    processWorld({ processes: [vite], processes_digest: "sha256:abc", processes_trusted: true });
+    const w = await mountSites();
+    await applyFromInspector(w);
+    expect(w.findComponent(ProcessTrustDialog).props("open")).toBe(false);
+    expect(calls("apply_project_config")).toEqual([{ path: "/code/acme" }]);
+  });
+
+  it("toasts an invalid file from the draft and ends the operation", async () => {
+    processWorld(Object.assign(new Error("unknown field `phpp`"), { code: "project_file_invalid" }));
+    const w = await mountSites();
+    await applyFromInspector(w);
+    expect(calls("apply_project_config")).toEqual([]);
+    expect(toasts()).toContain("Couldn't apply .yerd.toml");
+    expect(toasts()).toContain("unknown field `phpp`");
+    expect(useOperations().isRunning("project-apply:/code/acme")).toBe(false);
+  });
+
   it("exports a site and toasts the file path", async () => {
     applyWorld([]);
     const w = await mountSites();
@@ -978,5 +1113,161 @@ describe("SitesView WordPress auto-login controls", () => {
     expect(w.find("#site-wp-admin-user").exists()).toBe(false);
     expect(w.get('[data-testid="wp-admin-users-error"]').text()).toContain("boom");
     expect(calls("set_wordpress_auto_login")).toEqual([]);
+  });
+});
+
+describe("SitesView settings from other tools", () => {
+  const herdPreview = {
+    type: "migration_preview",
+    file: "/code/acme/.yerd.toml",
+    project_file_exists: false,
+    site: "acme",
+    detected: ["herd"],
+    tool: "herd",
+    contents: 'php = "8.3"\n',
+    unmapped: [],
+  };
+
+  function importWorld(routes: Record<string, Handler> = {}) {
+    serve({
+      sites: [site("acme", { kind: "linked", document_root: "/code/acme" }), site("plain")],
+      routes: {
+        migration_candidates: (args) =>
+          args?.root === undefined
+            ? {
+                type: "migration_candidates",
+                candidates: [{ site: "acme", path: "/code/acme", tools: ["herd"] }],
+                bulk_available: ["herd"],
+              }
+            : { type: "migration_candidates", candidates: [], bulk_available: [] },
+        migration_preview: () => herdPreview,
+        apply_project_config: () => ({ type: "job_started", job_id: "j1" }),
+        job_status: () => ({
+          type: "job_progress",
+          state: "succeeded",
+          phase: "Done",
+          log: ["done: 1 applied, 0 unchanged, 0 warning(s), 0 failed"],
+          next_cursor: 1,
+        }),
+        ...routes,
+      },
+    });
+  }
+
+  beforeEach(() => {
+    for (const t of [...useToast().toasts.value]) useToast().dismiss(t.id);
+  });
+
+  it("tags the rows another tool has settings for", async () => {
+    importWorld();
+    const w = await mountSites();
+    expect(row(w, "acme").find('[data-testid="row-import"]').exists()).toBe(true);
+    expect(row(w, "plain").find('[data-testid="row-import"]').exists()).toBe(false);
+  });
+
+  it("reads the candidates once on mount, never from the poll", async () => {
+    vi.useFakeTimers();
+    try {
+      importWorld();
+      await mountSites();
+      await vi.advanceTimersByTimeAsync(16000);
+      expect(calls("migration_candidates")).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("writes and applies the imported file from the Link dialog without a draft", async () => {
+    importWorld();
+    const w = await mountSites();
+    w.findComponent(LinkFolderDialog).vm.$emit("link", {
+      name: "acme",
+      path: "/code/acme",
+      php: null,
+      secure: null,
+      applyProjectFile: false,
+      migration: {
+        contents: herdPreview.contents,
+        preview: { ...herdPreview, processes: [], processes_digest: null, processes_trusted: false },
+      },
+    });
+    await flushPromises();
+    expect(calls("project_config_draft")).toEqual([]);
+    expect(calls("link")).toEqual([]);
+    expect(calls("apply_project_config")).toEqual([{ path: "/code/acme", contents: herdPreview.contents }]);
+  });
+
+  it("imports one site's settings from its dialog", async () => {
+    importWorld();
+    const w = await mountSites();
+    const acme = site("acme", { kind: "linked", document_root: "/code/acme" });
+    w.findComponent(SiteInspector).vm.$emit("importSettings", acme);
+    await flushPromises();
+    const dialog = w.findComponent(ImportSettingsDialog);
+    expect(dialog.props("open")).toBe(true);
+    expect(calls("migration_preview")).toEqual([{ path: "/code/acme" }]);
+    await dialog.get('[data-testid="import-accept"]').trigger("click");
+    await flushPromises();
+    expect(calls("apply_project_config")).toEqual([{ path: "/code/acme", contents: herdPreview.contents }]);
+    expect(calls("migration_candidates").length).toBeGreaterThan(1);
+  });
+
+  function parkWorld(bulk: string[]) {
+    importWorld({
+      park: () => ({ type: "ok" }),
+      migration_candidates: (args) => ({
+        type: "migration_candidates",
+        candidates:
+          args?.root === "/srv/new"
+            ? [
+                { site: "a", path: "/srv/new/a", tools: ["lerd"] },
+                { site: "b", path: "/srv/new/b", tools: ["lerd"] },
+              ]
+            : [],
+        bulk_available: bulk,
+      }),
+    });
+    dialogOpen.mockResolvedValue("/srv/new");
+  }
+
+  it("offers the bulk import after a park when the tool's setup was found", async () => {
+    parkWorld(["lerd"]);
+    const w = await mountSites();
+    await button(w, "Park folder").trigger("click");
+    await flushPromises();
+    const found = useToast().toasts.value.find((t) => t.title.includes("have settings from Lerd"));
+    expect(found?.action?.label).toBe("Import…");
+    expect(found?.detail).toContain("every site Lerd knows");
+  });
+
+  it("points to each site's menu after a park when no setup was found", async () => {
+    parkWorld([]);
+    const w = await mountSites();
+    await button(w, "Park folder").trigger("click");
+    await flushPromises();
+    const found = useToast().toasts.value.find((t) => t.title.includes("have settings from Lerd"));
+    expect(found?.action).toBeUndefined();
+    expect(found?.detail).toContain("Import settings");
+  });
+
+  it("runs a bulk import from the dialog and reports it", async () => {
+    importWorld({
+      apply_migration: () => ({ type: "job_started", job_id: "j2" }),
+      job_status: () => ({
+        type: "job_progress",
+        state: "succeeded",
+        phase: "Done",
+        log: ["warning: acme: conflicts with an existing site", "done"],
+        next_cursor: 2,
+      }),
+    });
+    const w = await mountSites();
+    w.findComponent(BulkImportDialog).vm.$emit("import", "lerd", { "/code/acme": "sha256:abc" });
+    await flushPromises();
+    expect(calls("apply_migration")).toEqual([
+      { tool: "lerd", trustProcesses: { "/code/acme": "sha256:abc" } },
+    ]);
+    const done = useToast().toasts.value.find((t) => t.title.includes("Imported from Lerd"));
+    expect(done?.detail).toContain("acme: conflicts with an existing site");
   });
 });

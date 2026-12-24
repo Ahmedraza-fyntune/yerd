@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, type ComputedRef, type Ref } fro
 
 import { useDaemon } from "@/composables/useDaemon";
 import { useToast } from "@/composables/useToast";
+import { t } from "@/i18n";
 import {
   applyUpdate,
   cachedUpdateStatus,
@@ -13,12 +14,17 @@ import {
 import type { UpdateChannel, UpdateStatusResponse } from "@/ipc/types";
 import { updateHeadline, type UpdateHeadline } from "@/lib/settings";
 import { humaniseAgo } from "@/lib/utils";
+import { router } from "@/router";
 
 /**
  * Whether an update is being applied. Module-scoped so it survives any About
  * section remount while the app swaps itself out.
  */
 const applying = ref(false);
+
+/** How long the "update available" toast stays up: long enough to reach its
+ *  View update action. */
+const UPDATE_TOAST_TTL_MS = 10_000;
 
 /** The self-update state behind Settings ▸ About, shared by both of its layouts. */
 export interface UpdateCheck {
@@ -97,20 +103,27 @@ export function useUpdateCheck(): UpdateCheck {
     channel.value = s.channel;
   }
 
-  /** A `cached` source means the daemon couldn't reach the update server, so
-   *  the toast doesn't claim "latest version". */
+  /** A `cached` source means the daemon couldn't reach the update server, and
+   *  `unverified` that it got a manifest failing its signature check, so the
+   *  toast doesn't claim "latest version". `unverified` is checked first, since
+   *  a cached "available" or prerelease result would hide it. An available
+   *  update's toast links to Settings ▸ About. */
   function notifyResult(s: UpdateStatusResponse): void {
-    if (s.available && s.target) {
-      toast.success("Update available", `Version ${s.target} can be installed.`);
-    } else if (s.ahead_of_stable) {
-      toast.info("Up to date", "You're on a pre-release ahead of stable.");
-    } else if (s.source === "cached") {
-      toast.info(
-        "Couldn't reach the update server",
-        "Showing the last cached result - you may be offline.",
+    if (s.source === "unverified") {
+      toast.info(t("updates.toastUnverifiedTitle"), t("updates.toastUnverifiedDetail"));
+    } else if (s.available && s.target) {
+      toast.success(
+        t("updates.toastAvailable"),
+        t("updates.toastAvailableDetail", { version: s.target }),
+        UPDATE_TOAST_TTL_MS,
+        { label: t("updates.toastAvailableAction"), run: openAbout },
       );
+    } else if (s.ahead_of_stable) {
+      toast.info(t("updates.upToDate"), t("updates.toastPrerelease"));
+    } else if (s.source === "cached") {
+      toast.info(t("updates.toastOfflineTitle"), t("updates.toastOfflineDetail"));
     } else {
-      toast.success("Up to date", "You're on the latest version.");
+      toast.success(t("updates.upToDate"), t("updates.toastLatest"));
     }
   }
 
@@ -126,7 +139,7 @@ export function useUpdateCheck(): UpdateCheck {
       if (notify) notifyResult(s);
     } catch (e) {
       if (seq !== checkSeq) return;
-      if (notify) toast.error("Couldn't check for updates", (e as IpcError).message);
+      if (notify) toast.error(t("updates.checkFailed"), (e as IpcError).message);
     } finally {
       if (seq === checkSeq) checking.value = false;
     }
@@ -141,7 +154,7 @@ export function useUpdateCheck(): UpdateCheck {
       await applyUpdate(channel.value);
     } catch (e) {
       applying.value = false;
-      toast.error("Couldn't apply the update", (e as IpcError).message);
+      toast.error(t("updates.applyFailed"), (e as IpcError).message);
     }
   }
 
@@ -155,7 +168,7 @@ export function useUpdateCheck(): UpdateCheck {
       await check();
     } catch (e) {
       channel.value = previous;
-      toast.error("Couldn't change the update channel", (e as IpcError).message);
+      toast.error(t("updates.channelFailed"), (e as IpcError).message);
     }
   }
 
@@ -178,17 +191,37 @@ export function useUpdateCheck(): UpdateCheck {
 /** The route the tray's "Update Yerd" and "About" items navigate to. */
 const ABOUT_ROUTE = "/about";
 
+/** In-app About requests (the update toast's action), delivered to every
+ *  mounted `useAboutRequests` caller alongside the tray's. */
+const aboutRequestListeners = new Set<() => void>();
+
+/**
+ * Navigate to Settings ▸ About, then ask a mounted About section to re-read
+ * the daemon's cached status: when Settings is already showing the navigation
+ * is a no-op, and its own instance may hold a stale result. A failed
+ * navigation leaves the user where they are.
+ */
+function openAbout(): void {
+  router.push(ABOUT_ROUTE).then(
+    () => aboutRequestListeners.forEach((listener) => listener()),
+    () => undefined,
+  );
+}
+
 /**
  * Call `onRequest` whenever the tray asks for the About page while the calling
  * view is already mounted. `/about` redirects to the Settings view, so when that
  * view is already showing the navigation is a duplicate and nothing remounts:
- * this is the only signal that the tray found something worth showing. Must be
- * called from a component's setup. Outside Tauri (tests) it does nothing.
+ * this is the only signal that the tray found something worth showing. The
+ * update toast's View update action raises the same request in-app. Must be
+ * called from a component's setup. Outside Tauri (tests) the tray half does
+ * nothing.
  */
 export function useAboutRequests(onRequest: () => void): void {
   let unlisten: UnlistenFn | undefined;
   let disposed = false;
   onMounted(async () => {
+    aboutRequestListeners.add(onRequest);
     try {
       const off = await listen<string>("navigate", (event) => {
         if (event.payload === ABOUT_ROUTE) onRequest();
@@ -200,6 +233,7 @@ export function useAboutRequests(onRequest: () => void): void {
     }
   });
   onUnmounted(() => {
+    aboutRequestListeners.delete(onRequest);
     disposed = true;
     unlisten?.();
   });

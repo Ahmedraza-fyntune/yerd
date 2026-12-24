@@ -19,14 +19,18 @@ use std::path::PathBuf;
 use yerd_ipc::{
     types::{MajorLine, NodeSource, PhpVersion, Site},
     AddableServiceType, BucketSummary, CaStatus, Channel, CloudflaredSource, CloudflaredStatus,
-    Contributor, DatabaseSummary, Diagnosis, DiagnosisCode, DumpCategory, DumpCounts, DumpEvent,
-    DumpExtStatus, ErrorCode, FixReport, FixResult, MailAttachment, MailDetail, MailHeader,
-    MailStatus, MailSummary, NamedTunnelMeta, NodePreferenceRef, NodeProjectFile, NodeRelease,
-    NodeSiteEntry, PhpPoolStatus, PoolRunState, PortRedirectTargets, PortStatus, ProxyEntry,
-    ProxyRuleEntry, ReleaseNoteItem, ReleaseNotesEntry, Request, Response, ServiceAvailability,
-    ServiceRunState, ServiceStatus, Severity, SiteCounts, SiteHostname, StagedArtifact,
-    StatusReport, ToolStatus, TunnelInfo, TunnelKind, TunnelProviderStatus, TunnelRunState,
-    UpdateSource,
+    Contributor, DatabaseSummary, DbSnapshotSummary, Diagnosis, DiagnosisCode, DumpCategory,
+    DumpCounts, DumpEvent, DumpExtStatus, ErrorCode, FixReport, FixResult, InsightsEvent,
+    InsightsIssue, InsightsIssueKind, InsightsKpis, InsightsLifecycle, InsightsOverview,
+    InsightsPoint, InsightsQuery, InsightsRange, InsightsRequestDetail, InsightsRequestIssue,
+    InsightsRequestSummary, InsightsRoute, InsightsRouteKind, InsightsSlice, InsightsSort,
+    InsightsThresholds, InsightsTimePart, MailAttachment, MailDetail, MailHeader, MailStatus,
+    MailSummary, NamedTunnelMeta, NodePreferenceRef, NodeProjectFile, NodeRelease, NodeSiteEntry,
+    PhpPoolStatus, PoolRunState, PortRedirectTargets, PortStatus, ProxyEntry, ProxyRuleEntry,
+    ReleaseNoteItem, ReleaseNotesEntry, Request, Response, ServiceAvailability, ServiceRunState,
+    ServiceStatus, Severity, SiteCounts, SiteHostname, StagedArtifact, StatusReport, ToolComponent,
+    ToolStatus, TunnelInfo, TunnelKind, TunnelProviderStatus, TunnelRunState, UpdateSource,
+    WebToolStatus,
 };
 
 // ---------- Request ----------
@@ -233,6 +237,29 @@ fn request_set_php_byte_shape() {
     let s = serde_json::to_string(&r).unwrap();
     assert_eq!(s, r#"{"type":"set_php","name":"foo","version":"8.3"}"#);
     let back: Request = serde_json::from_str(&s).unwrap();
+    assert_eq!(back, r);
+}
+
+#[test]
+fn request_clear_php_byte_shape() {
+    let r = Request::ClearPhp { name: "foo".into() };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(s, r#"{"type":"clear_php","name":"foo"}"#);
+    let back: Request = serde_json::from_str(&s).unwrap();
+    assert_eq!(back, r);
+}
+
+#[test]
+fn response_sites_php_pinned_byte_shape() {
+    let app = Site::linked("app", "/srv/app", PhpVersion::new(8, 3)).unwrap();
+    let mut entry = plain(app);
+    entry.php_pinned = true;
+    entry.site.set_php_pinned(true);
+    let r = Response::Sites { sites: vec![entry] };
+    let s = serde_json::to_string(&r).unwrap();
+    let expected = r#"{"type":"sites","sites":[{"name":"app","document_root":"/srv/app","php":"8.3","secure":false,"kind":"linked","php_pinned":true,"uses_front_controller":false}]}"#;
+    assert_eq!(s, expected);
+    let back: Response = serde_json::from_str(&s).unwrap();
     assert_eq!(back, r);
 }
 
@@ -456,6 +483,30 @@ fn request_restart_php_byte_shape() {
 }
 
 #[test]
+fn request_php_logs_byte_shape() {
+    let r = Request::PhpLogs {
+        version: PhpVersion::new(8, 3),
+        lines: 200,
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(s, r#"{"type":"php_logs","version":"8.3","lines":200}"#);
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
+fn response_php_logs_byte_shape() {
+    let r = Response::PhpLogs {
+        lines: vec!["NOTICE: ready to handle connections".into()],
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"php_logs","lines":["NOTICE: ready to handle connections"]}"#
+    );
+    assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
+}
+
+#[test]
 fn request_restart_all_php_byte_shape() {
     let s = serde_json::to_string(&Request::RestartAllPhp).unwrap();
     assert_eq!(s, r#"{"type":"restart_all_php"}"#);
@@ -544,8 +595,10 @@ fn response_sites_zero_byte_shape() {
 
 /// A non-WordPress `SiteEntry` - `is_wordpress` is omitted from the wire
 /// (`skip_serializing_if`), so this is what most sites look like.
-fn plain(site: Site) -> yerd_ipc::SiteEntry {
+fn plain(mut site: Site) -> yerd_ipc::SiteEntry {
+    site.set_php_pinned(false);
     yerd_ipc::SiteEntry {
+        php_pinned: false,
         site,
         is_wordpress: false,
         primary_domain: None,
@@ -556,6 +609,7 @@ fn plain(site: Site) -> yerd_ipc::SiteEntry {
         favourite: false,
         framework: None,
         added_at: None,
+        lan_port: None,
     }
 }
 
@@ -606,6 +660,7 @@ fn response_sites_wordpress_byte_shape() {
     let blog = Site::parked("blog", "/srv/blog", PhpVersion::new(8, 3)).unwrap();
     let r = Response::Sites {
         sites: vec![yerd_ipc::SiteEntry {
+            php_pinned: false,
             site: blog,
             is_wordpress: true,
             primary_domain: None,
@@ -616,6 +671,7 @@ fn response_sites_wordpress_byte_shape() {
             favourite: false,
             framework: None,
             added_at: None,
+            lan_port: None,
         }],
     };
     let s = serde_json::to_string(&r).unwrap();
@@ -630,6 +686,7 @@ fn response_sites_customized_domains_byte_shape() {
     let blog = Site::parked("blog", "/srv/blog", PhpVersion::new(8, 3)).unwrap();
     let r = Response::Sites {
         sites: vec![yerd_ipc::SiteEntry {
+            php_pinned: false,
             site: blog,
             is_wordpress: false,
             primary_domain: Some("corp.test".into()),
@@ -640,6 +697,7 @@ fn response_sites_customized_domains_byte_shape() {
             favourite: false,
             framework: None,
             added_at: None,
+            lan_port: None,
         }],
     };
     let s = serde_json::to_string(&r).unwrap();
@@ -656,6 +714,7 @@ fn response_sites_wp_auto_login_byte_shape() {
     blog.set_wp_auto_login_user(Some("admin".into()));
     let r = Response::Sites {
         sites: vec![yerd_ipc::SiteEntry {
+            php_pinned: false,
             site: blog,
             is_wordpress: true,
             primary_domain: None,
@@ -666,6 +725,7 @@ fn response_sites_wp_auto_login_byte_shape() {
             favourite: false,
             framework: None,
             added_at: None,
+            lan_port: None,
         }],
     };
     let s = serde_json::to_string(&r).unwrap();
@@ -1115,6 +1175,9 @@ fn response_error_each_code_byte_shape() {
         (ErrorCode::XdebugUnavailable, "xdebug_unavailable"),
         (ErrorCode::InvalidSetting, "invalid_setting"),
         (ErrorCode::ProjectFileInvalid, "project_file_invalid"),
+        (ErrorCode::ProcessStartFailed, "process_start_failed"),
+        (ErrorCode::ProcessRefused, "process_refused"),
+        (ErrorCode::TldElevationRequired, "tld_elevation_required"),
         (ErrorCode::Internal, "internal"),
     ] {
         let r = Response::Error {
@@ -1156,6 +1219,7 @@ fn response_status_byte_shape() {
                 browser_trust: None,
             },
             resolver_installed: Some(true),
+            resolver_points_to: None,
             port_redirect: None,
             foreign_web_listener: None,
             resolver_backup: None,
@@ -1192,11 +1256,15 @@ fn response_status_byte_shape() {
             lan_redirect_targets: None,
             legacy_pf_redirect: None,
             node_updates: 0,
+            tool_updates: 0,
+            service_updates: 0,
+            tools_checked_at: None,
+            language: Some(yerd_core::Language::En),
         }),
     };
     let s = serde_json::to_string(&r).unwrap();
     let expected = format!(
-        r#"{{"type":"status","report":{{"daemon_pid":4242,"uptime_secs":7,"daemon_rss_bytes":2048,"tld":"test","http":{{"requested":80,"bound":8080,"fell_back":true}},"https":{{"requested":443,"bound":8443,"fell_back":true}},"dns_addr":"127.0.0.1:1053","ca":{{"path":"/x/ca.cert.pem","fingerprint":"{}","trusted_system":false}},"resolver_installed":true,"default_php":"8.5","php":[{{"version":"8.5","installed_patch":"8.5.6","state":"running","pid":99,"listen":"/run/fpm.sock","rss_bytes":1024,"update_available":null}}],"sites":{{"parked":1,"linked":2,"secured":1}},"load_avg":[100,50,25],"daemon_version":"2.0.1","symlink_protection":true,"mcp_enabled":false,"lan_enabled":false}}}}"#,
+        r#"{{"type":"status","report":{{"daemon_pid":4242,"uptime_secs":7,"daemon_rss_bytes":2048,"tld":"test","http":{{"requested":80,"bound":8080,"fell_back":true}},"https":{{"requested":443,"bound":8443,"fell_back":true}},"dns_addr":"127.0.0.1:1053","ca":{{"path":"/x/ca.cert.pem","fingerprint":"{}","trusted_system":false}},"resolver_installed":true,"default_php":"8.5","php":[{{"version":"8.5","installed_patch":"8.5.6","state":"running","pid":99,"listen":"/run/fpm.sock","rss_bytes":1024,"update_available":null}}],"sites":{{"parked":1,"linked":2,"secured":1}},"load_avg":[100,50,25],"daemon_version":"2.0.1","symlink_protection":true,"mcp_enabled":false,"lan_enabled":false,"language":"en"}}}}"#,
         "ab".repeat(32)
     );
     assert_eq!(s, expected);
@@ -1298,7 +1366,36 @@ fn status_node_updates_appears_only_when_nonzero() {
     assert!(!s.contains("node_updates"), "{s}");
     report.node_updates = 2;
     let s = serde_json::to_string(&report).unwrap();
-    assert!(s.ends_with(r#","node_updates":2}"#), "{s}");
+    assert!(s.ends_with(r#","node_updates":2,"language":"en"}"#), "{s}");
+}
+
+#[test]
+fn status_service_updates_appears_only_when_nonzero() {
+    let mut report = sample_status_report();
+    let s = serde_json::to_string(&report).unwrap();
+    assert!(!s.contains("service_updates"), "{s}");
+    report.service_updates = 1;
+    let s = serde_json::to_string(&report).unwrap();
+    assert!(
+        s.ends_with(r#","service_updates":1,"language":"en"}"#),
+        "{s}"
+    );
+    assert_eq!(serde_json::from_str::<StatusReport>(&s).unwrap(), report);
+}
+
+#[test]
+fn status_tool_fields_appear_only_when_set() {
+    let mut report = sample_status_report();
+    let s = serde_json::to_string(&report).unwrap();
+    assert!(!s.contains("tool_updates"), "{s}");
+    assert!(!s.contains("tools_checked_at"), "{s}");
+    report.tool_updates = 2;
+    report.tools_checked_at = Some(1_719_445_200);
+    let s = serde_json::to_string(&report).unwrap();
+    assert!(
+        s.ends_with(r#","tool_updates":2,"tools_checked_at":1719445200,"language":"en"}"#),
+        "{s}"
+    );
 }
 
 /// A minimal healthy report for field-presence assertions.
@@ -1327,6 +1424,7 @@ fn sample_status_report() -> StatusReport {
             browser_trust: None,
         },
         resolver_installed: Some(true),
+        resolver_points_to: None,
         port_redirect: None,
         foreign_web_listener: None,
         resolver_backup: None,
@@ -1351,6 +1449,10 @@ fn sample_status_report() -> StatusReport {
         lan_redirect_targets: None,
         legacy_pf_redirect: None,
         node_updates: 0,
+        tool_updates: 0,
+        service_updates: 0,
+        tools_checked_at: None,
+        language: Some(yerd_core::Language::En),
     }
 }
 
@@ -1378,6 +1480,8 @@ fn status_services_appear_only_when_non_empty() {
         site: None,
         error: None,
         supports_overrides: false,
+        update_available: None,
+        stale_entry: false,
     }];
     let s = serde_json::to_string(&report).unwrap();
     assert!(
@@ -1514,6 +1618,13 @@ fn diagnosis_code_each_variant_byte_shape() {
             DiagnosisCode::OutboundProxyPacUnsupported,
             r#""outbound_proxy_pac_unsupported""#,
         ),
+        (
+            DiagnosisCode::ResolverPointsElsewhere,
+            r#""resolver_points_elsewhere""#,
+        ),
+        (DiagnosisCode::StaleResolver, r#""stale_resolver""#),
+        (DiagnosisCode::TldNotResolving, r#""tld_not_resolving""#),
+        (DiagnosisCode::StaleServiceEntry, r#""stale_service_entry""#),
         (DiagnosisCode::AllGood, r#""all_good""#),
     ];
     for (code, expected) in cases {
@@ -1544,6 +1655,12 @@ fn error_code_each_variant_byte_shape() {
         (ErrorCode::XdebugUnavailable, r#""xdebug_unavailable""#),
         (ErrorCode::InvalidSetting, r#""invalid_setting""#),
         (ErrorCode::ProjectFileInvalid, r#""project_file_invalid""#),
+        (ErrorCode::ProcessStartFailed, r#""process_start_failed""#),
+        (ErrorCode::ProcessRefused, r#""process_refused""#),
+        (
+            ErrorCode::TldElevationRequired,
+            r#""tld_elevation_required""#,
+        ),
         (ErrorCode::Internal, r#""internal""#),
     ];
     for (code, expected) in cases {
@@ -1891,6 +2008,8 @@ fn response_addable_services_byte_shape() {
             available_versions: vec![],
             default_port: 8080,
             suggested_port: 8081,
+            license_notice: None,
+            latest_versions: vec![],
         }],
     };
     let s = serde_json::to_string(&r).unwrap();
@@ -1899,6 +2018,70 @@ fn response_addable_services_byte_shape() {
         r#"{"type":"addable_services","types":[{"type_id":"reverb","display_name":"Reverb","multiplicity":"per_site","requires_site":true,"requires_version":false,"already_installed":false,"available_versions":[],"default_port":8080,"suggested_port":8081}]}"#
     );
     assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
+}
+
+#[test]
+fn response_addable_services_license_notice_byte_shape() {
+    let r = Response::AddableServices {
+        types: vec![AddableServiceType {
+            type_id: "mongodb".into(),
+            display_name: "MongoDB".into(),
+            multiplicity: "single".into(),
+            requires_site: false,
+            requires_version: true,
+            already_installed: false,
+            available_versions: vec!["8.0.38".into()],
+            default_port: 27017,
+            suggested_port: 27017,
+            license_notice: Some("SSPL notice".into()),
+            latest_versions: vec![],
+        }],
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"addable_services","types":[{"type_id":"mongodb","display_name":"MongoDB","multiplicity":"single","requires_site":false,"requires_version":true,"already_installed":false,"available_versions":["8.0.38"],"default_port":27017,"suggested_port":27017,"license_notice":"SSPL notice"}]}"#
+    );
+    assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
+}
+
+#[test]
+fn response_addable_services_latest_versions_byte_shape() {
+    let r = Response::AddableServices {
+        types: vec![AddableServiceType {
+            type_id: "postgres".into(),
+            display_name: "PostgreSQL".into(),
+            multiplicity: "single".into(),
+            requires_site: false,
+            requires_version: true,
+            already_installed: false,
+            available_versions: vec!["18.4".into(), "18.7-full".into(), "18.7".into()],
+            default_port: 5432,
+            suggested_port: 5432,
+            license_notice: None,
+            latest_versions: vec!["18.7-full".into(), "18.7".into()],
+        }],
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"addable_services","types":[{"type_id":"postgres","display_name":"PostgreSQL","multiplicity":"single","requires_site":false,"requires_version":true,"already_installed":false,"available_versions":["18.4","18.7-full","18.7"],"default_port":5432,"suggested_port":5432,"latest_versions":["18.7-full","18.7"]}]}"#
+    );
+    assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
+}
+
+#[test]
+fn addable_service_type_latest_versions_defaults_to_empty_when_absent() {
+    let json = r#"{"type_id":"redis","display_name":"Redis","multiplicity":"single","requires_site":false,"requires_version":true,"already_installed":false,"available_versions":["8.6.3"],"default_port":6379,"suggested_port":6379}"#;
+    let decoded: AddableServiceType = serde_json::from_str(json).unwrap();
+    assert!(decoded.latest_versions.is_empty());
+}
+
+#[test]
+fn addable_service_type_license_notice_defaults_to_none_when_absent() {
+    let json = r#"{"type_id":"redis","display_name":"Redis","multiplicity":"single","requires_site":false,"requires_version":true,"already_installed":false,"available_versions":[],"default_port":6379,"suggested_port":6379}"#;
+    let decoded: AddableServiceType = serde_json::from_str(json).unwrap();
+    assert_eq!(decoded.license_notice, None);
 }
 
 #[test]
@@ -1931,6 +2114,8 @@ fn response_services_per_site_instance_byte_shape() {
             site: Some("blog".into()),
             error: Some("artisan reverb:start exited with code 1".into()),
             supports_overrides: false,
+            update_available: None,
+            stale_entry: false,
         }],
     };
     let s = serde_json::to_string(&r).unwrap();
@@ -1984,6 +2169,16 @@ fn request_change_service_version_byte_shape() {
 }
 
 #[test]
+fn request_update_service_byte_shape() {
+    let r = Request::UpdateService {
+        service: "redis".into(),
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(s, r#"{"type":"update_service","service":"redis"}"#);
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
 fn request_list_databases_byte_shape() {
     let r = Request::ListDatabases {
         service: "mysql".into(),
@@ -2028,6 +2223,8 @@ fn request_restore_database_byte_shape() {
         service: "mysql".into(),
         name: "app".into(),
         path: PathBuf::from("/srv/app.sql"),
+        replace: false,
+        skip_snapshot: false,
     };
     let s = serde_json::to_string(&r).unwrap();
     assert_eq!(
@@ -2035,6 +2232,231 @@ fn request_restore_database_byte_shape() {
         r#"{"type":"restore_database","service":"mysql","name":"app","path":"/srv/app.sql"}"#
     );
     assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
+fn request_restore_database_replace_byte_shape() {
+    let r = Request::RestoreDatabase {
+        service: "mysql".into(),
+        name: "app".into(),
+        path: PathBuf::from("/srv/app.sql"),
+        replace: true,
+        skip_snapshot: false,
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"restore_database","service":"mysql","name":"app","path":"/srv/app.sql","replace":true}"#
+    );
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
+fn request_restore_database_without_replace_decodes_as_false() {
+    let decoded: Request = serde_json::from_str(
+        r#"{"type":"restore_database","service":"mysql","name":"app","path":"/srv/app.sql"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        decoded,
+        Request::RestoreDatabase {
+            service: "mysql".into(),
+            name: "app".into(),
+            path: PathBuf::from("/srv/app.sql"),
+            replace: false,
+            skip_snapshot: false,
+        }
+    );
+}
+
+#[test]
+fn request_restore_database_skip_snapshot_byte_shape() {
+    let r = Request::RestoreDatabase {
+        service: "mysql".into(),
+        name: "app".into(),
+        path: PathBuf::from("/srv/app.sql"),
+        replace: true,
+        skip_snapshot: true,
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"restore_database","service":"mysql","name":"app","path":"/srv/app.sql","replace":true,"skip_snapshot":true}"#
+    );
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
+fn request_restore_database_without_skip_snapshot_decodes_as_false() {
+    let decoded: Request = serde_json::from_str(
+        r#"{"type":"restore_database","service":"mysql","name":"app","path":"/srv/app.sql","replace":true}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        decoded,
+        Request::RestoreDatabase {
+            service: "mysql".into(),
+            name: "app".into(),
+            path: PathBuf::from("/srv/app.sql"),
+            replace: true,
+            skip_snapshot: false,
+        }
+    );
+}
+
+#[test]
+fn request_create_db_snapshot_byte_shape() {
+    let named = Request::CreateDbSnapshot {
+        service: "mysql".into(),
+        name: "app".into(),
+        snapshot_name: Some("before-upgrade".into()),
+    };
+    let s = serde_json::to_string(&named).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"create_db_snapshot","service":"mysql","name":"app","snapshot_name":"before-upgrade"}"#
+    );
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), named);
+
+    let unnamed = Request::CreateDbSnapshot {
+        service: "mysql".into(),
+        name: "app".into(),
+        snapshot_name: None,
+    };
+    let s = serde_json::to_string(&unnamed).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"create_db_snapshot","service":"mysql","name":"app"}"#
+    );
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), unnamed);
+}
+
+#[test]
+fn request_list_db_snapshots_byte_shape() {
+    let r = Request::ListDbSnapshots {
+        service: "postgres".into(),
+        name: "app".into(),
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"list_db_snapshots","service":"postgres","name":"app"}"#
+    );
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
+fn request_restore_db_snapshot_byte_shape() {
+    let r = Request::RestoreDbSnapshot {
+        service: "mysql".into(),
+        name: "app".into(),
+        id: "20261209T143005Z".into(),
+        skip_snapshot: false,
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"restore_db_snapshot","service":"mysql","name":"app","id":"20261209T143005Z"}"#
+    );
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
+fn request_restore_db_snapshot_skip_snapshot_byte_shape() {
+    let r = Request::RestoreDbSnapshot {
+        service: "mysql".into(),
+        name: "app".into(),
+        id: "20261209T143005123Z".into(),
+        skip_snapshot: true,
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"restore_db_snapshot","service":"mysql","name":"app","id":"20261209T143005123Z","skip_snapshot":true}"#
+    );
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
+fn request_restore_db_snapshot_without_skip_snapshot_decodes_as_false() {
+    let decoded: Request = serde_json::from_str(
+        r#"{"type":"restore_db_snapshot","service":"mysql","name":"app","id":"20261209T143005123Z"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        decoded,
+        Request::RestoreDbSnapshot {
+            service: "mysql".into(),
+            name: "app".into(),
+            id: "20261209T143005123Z".into(),
+            skip_snapshot: false,
+        }
+    );
+}
+
+#[test]
+fn request_delete_db_snapshot_byte_shape() {
+    let r = Request::DeleteDbSnapshot {
+        service: "mariadb".into(),
+        name: "app".into(),
+        id: "20261209T143005Z-seed".into(),
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"delete_db_snapshot","service":"mariadb","name":"app","id":"20261209T143005Z-seed"}"#
+    );
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
+fn request_import_database_byte_shape() {
+    let r = Request::ImportDatabase {
+        service: "mysql".into(),
+        name: "app".into(),
+        path: PathBuf::from("/srv/app.sql.gz"),
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"import_database","service":"mysql","name":"app","path":"/srv/app.sql.gz"}"#
+    );
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
+fn request_set_db_snapshot_keep_byte_shape() {
+    let r = Request::SetDbSnapshotKeep { keep: 5 };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(s, r#"{"type":"set_db_snapshot_keep","keep":5}"#);
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
+fn response_db_snapshots_byte_shape() {
+    let r = Response::DbSnapshots {
+        snapshots: vec![
+            DbSnapshotSummary {
+                id: "20261209T143005Z-seed".into(),
+                name: Some("seed".into()),
+                created_at: 1_796_826_605,
+                size_bytes: 2048,
+            },
+            DbSnapshotSummary {
+                id: "20261209T143004Z".into(),
+                name: None,
+                created_at: 1_796_826_604,
+                size_bytes: 1024,
+            },
+        ],
+        keep: 10,
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"db_snapshots","snapshots":[{"id":"20261209T143005Z-seed","name":"seed","created_at":1796826605,"size_bytes":2048},{"id":"20261209T143004Z","created_at":1796826604,"size_bytes":1024}],"keep":10}"#
+    );
+    assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
 }
 
 #[test]
@@ -2073,6 +2495,8 @@ fn response_services_byte_shape() {
             site: None,
             error: None,
             supports_overrides: false,
+            update_available: None,
+            stale_entry: false,
         }],
     };
     let s = serde_json::to_string(&r).unwrap();
@@ -2101,6 +2525,8 @@ fn response_services_supports_overrides_byte_shape() {
             site: None,
             error: None,
             supports_overrides: true,
+            update_available: None,
+            stale_entry: false,
         }],
     };
     let s = serde_json::to_string(&r).unwrap();
@@ -2120,6 +2546,90 @@ fn service_status_without_supports_overrides_decodes_as_false() {
     }
 }
 
+/// `stale_entry` is additive: omitted from the wire when `false` and emitted
+/// last when `true`.
+#[test]
+fn response_services_stale_entry_byte_shape() {
+    let mut status = ServiceStatus {
+        service: "mariadb".into(),
+        display_name: "MariaDB".into(),
+        installed_versions: vec![],
+        selected_version: None,
+        state: ServiceRunState::Stopped,
+        pid: None,
+        listen: None,
+        port: 3306,
+        enabled: true,
+        supports_databases: true,
+        type_id: "mariadb".into(),
+        site: None,
+        error: None,
+        supports_overrides: false,
+        update_available: None,
+        stale_entry: false,
+    };
+    let r = Response::Services {
+        services: vec![status.clone()],
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"services","services":[{"service":"mariadb","display_name":"MariaDB","installed_versions":[],"selected_version":null,"state":"stopped","pid":null,"listen":null,"port":3306,"enabled":true,"supports_databases":true,"type_id":"mariadb"}]}"#
+    );
+    status.stale_entry = true;
+    let r = Response::Services {
+        services: vec![status],
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"services","services":[{"service":"mariadb","display_name":"MariaDB","installed_versions":[],"selected_version":null,"state":"stopped","pid":null,"listen":null,"port":3306,"enabled":true,"supports_databases":true,"type_id":"mariadb","stale_entry":true}]}"#
+    );
+    assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
+}
+
+/// An older daemon's payload, which has no `stale_entry` key at all, still
+/// decodes and reads as "not stale".
+#[test]
+fn service_status_without_stale_entry_decodes_as_false() {
+    let s = r#"{"type":"services","services":[{"service":"redis","display_name":"Redis (Valkey)","installed_versions":["8"],"selected_version":"8","state":"running","pid":42,"listen":"127.0.0.1:6379","port":6379,"enabled":true,"supports_databases":false}]}"#;
+    match serde_json::from_str::<Response>(s).unwrap() {
+        Response::Services { services } => assert!(!services[0].stale_entry),
+        other => panic!("expected Response::Services, got {other:?}"),
+    }
+}
+
+#[test]
+fn service_status_update_available_skipped_when_none() {
+    let mut status = ServiceStatus {
+        service: "redis".into(),
+        display_name: "Redis (Valkey)".into(),
+        installed_versions: vec!["9.1.0".into()],
+        selected_version: Some("9.1.0".into()),
+        state: ServiceRunState::Stopped,
+        pid: None,
+        listen: None,
+        port: 6379,
+        enabled: true,
+        supports_databases: false,
+        type_id: "redis".into(),
+        site: None,
+        error: None,
+        supports_overrides: true,
+        update_available: None,
+        stale_entry: false,
+    };
+    let s = serde_json::to_string(&status).unwrap();
+    assert!(!s.contains("update_available"), "{s}");
+    status.update_available = Some("9.1.1".into());
+    let s = serde_json::to_string(&status).unwrap();
+    assert!(
+        s.ends_with(r#","supports_overrides":true,"update_available":"9.1.1"}"#),
+        "{s}"
+    );
+    assert_eq!(serde_json::from_str::<ServiceStatus>(&s).unwrap(), status);
+}
+
 #[test]
 fn response_services_empty_byte_shape() {
     let r = Response::Services { services: vec![] };
@@ -2135,12 +2645,36 @@ fn response_available_services_byte_shape() {
             service: "redis".into(),
             available: vec!["7".into(), "8".into()],
             installed: vec!["8".into()],
+            latest: vec![],
         }],
     };
     let s = serde_json::to_string(&r).unwrap();
     let expected = r#"{"type":"available_services","services":[{"service":"redis","available":["7","8"],"installed":["8"]}]}"#;
     assert_eq!(s, expected);
     assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
+}
+
+#[test]
+fn response_available_services_latest_byte_shape() {
+    let r = Response::AvailableServices {
+        services: vec![ServiceAvailability {
+            service: "postgres".into(),
+            available: vec!["18.4".into(), "18.7-full".into(), "18.7".into()],
+            installed: vec!["18.4".into()],
+            latest: vec!["18.7-full".into(), "18.7".into()],
+        }],
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    let expected = r#"{"type":"available_services","services":[{"service":"postgres","available":["18.4","18.7-full","18.7"],"installed":["18.4"],"latest":["18.7-full","18.7"]}]}"#;
+    assert_eq!(s, expected);
+    assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
+}
+
+#[test]
+fn service_availability_latest_defaults_to_empty_when_absent() {
+    let json = r#"{"service":"redis","available":["7","8"],"installed":["8"]}"#;
+    let decoded: ServiceAvailability = serde_json::from_str(json).unwrap();
+    assert!(decoded.latest.is_empty());
 }
 
 #[test]
@@ -2390,6 +2924,356 @@ fn response_dumps_byte_shape() {
     assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
 }
 
+// ---------- Insights ----------
+
+fn assert_request_pin(r: &Request, expected: &str) {
+    let s = serde_json::to_string(r).unwrap();
+    assert_eq!(s, expected);
+    assert_eq!(&serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+fn assert_response_pin(r: &Response, expected: &str) {
+    let s = serde_json::to_string(r).unwrap();
+    assert_eq!(s, expected);
+    assert_eq!(&serde_json::from_str::<Response>(&s).unwrap(), r);
+}
+
+#[test]
+fn request_insights_variants_byte_shape() {
+    let cases: Vec<(Request, &str)> = vec![
+        (Request::InsightsStatus, r#"{"type":"insights_status"}"#),
+        (
+            Request::SetInsightsEnabled {
+                site: "blog".into(),
+                enabled: true,
+            },
+            r#"{"type":"set_insights_enabled","site":"blog","enabled":true}"#,
+        ),
+        (
+            Request::SetInsightsThresholds {
+                thresholds: InsightsThresholds::default(),
+            },
+            r#"{"type":"set_insights_thresholds","thresholds":{"n_plus_one_min":5,"duplicate_min":2,"slow_query_ms":100,"large_read_rows":1000,"max_queries":50}}"#,
+        ),
+        (
+            Request::InsightsOverview {
+                site: "blog".into(),
+                range: InsightsRange::OneHour,
+            },
+            r#"{"type":"insights_overview","site":"blog","range":"1h"}"#,
+        ),
+        (
+            Request::ListInsightsRequests {
+                site: "blog".into(),
+                range: InsightsRange::FiveMinutes,
+                query: None,
+                sort: InsightsSort::Recent,
+                limit: 100,
+            },
+            r#"{"type":"list_insights_requests","site":"blog","range":"5m","sort":"recent","limit":100}"#,
+        ),
+        (
+            Request::ListInsightsRequests {
+                site: "blog".into(),
+                range: InsightsRange::OneDay,
+                query: Some("orders".into()),
+                sort: InsightsSort::Slowest,
+                limit: 10,
+            },
+            r#"{"type":"list_insights_requests","site":"blog","range":"24h","query":"orders","sort":"slowest","limit":10}"#,
+        ),
+        (
+            Request::GetInsightsRequest {
+                site: "blog".into(),
+                request_id: "0123456789abcdef0000000000000001".into(),
+                ts_ms: 1,
+            },
+            r#"{"type":"get_insights_request","site":"blog","request_id":"0123456789abcdef0000000000000001","ts_ms":1}"#,
+        ),
+        (
+            Request::DismissInsightsIssue {
+                site: "blog".into(),
+                key: "00000000000000ff".into(),
+                dismissed: true,
+            },
+            r#"{"type":"dismiss_insights_issue","site":"blog","key":"00000000000000ff","dismissed":true}"#,
+        ),
+        (
+            Request::ClearInsights {
+                site: "blog".into(),
+            },
+            r#"{"type":"clear_insights","site":"blog"}"#,
+        ),
+    ];
+    for (r, expected) in &cases {
+        assert_request_pin(r, expected);
+    }
+}
+
+#[test]
+fn insights_enum_values_byte_shape() {
+    for (r, s) in [
+        (InsightsRange::FiveMinutes, r#""5m""#),
+        (InsightsRange::OneHour, r#""1h""#),
+        (InsightsRange::OneDay, r#""24h""#),
+    ] {
+        assert_eq!(serde_json::to_string(&r).unwrap(), s);
+        assert_eq!(serde_json::from_str::<InsightsRange>(s).unwrap(), r);
+    }
+    for (v, s) in [
+        (InsightsSort::Recent, r#""recent""#),
+        (InsightsSort::Slowest, r#""slowest""#),
+    ] {
+        assert_eq!(serde_json::to_string(&v).unwrap(), s);
+        assert_eq!(serde_json::from_str::<InsightsSort>(s).unwrap(), v);
+    }
+    for (v, s) in [
+        (InsightsRouteKind::Template, r#""template""#),
+        (InsightsRouteKind::Script, r#""script""#),
+        (InsightsRouteKind::Path, r#""path""#),
+    ] {
+        assert_eq!(serde_json::to_string(&v).unwrap(), s);
+        assert_eq!(serde_json::from_str::<InsightsRouteKind>(s).unwrap(), v);
+    }
+    for (v, s) in [
+        (InsightsIssueKind::NPlusOne, r#""n_plus_one""#),
+        (InsightsIssueKind::Duplicate, r#""duplicate""#),
+        (InsightsIssueKind::SlowQuery, r#""slow_query""#),
+        (InsightsIssueKind::LargeRead, r#""large_read""#),
+        (InsightsIssueKind::TooManyQueries, r#""too_many_queries""#),
+    ] {
+        assert_eq!(serde_json::to_string(&v).unwrap(), s);
+        assert_eq!(serde_json::from_str::<InsightsIssueKind>(s).unwrap(), v);
+    }
+    for (v, s) in [
+        (InsightsTimePart::App, r#""app""#),
+        (InsightsTimePart::Db, r#""db""#),
+        (InsightsTimePart::Http, r#""http""#),
+        (InsightsTimePart::Wait, r#""wait""#),
+    ] {
+        assert_eq!(serde_json::to_string(&v).unwrap(), s);
+        assert_eq!(serde_json::from_str::<InsightsTimePart>(s).unwrap(), v);
+    }
+}
+
+#[test]
+fn response_insights_status_byte_shape() {
+    let r = Response::InsightsStatus {
+        sites: vec!["blog".into()],
+        thresholds: InsightsThresholds::default(),
+        capture_enabled: true,
+        open_issues: 3,
+    };
+    assert_response_pin(
+        &r,
+        r#"{"type":"insights_status","sites":["blog"],"thresholds":{"n_plus_one_min":5,"duplicate_min":2,"slow_query_ms":100,"large_read_rows":1000,"max_queries":50},"capture_enabled":true,"open_issues":3}"#,
+    );
+}
+
+#[test]
+fn response_insights_overview_empty_byte_shape() {
+    let r = Response::InsightsOverview {
+        overview: Box::new(InsightsOverview::empty(InsightsRange::FiveMinutes)),
+    };
+    assert_response_pin(
+        &r,
+        r#"{"type":"insights_overview","overview":{"range":"5m","kpis":{"requests":0,"per_minute":0.0,"static_skipped":0,"failed_pct":0.0,"s5xx":0,"s4xx":0,"queries_max":0},"cold":0,"dropped_requests":0,"dropped_frames":0,"ext_seen":false,"ext_available":true,"series":[],"breakdown":[],"routes":[],"queries":[],"issues":[]}}"#,
+    );
+}
+
+#[test]
+fn response_insights_overview_populated_byte_shape() {
+    let overview = InsightsOverview {
+        range: InsightsRange::OneHour,
+        kpis: InsightsKpis {
+            p50_ms: Some(12.5),
+            p95_ms: Some(80.0),
+            p50_delta_ms: Some(-1.5),
+            p95_spike_ms: Some(212.0),
+            p95_spike_at_ms: Some(60_000),
+            requests: 31,
+            per_minute: 0.5,
+            static_skipped: 412,
+            failed_pct: 3.2,
+            s5xx: 1,
+            s4xx: 2,
+            queries_avg: Some(4.5),
+            queries_max: 48,
+            queries_max_route: Some("GET /orders/{order}".into()),
+        },
+        cold: 2,
+        dropped_requests: 0,
+        dropped_frames: 1,
+        ext_seen: true,
+        ext_available: true,
+        series: vec![InsightsPoint {
+            t_ms: 60_000,
+            count: 3,
+            p50_ms: Some(10.0),
+            p95_ms: None,
+            errors: 0,
+        }],
+        breakdown: vec![InsightsSlice {
+            part: InsightsTimePart::Db,
+            share: 0.25,
+            mean_ms: 3.0,
+        }],
+        routes: vec![InsightsRoute {
+            method: "GET".into(),
+            label: "/orders/{order}".into(),
+            kind: InsightsRouteKind::Template,
+            name: Some("orders.show".into()),
+            action: None,
+            requests: 3,
+            p50_ms: Some(10.0),
+            p95_ms: Some(20.0),
+            share: 1.0,
+            queries_per_request: Some(48.0),
+            issue_kinds: vec![InsightsIssueKind::NPlusOne],
+        }],
+        queries: vec![InsightsQuery {
+            fingerprint: "select * from users where id = ?".into(),
+            count: 48,
+            total_ms: 24.0,
+            mean_ms: 0.5,
+            route_label: None,
+        }],
+        issues: vec![InsightsIssue {
+            key: "00000000000000ff".into(),
+            kind: InsightsIssueKind::NPlusOne,
+            sql: Some("select * from users where id = ?".into()),
+            hint: "Eager load".into(),
+            file: Some("app/Http/Controllers/OrderController.php".into()),
+            line: Some(42),
+            route_method: Some("GET".into()),
+            route_label: Some("/orders/{order}".into()),
+            occurrences: 48,
+            affected_requests: 1,
+            impact_ms: 24.0,
+            max_in_request: 48,
+            last_request_id: Some("ab".into()),
+            last_request_ts_ms: Some(60_000),
+            dismissed: false,
+        }],
+    };
+    let r = Response::InsightsOverview {
+        overview: Box::new(overview),
+    };
+    assert_response_pin(
+        &r,
+        r#"{"type":"insights_overview","overview":{"range":"1h","kpis":{"p50_ms":12.5,"p95_ms":80.0,"p50_delta_ms":-1.5,"p95_spike_ms":212.0,"p95_spike_at_ms":60000,"requests":31,"per_minute":0.5,"static_skipped":412,"failed_pct":3.2,"s5xx":1,"s4xx":2,"queries_avg":4.5,"queries_max":48,"queries_max_route":"GET /orders/{order}"},"cold":2,"dropped_requests":0,"dropped_frames":1,"ext_seen":true,"ext_available":true,"series":[{"t_ms":60000,"count":3,"p50_ms":10.0,"errors":0}],"breakdown":[{"part":"db","share":0.25,"mean_ms":3.0}],"routes":[{"method":"GET","label":"/orders/{order}","kind":"template","name":"orders.show","requests":3,"p50_ms":10.0,"p95_ms":20.0,"share":1.0,"queries_per_request":48.0,"issue_kinds":["n_plus_one"]}],"queries":[{"fingerprint":"select * from users where id = ?","count":48,"total_ms":24.0,"mean_ms":0.5}],"issues":[{"key":"00000000000000ff","kind":"n_plus_one","sql":"select * from users where id = ?","hint":"Eager load","file":"app/Http/Controllers/OrderController.php","line":42,"route_method":"GET","route_label":"/orders/{order}","occurrences":48,"affected_requests":1,"impact_ms":24.0,"max_in_request":48,"last_request_id":"ab","last_request_ts_ms":60000}]}}"#,
+    );
+}
+
+fn insights_summary_fixture() -> InsightsRequestSummary {
+    InsightsRequestSummary {
+        id: "0123456789abcdef0000000000000001".into(),
+        ts_ms: 1_700_000_000_000,
+        method: "GET".into(),
+        path: "/orders/1042".into(),
+        route_label: "/orders/{order}".into(),
+        route_name: None,
+        route_action: Some("OrderController@show".into()),
+        status: 200,
+        duration_ms: 48.5,
+        ext_duration_ms: None,
+        bytes: 1024,
+        content_type: Some("text/html".into()),
+        cold: true,
+        aborted: false,
+        traced: true,
+        queries: 2,
+        dumps: 0,
+        logs: 1,
+        issue_kinds: vec![],
+        db_ms: Some(1.5),
+        http_ms: None,
+        wait_ms: Some(0.0),
+        app_ms: Some(47.0),
+    }
+}
+
+#[test]
+fn response_insights_requests_byte_shape() {
+    let r = Response::InsightsRequests {
+        requests: vec![insights_summary_fixture()],
+    };
+    assert_response_pin(
+        &r,
+        r#"{"type":"insights_requests","requests":[{"id":"0123456789abcdef0000000000000001","ts_ms":1700000000000,"method":"GET","path":"/orders/1042","route_label":"/orders/{order}","route_action":"OrderController@show","status":200,"duration_ms":48.5,"bytes":1024,"content_type":"text/html","cold":true,"traced":true,"queries":2,"dumps":0,"logs":1,"db_ms":1.5,"wait_ms":0.0,"app_ms":47.0}]}"#,
+    );
+}
+
+#[test]
+fn response_insights_request_byte_shape() {
+    let r = Response::InsightsRequest {
+        request: Box::new(InsightsRequestDetail {
+            summary: insights_summary_fixture(),
+            events: vec![InsightsEvent {
+                idx: 0,
+                category: DumpCategory::Query,
+                t_us: Some(150),
+                dur_us: Some(500),
+                payload: serde_json::json!({ "sql": "select 1" }),
+            }],
+            issues: vec![InsightsRequestIssue {
+                kind: InsightsIssueKind::Duplicate,
+                key: "00000000000000ff".into(),
+                event_indices: vec![0, 1],
+                count: 2,
+                time_ms: 1.0,
+                file: None,
+                line: None,
+                hint: "Cache it".into(),
+                dismissed: false,
+            }],
+            truncated: true,
+            lifecycle: None,
+        }),
+    };
+    assert_response_pin(
+        &r,
+        r#"{"type":"insights_request","request":{"summary":{"id":"0123456789abcdef0000000000000001","ts_ms":1700000000000,"method":"GET","path":"/orders/1042","route_label":"/orders/{order}","route_action":"OrderController@show","status":200,"duration_ms":48.5,"bytes":1024,"content_type":"text/html","cold":true,"traced":true,"queries":2,"dumps":0,"logs":1,"db_ms":1.5,"wait_ms":0.0,"app_ms":47.0},"events":[{"idx":0,"category":"query","t_us":150,"dur_us":500,"payload":{"sql":"select 1"}}],"issues":[{"kind":"duplicate","key":"00000000000000ff","event_indices":[0,1],"count":2,"time_ms":1.0,"hint":"Cache it"}],"truncated":true}}"#,
+    );
+}
+
+#[test]
+fn response_insights_request_lifecycle_and_dismissed_byte_shape() {
+    let r = Response::InsightsRequest {
+        request: Box::new(InsightsRequestDetail {
+            summary: insights_summary_fixture(),
+            events: vec![InsightsEvent {
+                idx: 0,
+                category: DumpCategory::Query,
+                t_us: Some(150),
+                dur_us: Some(500),
+                payload: serde_json::json!({ "sql": "select 1" }),
+            }],
+            issues: vec![InsightsRequestIssue {
+                kind: InsightsIssueKind::Duplicate,
+                key: "00000000000000ff".into(),
+                event_indices: vec![0, 1],
+                count: 2,
+                time_ms: 1.0,
+                file: None,
+                line: None,
+                hint: "Cache it".into(),
+                dismissed: true,
+            }],
+            truncated: true,
+            lifecycle: Some(InsightsLifecycle {
+                booted_us: Some(21843),
+                controller_us: None,
+                handled_us: Some(41020),
+            }),
+        }),
+    };
+    assert_response_pin(
+        &r,
+        r#"{"type":"insights_request","request":{"summary":{"id":"0123456789abcdef0000000000000001","ts_ms":1700000000000,"method":"GET","path":"/orders/1042","route_label":"/orders/{order}","route_action":"OrderController@show","status":200,"duration_ms":48.5,"bytes":1024,"content_type":"text/html","cold":true,"traced":true,"queries":2,"dumps":0,"logs":1,"db_ms":1.5,"wait_ms":0.0,"app_ms":47.0},"events":[{"idx":0,"category":"query","t_us":150,"dur_us":500,"payload":{"sql":"select 1"}}],"issues":[{"kind":"duplicate","key":"00000000000000ff","event_indices":[0,1],"count":2,"time_ms":1.0,"hint":"Cache it","dismissed":true}],"truncated":true,"lifecycle":{"booted_us":21843,"handled_us":41020}}}"#,
+    );
+}
+
 // ---------- Mail ----------
 
 #[test]
@@ -2563,6 +3447,150 @@ fn response_network_byte_shapes() {
         r#"{"type":"network_test","result":{"ok":true,"url":"https://files.yerd.app/latest.json","status":200,"via":"http://u:***@proxy:3128","source":"manual"}}"#
     );
     assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), test);
+}
+
+#[test]
+fn request_set_language_byte_shape() {
+    let r = Request::SetLanguage {
+        language: yerd_core::Language::Fr,
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(s, r#"{"type":"set_language","language":"fr"}"#);
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
+fn request_set_site_lan_byte_shape() {
+    let r = Request::SetSiteLan {
+        site: "shop".into(),
+        open: true,
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(s, r#"{"type":"set_site_lan","site":"shop","open":true}"#);
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
+fn request_set_tld_byte_shape_each_stage() {
+    for (stage, text) in [
+        (yerd_ipc::TldChangeStage::Check, "check"),
+        (yerd_ipc::TldChangeStage::Prepare, "prepare"),
+        (yerd_ipc::TldChangeStage::Commit, "commit"),
+        (yerd_ipc::TldChangeStage::Abort, "abort"),
+    ] {
+        let r = Request::SetTld {
+            tld: "yerd".into(),
+            stage,
+        };
+        let s = serde_json::to_string(&r).unwrap();
+        let expected = format!(r#"{{"type":"set_tld","tld":"yerd","stage":"{text}"}}"#);
+        assert_eq!(s, expected, "stage = {stage:?}");
+        assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+    }
+}
+
+#[test]
+fn status_resolver_points_to_appears_only_when_set() {
+    let mut report = sample_status_report();
+    let s = serde_json::to_string(&report).unwrap();
+    assert!(!s.contains("resolver_points_to"), "absent when None: {s}");
+
+    report.resolver_points_to = Some("127.0.0.1:53".into());
+    let s = serde_json::to_string(&report).unwrap();
+    assert!(
+        s.contains(r#""resolver_installed":true,"resolver_points_to":"127.0.0.1:53","#),
+        "{s}"
+    );
+    let back: StatusReport = serde_json::from_str(&s).unwrap();
+    assert_eq!(back, report);
+
+    let legacy = serde_json::to_string(&sample_status_report()).unwrap();
+    let decoded: StatusReport = serde_json::from_str(&legacy).unwrap();
+    assert_eq!(decoded.resolver_points_to, None);
+}
+
+#[test]
+fn request_list_lan_sites_byte_shape() {
+    let s = serde_json::to_string(&Request::ListLanSites).unwrap();
+    assert_eq!(s, r#"{"type":"list_lan_sites"}"#);
+    assert_eq!(
+        serde_json::from_str::<Request>(&s).unwrap(),
+        Request::ListLanSites
+    );
+}
+
+#[test]
+fn response_lan_site_byte_shape() {
+    let r = Response::LanSite {
+        site: yerd_ipc::LanSite {
+            site: "shop".into(),
+            port: 7400,
+            url: Some("http://192.168.1.42:7400".into()),
+            listening: true,
+            warnings: vec![
+                yerd_ipc::LanWarning::LocalEnvUrl {
+                    key: "APP_URL".into(),
+                },
+                yerd_ipc::LanWarning::Vite,
+            ],
+        },
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"lan_site","site":{"site":"shop","port":7400,"url":"http://192.168.1.42:7400","listening":true,"warnings":[{"kind":"local_env_url","key":"APP_URL"},{"kind":"vite"}]}}"#
+    );
+    assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
+}
+
+#[test]
+fn response_lan_sites_omits_empty_url_and_warnings() {
+    let r = Response::LanSites {
+        active: false,
+        running: true,
+        sites: vec![yerd_ipc::LanSite {
+            site: "shop".into(),
+            port: 7400,
+            url: None,
+            listening: false,
+            warnings: vec![],
+        }],
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"lan_sites","active":false,"running":true,"sites":[{"site":"shop","port":7400,"listening":false}]}"#
+    );
+    assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
+}
+
+#[test]
+fn site_entry_lan_port_is_omitted_when_none() {
+    let mut entry = plain(Site::parked("foo", "/srv/foo", PhpVersion::new(8, 3)).unwrap());
+    let s = serde_json::to_string(&entry).unwrap();
+    assert!(!s.contains("lan_port"), "{s}");
+    entry.lan_port = Some(7400);
+    let s = serde_json::to_string(&entry).unwrap();
+    assert!(s.ends_with(r#","lan_port":7400}"#), "{s}");
+    assert_eq!(
+        serde_json::from_str::<yerd_ipc::SiteEntry>(&s).unwrap(),
+        entry
+    );
+}
+
+#[test]
+fn status_without_language_decodes_as_none() {
+    let mut report = sample_status_report();
+    report.language = Some(yerd_core::Language::Es);
+    let mut value = serde_json::to_value(&report).unwrap();
+    assert_eq!(value["language"], "es");
+    value.as_object_mut().unwrap().remove("language");
+    let back: StatusReport = serde_json::from_value(value).unwrap();
+    assert_eq!(back.language, None);
+    assert_eq!(back.lang(), yerd_core::Language::En);
+    report.language = None;
+    let s = serde_json::to_string(&report).unwrap();
+    assert!(!s.contains("language"), "{s}");
 }
 
 #[test]
@@ -2794,6 +3822,14 @@ fn request_list_tools_byte_shape() {
 }
 
 #[test]
+fn request_check_tool_updates_byte_shape() {
+    let r = Request::CheckToolUpdates;
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(s, r#"{"type":"check_tool_updates"}"#);
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
 fn request_install_tool_byte_shape() {
     let r = Request::InstallTool {
         tool: "node".into(),
@@ -2845,6 +3881,10 @@ fn response_tools_byte_shape() {
             external: false,
             external_path: None,
             update_available: None,
+            components: Vec::new(),
+            external_version: None,
+            web_tool: None,
+            default_toolchain: None,
         }],
     };
     let s = serde_json::to_string(&r).unwrap();
@@ -2865,6 +3905,10 @@ fn response_tools_external_byte_shape() {
             external: true,
             external_path: Some("/opt/homebrew/bin/node".into()),
             update_available: None,
+            components: Vec::new(),
+            external_version: None,
+            web_tool: None,
+            default_toolchain: None,
         }],
     };
     let s = serde_json::to_string(&r).unwrap();
@@ -2885,11 +3929,217 @@ fn response_tools_update_available_byte_shape() {
             external: false,
             external_path: None,
             update_available: Some("2.8.12".into()),
+            components: Vec::new(),
+            external_version: None,
+            web_tool: None,
+            default_toolchain: None,
         }],
     };
     let s = serde_json::to_string(&r).unwrap();
     let expected = r#"{"type":"tools","tools":[{"id":"composer","display_name":"Composer","installed":true,"version":"2.8.1","binaries":["composer"],"update_available":"2.8.12"}]}"#;
     assert_eq!(s, expected);
+    assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
+}
+
+#[test]
+fn response_tools_components_byte_shape() {
+    let r = Response::Tools {
+        tools: vec![ToolStatus {
+            id: "rustup".into(),
+            display_name: "rustup".into(),
+            installed: true,
+            version: Some("1.29.0".into()),
+            binaries: vec!["rustup".into(), "cargo".into(), "rustc".into()],
+            external: false,
+            external_path: None,
+            update_available: None,
+            components: vec![
+                ToolComponent {
+                    name: "cargo".into(),
+                    version: Some("1.96.0".into()),
+                },
+                ToolComponent {
+                    name: "rustc".into(),
+                    version: None,
+                },
+            ],
+            external_version: None,
+            web_tool: None,
+            default_toolchain: None,
+        }],
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    let expected = r#"{"type":"tools","tools":[{"id":"rustup","display_name":"rustup","installed":true,"version":"1.29.0","binaries":["rustup","cargo","rustc"],"components":[{"name":"cargo","version":"1.96.0"},{"name":"rustc","version":null}]}]}"#;
+    assert_eq!(s, expected);
+    assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
+
+    let legacy = r#"{"type":"tools","tools":[{"id":"node","display_name":"Node.js","installed":true,"version":"v24.17.0","binaries":["node"]}]}"#;
+    let Response::Tools { tools } = serde_json::from_str::<Response>(legacy).unwrap() else {
+        panic!("expected tools");
+    };
+    assert!(tools[0].components.is_empty());
+}
+
+#[test]
+fn response_tools_external_version_byte_shape() {
+    let r = Response::Tools {
+        tools: vec![ToolStatus {
+            id: "go".into(),
+            display_name: "Go".into(),
+            installed: false,
+            version: None,
+            binaries: vec!["go".into(), "gofmt".into()],
+            external: true,
+            external_path: Some("/usr/local/go/bin/go".into()),
+            update_available: None,
+            components: Vec::new(),
+            external_version: Some("1.27.4".into()),
+            web_tool: None,
+            default_toolchain: None,
+        }],
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    let expected = r#"{"type":"tools","tools":[{"id":"go","display_name":"Go","installed":false,"version":null,"binaries":["go","gofmt"],"external":true,"external_path":"/usr/local/go/bin/go","external_version":"1.27.4"}]}"#;
+    assert_eq!(s, expected);
+    assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
+
+    let legacy = r#"{"type":"tools","tools":[{"id":"node","display_name":"Node.js","installed":false,"version":null,"binaries":["node"],"external":true,"external_path":"/opt/homebrew/bin/node"}]}"#;
+    let Response::Tools { tools } = serde_json::from_str::<Response>(legacy).unwrap() else {
+        panic!("expected tools");
+    };
+    assert_eq!(tools[0].external_version, None);
+}
+
+#[test]
+fn response_tools_default_toolchain_appears_only_when_set() {
+    let tool = |default: Option<&str>| ToolStatus {
+        id: "rustup".into(),
+        display_name: "rustup".into(),
+        installed: true,
+        version: Some("1.29.0".into()),
+        binaries: vec!["rustup".into()],
+        external: false,
+        external_path: None,
+        update_available: None,
+        components: Vec::new(),
+        external_version: None,
+        web_tool: None,
+        default_toolchain: default.map(str::to_owned),
+    };
+    let cases = [
+        (
+            None,
+            r#"{"type":"tools","tools":[{"id":"rustup","display_name":"rustup","installed":true,"version":"1.29.0","binaries":["rustup"]}]}"#,
+        ),
+        (
+            Some("1.85.0-aarch64-apple-darwin"),
+            r#"{"type":"tools","tools":[{"id":"rustup","display_name":"rustup","installed":true,"version":"1.29.0","binaries":["rustup"],"default_toolchain":"1.85.0-aarch64-apple-darwin"}]}"#,
+        ),
+    ];
+    for (default, expected) in cases {
+        let r = Response::Tools {
+            tools: vec![tool(default)],
+        };
+        let s = serde_json::to_string(&r).unwrap();
+        assert_eq!(s, expected);
+        assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
+    }
+}
+
+#[test]
+fn response_tools_web_tool_byte_shape() {
+    let tool = |conflict: Option<&str>| ToolStatus {
+        id: "adminer".into(),
+        display_name: "Adminer".into(),
+        installed: true,
+        version: Some("v6.3.2".into()),
+        binaries: Vec::new(),
+        external: false,
+        external_path: None,
+        update_available: None,
+        components: Vec::new(),
+        external_version: None,
+        web_tool: Some(WebToolStatus {
+            domain: "adminer.test".into(),
+            conflict: conflict.map(str::to_owned),
+        }),
+        default_toolchain: None,
+    };
+    let cases = [
+        (
+            None,
+            r#"{"type":"tools","tools":[{"id":"adminer","display_name":"Adminer","installed":true,"version":"v6.3.2","binaries":[],"web_tool":{"domain":"adminer.test","conflict":null}}]}"#,
+        ),
+        (
+            Some("adminer"),
+            r#"{"type":"tools","tools":[{"id":"adminer","display_name":"Adminer","installed":true,"version":"v6.3.2","binaries":[],"web_tool":{"domain":"adminer.test","conflict":"adminer"}}]}"#,
+        ),
+    ];
+    for (conflict, expected) in cases {
+        let r = Response::Tools {
+            tools: vec![tool(conflict)],
+        };
+        let s = serde_json::to_string(&r).unwrap();
+        assert_eq!(s, expected);
+        assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
+    }
+
+    let legacy = r#"{"type":"tools","tools":[{"id":"composer","display_name":"Composer","installed":true,"version":"2.8.12","binaries":["composer"]}]}"#;
+    let Response::Tools { tools } = serde_json::from_str::<Response>(legacy).unwrap() else {
+        panic!("expected tools");
+    };
+    assert_eq!(tools[0].web_tool, None);
+}
+
+#[test]
+fn request_open_adminer_byte_shape() {
+    let cases = [
+        (
+            Request::OpenAdminer {
+                service: "mysql".into(),
+                database: Some("app".into()),
+            },
+            r#"{"type":"open_adminer","service":"mysql","database":"app"}"#,
+        ),
+        (
+            Request::OpenAdminer {
+                service: "postgres".into(),
+                database: None,
+            },
+            r#"{"type":"open_adminer","service":"postgres"}"#,
+        ),
+    ];
+    for (r, expected) in cases {
+        let s = serde_json::to_string(&r).unwrap();
+        assert_eq!(s, expected);
+        assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+    }
+}
+
+#[test]
+fn request_set_web_tool_domain_byte_shape() {
+    let r = Request::SetWebToolDomain {
+        tool: "adminer".into(),
+        domain: "db.test".into(),
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"set_web_tool_domain","tool":"adminer","domain":"db.test"}"#
+    );
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
+fn response_adminer_url_byte_shape() {
+    let r = Response::AdminerUrl {
+        url: "http://adminer.test/?yerd_login_token=abc".into(),
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"adminer_url","url":"http://adminer.test/?yerd_login_token=abc"}"#
+    );
     assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
 }
 
@@ -3056,6 +4306,62 @@ fn request_create_site_composer_frameworks_byte_shape() {
 }
 
 #[test]
+fn request_create_site_laravel_rust_byte_shape() {
+    use yerd_ipc::{CreateSiteSpec, Framework, LaravelRustDatabase, LaravelRustOptions};
+    for (database, tag) in [
+        (LaravelRustDatabase::Sqlite, "sqlite"),
+        (LaravelRustDatabase::Postgres, "postgres"),
+        (LaravelRustDatabase::Mysql, "mysql"),
+    ] {
+        let r = Request::CreateSite {
+            spec: CreateSiteSpec {
+                name: "blog".into(),
+                parent_dir: PathBuf::from("/srv"),
+                php: PhpVersion::new(8, 4),
+                secure: false,
+                framework: Framework::LaravelRust {
+                    options: LaravelRustOptions { database },
+                },
+            },
+        };
+        let s = serde_json::to_string(&r).unwrap();
+        let expected = format!(
+            r#"{{"type":"create_site","spec":{{"name":"blog","parent_dir":"/srv","php":"8.4","secure":false,"framework":{{"framework":"laravel_rust","options":{{"database":"{tag}"}}}}}}}}"#
+        );
+        assert_eq!(s, expected);
+        assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+    }
+}
+
+#[test]
+fn request_create_site_laravel_go_byte_shape() {
+    use yerd_ipc::{CreateSiteSpec, Framework, LaravelGoOptions, LaravelRustDatabase};
+    for (database, tag) in [
+        (LaravelRustDatabase::Sqlite, "sqlite"),
+        (LaravelRustDatabase::Postgres, "postgres"),
+        (LaravelRustDatabase::Mysql, "mysql"),
+    ] {
+        let r = Request::CreateSite {
+            spec: CreateSiteSpec {
+                name: "blog".into(),
+                parent_dir: PathBuf::from("/srv"),
+                php: PhpVersion::new(8, 4),
+                secure: false,
+                framework: Framework::LaravelGo {
+                    options: LaravelGoOptions { database },
+                },
+            },
+        };
+        let s = serde_json::to_string(&r).unwrap();
+        let expected = format!(
+            r#"{{"type":"create_site","spec":{{"name":"blog","parent_dir":"/srv","php":"8.4","secure":false,"framework":{{"framework":"laravel_go","options":{{"database":"{tag}"}}}}}}}}"#
+        );
+        assert_eq!(s, expected);
+        assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+    }
+}
+
+#[test]
 fn request_job_status_byte_shape() {
     let r = Request::JobStatus {
         job_id: "j1".into(),
@@ -3073,6 +4379,31 @@ fn request_job_cancel_byte_shape() {
     };
     let s = serde_json::to_string(&r).unwrap();
     assert_eq!(s, r#"{"type":"job_cancel","job_id":"j1"}"#);
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
+fn request_agent_job_status_byte_shape() {
+    let r = Request::AgentJobStatus {
+        job_id: "j1".into(),
+        cursor: 7,
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(s, r#"{"type":"agent_job_status","job_id":"j1","cursor":7}"#);
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
+fn request_run_tinker_byte_shape() {
+    let r = Request::RunTinker {
+        site: "app".into(),
+        code: "User::count()".into(),
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"run_tinker","site":"app","code":"User::count()"}"#
+    );
     assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
 }
 
@@ -3447,6 +4778,14 @@ fn update_source_each_variant_byte_shape() {
     assert_eq!(
         serde_json::from_str::<UpdateSource>(r#""cached""#).unwrap(),
         UpdateSource::Cached
+    );
+    assert_eq!(
+        serde_json::to_string(&UpdateSource::Unverified).unwrap(),
+        r#""unverified""#
+    );
+    assert_eq!(
+        serde_json::from_str::<UpdateSource>(r#""unverified""#).unwrap(),
+        UpdateSource::Unverified
     );
 }
 
@@ -4471,6 +5810,7 @@ fn request_apply_project_config_without_contents_byte_shape() {
     let r = Request::ApplyProjectConfig {
         path: PathBuf::from("/p/acme"),
         contents: None,
+        trust_processes: None,
     };
     let s = serde_json::to_string(&r).unwrap();
     assert_eq!(s, r#"{"type":"apply_project_config","path":"/p/acme"}"#);
@@ -4482,6 +5822,7 @@ fn request_apply_project_config_with_contents_byte_shape() {
     let r = Request::ApplyProjectConfig {
         path: PathBuf::from("/p/acme"),
         contents: Some("php = \"8.4\"\n".into()),
+        trust_processes: None,
     };
     let s = serde_json::to_string(&r).unwrap();
     assert_eq!(
@@ -4509,6 +5850,7 @@ fn response_project_config_byte_shape() {
         site: Some("acme".into()),
         name: Some("acme".into()),
         contents: "name = \"acme\"\n".into(),
+        project_processes: Box::default(),
     };
     let s = serde_json::to_string(&r).unwrap();
     assert_eq!(
@@ -4526,6 +5868,7 @@ fn response_project_config_draft_without_site_byte_shape() {
         site: None,
         name: None,
         contents: String::new(),
+        project_processes: Box::default(),
     };
     let s = serde_json::to_string(&r).unwrap();
     assert_eq!(
@@ -4634,4 +5977,652 @@ fn s3_response_byte_shapes() {
     for (r, want) in &cases {
         assert_response_shape(r, want);
     }
+}
+
+#[test]
+fn request_apply_project_config_with_trust_byte_shape() {
+    let r = Request::ApplyProjectConfig {
+        path: PathBuf::from("/p/acme"),
+        contents: None,
+        trust_processes: Some("sha256:abc".into()),
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"apply_project_config","path":"/p/acme","trust_processes":"sha256:abc"}"#
+    );
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
+fn response_project_config_with_processes_byte_shape() {
+    let r = Response::ProjectConfig {
+        file: PathBuf::from("/p/acme/.yerd.toml"),
+        exists: true,
+        site: Some("acme".into()),
+        name: None,
+        contents: String::new(),
+        project_processes: Box::new(yerd_ipc::ProjectProcesses {
+            processes: vec![yerd_ipc::SiteProcessSpec {
+                name: "vite".into(),
+                command: "npm run dev".into(),
+                cwd: None,
+                kind: yerd_ipc::types::ProcessKind::Daemon,
+                mode: yerd_ipc::types::ProcessMode::OnRequest,
+                readiness: Some(yerd_ipc::types::Readiness::Tcp(5173)),
+                stop_signal: yerd_ipc::types::StopSignal::Term,
+                stop_grace_secs: None,
+            }],
+            processes_digest: Some("sha256:abc".into()),
+            processes_trusted: true,
+        }),
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"project_config","file":"/p/acme/.yerd.toml","exists":true,"site":"acme","name":null,"contents":"","processes":[{"name":"vite","command":"npm run dev","kind":"daemon","mode":"on_request","readiness":{"tcp":5173},"stop_signal":"term"}],"processes_digest":"sha256:abc","processes_trusted":true}"#
+    );
+    assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
+}
+
+// ---------- Site processes ----------
+
+fn vite_spec() -> yerd_ipc::SiteProcessSpec {
+    yerd_ipc::SiteProcessSpec {
+        name: "vite".into(),
+        command: "npm run dev".into(),
+        cwd: None,
+        kind: yerd_ipc::types::ProcessKind::Daemon,
+        mode: yerd_ipc::types::ProcessMode::OnRequest,
+        readiness: None,
+        stop_signal: yerd_ipc::types::StopSignal::Term,
+        stop_grace_secs: None,
+    }
+}
+
+#[test]
+fn request_list_site_processes_byte_shape() {
+    assert_request_shape(
+        &Request::ListSiteProcesses,
+        r#"{"type":"list_site_processes"}"#,
+    );
+}
+
+#[test]
+fn request_start_stop_site_processes_byte_shape() {
+    assert_request_shape(
+        &Request::StartSiteProcesses {
+            site: "app".into(),
+            name: None,
+        },
+        r#"{"type":"start_site_processes","site":"app"}"#,
+    );
+    assert_request_shape(
+        &Request::StartSiteProcesses {
+            site: "app".into(),
+            name: Some("vite".into()),
+        },
+        r#"{"type":"start_site_processes","site":"app","name":"vite"}"#,
+    );
+    assert_request_shape(
+        &Request::StopSiteProcesses {
+            site: "app".into(),
+            name: None,
+        },
+        r#"{"type":"stop_site_processes","site":"app"}"#,
+    );
+    assert_request_shape(
+        &Request::StopSiteProcesses {
+            site: "app".into(),
+            name: Some("vite".into()),
+        },
+        r#"{"type":"stop_site_processes","site":"app","name":"vite"}"#,
+    );
+}
+
+#[test]
+fn request_restart_site_process_byte_shape() {
+    assert_request_shape(
+        &Request::RestartSiteProcess {
+            site: "app".into(),
+            name: "horizon".into(),
+        },
+        r#"{"type":"restart_site_process","site":"app","name":"horizon"}"#,
+    );
+}
+
+#[test]
+fn request_agent_site_process_byte_shapes() {
+    assert_request_shape(
+        &Request::AgentStartSiteProcesses {
+            site: "app".into(),
+            name: None,
+        },
+        r#"{"type":"agent_start_site_processes","site":"app"}"#,
+    );
+    assert_request_shape(
+        &Request::AgentStartSiteProcesses {
+            site: "app".into(),
+            name: Some("vite".into()),
+        },
+        r#"{"type":"agent_start_site_processes","site":"app","name":"vite"}"#,
+    );
+    assert_request_shape(
+        &Request::AgentRestartSiteProcess {
+            site: "app".into(),
+            name: "horizon".into(),
+        },
+        r#"{"type":"agent_restart_site_process","site":"app","name":"horizon"}"#,
+    );
+}
+
+#[test]
+fn request_site_process_logs_byte_shape() {
+    assert_request_shape(
+        &Request::SiteProcessLogs {
+            site: "app".into(),
+            name: "vite".into(),
+            lines: 100,
+        },
+        r#"{"type":"site_process_logs","site":"app","name":"vite","lines":100}"#,
+    );
+}
+
+#[test]
+fn request_add_site_process_byte_shape() {
+    assert_request_shape(
+        &Request::AddSiteProcess {
+            site: "app".into(),
+            process: vite_spec(),
+        },
+        r#"{"type":"add_site_process","site":"app","process":{"name":"vite","command":"npm run dev","kind":"daemon","mode":"on_request","stop_signal":"term"}}"#,
+    );
+    let full = yerd_ipc::SiteProcessSpec {
+        cwd: Some("frontend".into()),
+        readiness: Some(yerd_ipc::types::Readiness::Tcp(5173)),
+        stop_signal: yerd_ipc::types::StopSignal::Int,
+        stop_grace_secs: Some(5),
+        mode: yerd_ipc::types::ProcessMode::Always,
+        ..vite_spec()
+    };
+    assert_request_shape(
+        &Request::AddSiteProcess {
+            site: "app".into(),
+            process: full,
+        },
+        r#"{"type":"add_site_process","site":"app","process":{"name":"vite","command":"npm run dev","cwd":"frontend","kind":"daemon","mode":"always","readiness":{"tcp":5173},"stop_signal":"int","stop_grace_secs":5}}"#,
+    );
+}
+
+#[test]
+fn request_update_remove_site_process_byte_shape() {
+    assert_request_shape(
+        &Request::UpdateSiteProcess {
+            site: "app".into(),
+            name: "web".into(),
+            process: yerd_ipc::SiteProcessSpec {
+                kind: yerd_ipc::types::ProcessKind::Run,
+                mode: yerd_ipc::types::ProcessMode::Manual,
+                stop_signal: yerd_ipc::types::StopSignal::Quit,
+                ..vite_spec()
+            },
+        },
+        r#"{"type":"update_site_process","site":"app","name":"web","process":{"name":"vite","command":"npm run dev","kind":"run","mode":"manual","stop_signal":"quit"}}"#,
+    );
+    assert_request_shape(
+        &Request::RemoveSiteProcess {
+            site: "app".into(),
+            name: "vite".into(),
+        },
+        r#"{"type":"remove_site_process","site":"app","name":"vite"}"#,
+    );
+}
+
+#[test]
+fn request_set_site_process_settings_byte_shape() {
+    assert_request_shape(
+        &Request::SetSiteProcessSettings {
+            site: "app".into(),
+            idle_timeout_minutes: None,
+            wake_on_shared: None,
+            reset_idle_timeout: false,
+            reset_wake_on_shared: false,
+        },
+        r#"{"type":"set_site_process_settings","site":"app"}"#,
+    );
+    assert_request_shape(
+        &Request::SetSiteProcessSettings {
+            site: "app".into(),
+            idle_timeout_minutes: Some(5),
+            wake_on_shared: Some(false),
+            reset_idle_timeout: true,
+            reset_wake_on_shared: true,
+        },
+        r#"{"type":"set_site_process_settings","site":"app","idle_timeout_minutes":5,"wake_on_shared":false,"reset_idle_timeout":true,"reset_wake_on_shared":true}"#,
+    );
+}
+
+#[test]
+fn request_site_process_defaults_byte_shape() {
+    assert_request_shape(
+        &Request::GetSiteProcessDefaults,
+        r#"{"type":"get_site_process_defaults"}"#,
+    );
+    assert_request_shape(
+        &Request::SetSiteProcessDefaults {
+            idle_minutes: None,
+            hold_secs: None,
+            failure_cooldown_secs: None,
+            run_timeout_secs: None,
+            alive_secs: None,
+            stop_grace_secs: None,
+            wake_on_shared: None,
+            log_max_mb: None,
+            reset: vec![],
+        },
+        r#"{"type":"set_site_process_defaults"}"#,
+    );
+    assert_request_shape(
+        &Request::SetSiteProcessDefaults {
+            idle_minutes: Some(20),
+            hold_secs: Some(45),
+            failure_cooldown_secs: Some(5),
+            run_timeout_secs: Some(900),
+            alive_secs: Some(2),
+            stop_grace_secs: Some(15),
+            wake_on_shared: Some(false),
+            log_max_mb: Some(50),
+            reset: vec![
+                yerd_ipc::SiteProcessDefaultField::IdleMinutes,
+                yerd_ipc::SiteProcessDefaultField::WakeOnShared,
+            ],
+        },
+        r#"{"type":"set_site_process_defaults","idle_minutes":20,"hold_secs":45,"failure_cooldown_secs":5,"run_timeout_secs":900,"alive_secs":2,"stop_grace_secs":15,"wake_on_shared":false,"log_max_mb":50,"reset":["idle_minutes","wake_on_shared"]}"#,
+    );
+}
+
+#[test]
+fn response_site_processes_byte_shape() {
+    assert_response_shape(
+        &Response::SiteProcesses { sites: vec![] },
+        r#"{"type":"site_processes","sites":[]}"#,
+    );
+    assert_response_shape(
+        &Response::SiteProcesses {
+            sites: vec![yerd_ipc::SiteProcessesEntry {
+                site: "app".into(),
+                idle_timeout_minutes: 15,
+                idle_timeout_override: None,
+                wake_on_shared: true,
+                wake_on_shared_override: None,
+                phase: yerd_ipc::SiteProcessPhase::Cold,
+                last_error: None,
+                processes: vec![yerd_ipc::SiteProcessStatus {
+                    spec: vite_spec(),
+                    state: yerd_ipc::ProcessRunState::Stopped,
+                    pid: None,
+                    exit_code: None,
+                    restarts: 0,
+                    last_error: None,
+                    stop_grace_secs: 10,
+                }],
+            }],
+        },
+        r#"{"type":"site_processes","sites":[{"site":"app","idle_timeout_minutes":15,"wake_on_shared":true,"phase":"cold","processes":[{"spec":{"name":"vite","command":"npm run dev","kind":"daemon","mode":"on_request","stop_signal":"term"},"state":"stopped","restarts":0,"stop_grace_secs":10}]}]}"#,
+    );
+    assert_response_shape(
+        &Response::SiteProcesses {
+            sites: vec![yerd_ipc::SiteProcessesEntry {
+                site: "app".into(),
+                idle_timeout_minutes: 5,
+                idle_timeout_override: Some(5),
+                wake_on_shared: false,
+                wake_on_shared_override: Some(false),
+                phase: yerd_ipc::SiteProcessPhase::Failed,
+                last_error: Some("vite exited with 1".into()),
+                processes: vec![yerd_ipc::SiteProcessStatus {
+                    spec: vite_spec(),
+                    state: yerd_ipc::ProcessRunState::Failed,
+                    pid: Some(4242),
+                    exit_code: Some(1),
+                    restarts: 3,
+                    last_error: Some("gave up".into()),
+                    stop_grace_secs: 10,
+                }],
+            }],
+        },
+        r#"{"type":"site_processes","sites":[{"site":"app","idle_timeout_minutes":5,"idle_timeout_override":5,"wake_on_shared":false,"wake_on_shared_override":false,"phase":"failed","last_error":"vite exited with 1","processes":[{"spec":{"name":"vite","command":"npm run dev","kind":"daemon","mode":"on_request","stop_signal":"term"},"state":"failed","pid":4242,"exit_code":1,"restarts":3,"last_error":"gave up","stop_grace_secs":10}]}]}"#,
+    );
+}
+
+#[test]
+fn site_process_phase_and_run_state_byte_shape() {
+    for (phase, expected) in [
+        (yerd_ipc::SiteProcessPhase::Cold, r#""cold""#),
+        (yerd_ipc::SiteProcessPhase::WarmingUp, r#""warming_up""#),
+        (yerd_ipc::SiteProcessPhase::Ready, r#""ready""#),
+        (yerd_ipc::SiteProcessPhase::Failed, r#""failed""#),
+        (yerd_ipc::SiteProcessPhase::Stopping, r#""stopping""#),
+    ] {
+        assert_eq!(serde_json::to_string(&phase).unwrap(), expected);
+    }
+    for (state, expected) in [
+        (yerd_ipc::ProcessRunState::Stopped, r#""stopped""#),
+        (yerd_ipc::ProcessRunState::Starting, r#""starting""#),
+        (yerd_ipc::ProcessRunState::Running, r#""running""#),
+        (yerd_ipc::ProcessRunState::Exited, r#""exited""#),
+        (yerd_ipc::ProcessRunState::Failed, r#""failed""#),
+        (yerd_ipc::ProcessRunState::Stopping, r#""stopping""#),
+    ] {
+        assert_eq!(serde_json::to_string(&state).unwrap(), expected);
+    }
+}
+
+#[test]
+fn response_site_process_logs_byte_shape() {
+    assert_response_shape(
+        &Response::SiteProcessLogs {
+            lines: vec!["ready in 300ms".into()],
+        },
+        r#"{"type":"site_process_logs","lines":["ready in 300ms"]}"#,
+    );
+}
+
+#[test]
+fn response_site_process_defaults_byte_shape() {
+    let built_in = yerd_ipc::SiteProcessDefaults::default();
+    assert_response_shape(
+        &Response::SiteProcessDefaults {
+            defaults: yerd_ipc::SiteProcessDefaults {
+                hold_secs: 45,
+                ..built_in
+            },
+            built_in,
+        },
+        r#"{"type":"site_process_defaults","defaults":{"idle_minutes":15,"hold_secs":45,"failure_cooldown_secs":10,"run_timeout_secs":600,"alive_secs":3,"stop_grace_secs":10,"wake_on_shared":true,"log_max_mb":10},"built_in":{"idle_minutes":15,"hold_secs":30,"failure_cooldown_secs":10,"run_timeout_secs":600,"alive_secs":3,"stop_grace_secs":10,"wake_on_shared":true,"log_max_mb":10}}"#,
+    );
+}
+
+#[test]
+fn request_laravel_rust_byte_shape() {
+    assert_request_shape(
+        &Request::SetLaravelRustServer {
+            site: "app".into(),
+            enabled: true,
+        },
+        r#"{"type":"set_laravel_rust_server","site":"app","enabled":true}"#,
+    );
+    assert_request_shape(
+        &Request::LaravelRustStatus { site: "app".into() },
+        r#"{"type":"laravel_rust_status","site":"app"}"#,
+    );
+}
+
+#[test]
+fn response_laravel_rust_status_byte_shape() {
+    assert_response_shape(
+        &Response::LaravelRustStatus {
+            status: yerd_ipc::LaravelRustStatus {
+                site: "app".into(),
+                port: 8100,
+                managed: false,
+                manual_command: "SERVER_HOST=127.0.0.1 SERVER_PORT=8100 npm run dev".into(),
+                trust_proxies_hint: Some(
+                    r#"middleware.trust_proxies(["127.0.0.1", "::1"]);"#.into(),
+                ),
+            },
+        },
+        r#"{"type":"laravel_rust_status","status":{"site":"app","port":8100,"managed":false,"manual_command":"SERVER_HOST=127.0.0.1 SERVER_PORT=8100 npm run dev","trust_proxies_hint":"middleware.trust_proxies([\"127.0.0.1\", \"::1\"]);"}}"#,
+    );
+    assert_response_shape(
+        &Response::LaravelRustStatus {
+            status: yerd_ipc::LaravelRustStatus {
+                site: "app".into(),
+                port: 8100,
+                managed: true,
+                manual_command: "SERVER_HOST=127.0.0.1 SERVER_PORT=8100 npm run dev".into(),
+                trust_proxies_hint: None,
+            },
+        },
+        r#"{"type":"laravel_rust_status","status":{"site":"app","port":8100,"managed":true,"manual_command":"SERVER_HOST=127.0.0.1 SERVER_PORT=8100 npm run dev"}}"#,
+    );
+}
+
+#[test]
+fn request_laravel_go_byte_shape() {
+    assert_request_shape(
+        &Request::SetLaravelGoServer {
+            site: "shop".into(),
+            enabled: true,
+        },
+        r#"{"type":"set_laravel_go_server","site":"shop","enabled":true}"#,
+    );
+    assert_request_shape(
+        &Request::LaravelGoStatus {
+            site: "shop".into(),
+        },
+        r#"{"type":"laravel_go_status","site":"shop"}"#,
+    );
+}
+
+#[test]
+fn response_laravel_go_status_byte_shape() {
+    assert_response_shape(
+        &Response::LaravelGoStatus {
+            status: yerd_ipc::LaravelGoStatus {
+                site: "shop".into(),
+                port: 8101,
+                managed: true,
+                manual_command: "SERVER_HOST=127.0.0.1 SERVER_PORT=8101 npm run dev".into(),
+                trust_proxies_hint: Some(r#"m.Proxies = []string{"127.0.0.1", "::1"}"#.into()),
+                go_problem: Some("Go isn't installed.".into()),
+            },
+        },
+        r#"{"type":"laravel_go_status","status":{"site":"shop","port":8101,"managed":true,"manual_command":"SERVER_HOST=127.0.0.1 SERVER_PORT=8101 npm run dev","trust_proxies_hint":"m.Proxies = []string{\"127.0.0.1\", \"::1\"}","go_problem":"Go isn't installed."}}"#,
+    );
+    assert_response_shape(
+        &Response::LaravelGoStatus {
+            status: yerd_ipc::LaravelGoStatus {
+                site: "shop".into(),
+                port: 8101,
+                managed: false,
+                manual_command: "SERVER_HOST=127.0.0.1 SERVER_PORT=8101 npm run dev".into(),
+                trust_proxies_hint: None,
+                go_problem: None,
+            },
+        },
+        r#"{"type":"laravel_go_status","status":{"site":"shop","port":8101,"managed":false,"manual_command":"SERVER_HOST=127.0.0.1 SERVER_PORT=8101 npm run dev"}}"#,
+    );
+}
+
+#[test]
+fn site_framework_laravel_go_byte_shape() {
+    assert_eq!(
+        serde_json::to_string(&yerd_ipc::types::SiteFramework::LaravelGo).unwrap(),
+        r#""laravel_go""#
+    );
+}
+
+#[test]
+fn site_framework_laravel_rust_byte_shape() {
+    assert_eq!(
+        serde_json::to_string(&yerd_ipc::types::SiteFramework::LaravelRust).unwrap(),
+        r#""laravel_rust""#
+    );
+}
+
+#[test]
+fn request_migration_preview_byte_shape() {
+    let r = Request::MigrationPreview {
+        path: PathBuf::from("/p/acme"),
+        tool: None,
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(s, r#"{"type":"migration_preview","path":"/p/acme"}"#);
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+    let r = Request::MigrationPreview {
+        path: PathBuf::from("/p/acme"),
+        tool: Some(yerd_ipc::MigrationTool::Envkit),
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"migration_preview","path":"/p/acme","tool":"envkit"}"#
+    );
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
+fn request_migration_candidates_byte_shape() {
+    let r = Request::MigrationCandidates { root: None };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(s, r#"{"type":"migration_candidates"}"#);
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+    let r = Request::MigrationCandidates {
+        root: Some(PathBuf::from("/u/Sites")),
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(s, r#"{"type":"migration_candidates","root":"/u/Sites"}"#);
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
+fn request_migration_plan_byte_shape() {
+    for (tool, wire) in [
+        (yerd_ipc::MigrationTool::Herd, "herd"),
+        (yerd_ipc::MigrationTool::Valet, "valet"),
+        (yerd_ipc::MigrationTool::Lerd, "lerd"),
+        (yerd_ipc::MigrationTool::Flock, "flock"),
+        (yerd_ipc::MigrationTool::Envkit, "envkit"),
+    ] {
+        let r = Request::MigrationPlan { tool };
+        let s = serde_json::to_string(&r).unwrap();
+        assert_eq!(s, format!(r#"{{"type":"migration_plan","tool":"{wire}"}}"#));
+        assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+        assert_eq!(tool.as_str(), wire);
+    }
+}
+
+#[test]
+fn request_apply_migration_byte_shape() {
+    let r = Request::ApplyMigration {
+        tool: yerd_ipc::MigrationTool::Herd,
+        trust_processes: BTreeMap::new(),
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(s, r#"{"type":"apply_migration","tool":"herd"}"#);
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+    let mut trust = BTreeMap::new();
+    trust.insert(PathBuf::from("/p/acme"), "sha256:ab".to_owned());
+    let r = Request::ApplyMigration {
+        tool: yerd_ipc::MigrationTool::Lerd,
+        trust_processes: trust,
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"apply_migration","tool":"lerd","trust_processes":{"/p/acme":"sha256:ab"}}"#
+    );
+    assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
+}
+
+#[test]
+fn response_migration_preview_byte_shape() {
+    let r = Response::MigrationPreview {
+        file: PathBuf::from("/p/acme/.yerd.toml"),
+        project_file_exists: false,
+        site: None,
+        detected: vec![yerd_ipc::MigrationTool::Herd],
+        tool: Some(yerd_ipc::MigrationTool::Herd),
+        translation: Box::new(yerd_ipc::MigrationTranslation {
+            contents: Some("php = \"8.3\"\n".into()),
+            unmapped: vec![yerd_ipc::MigrationNote {
+                setting: "integrations".into(),
+                value: String::new(),
+                reason: "no key".into(),
+            }],
+            project_processes: yerd_ipc::ProjectProcesses {
+                processes: vec![],
+                processes_digest: Some("sha256:00".into()),
+                processes_trusted: false,
+            },
+        }),
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"migration_preview","file":"/p/acme/.yerd.toml","project_file_exists":false,"site":null,"detected":["herd"],"tool":"herd","contents":"php = \"8.3\"\n","unmapped":[{"setting":"integrations","value":"","reason":"no key"}],"processes_digest":"sha256:00"}"#
+    );
+    assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
+    let r = Response::MigrationPreview {
+        file: PathBuf::from("/p/acme/.yerd.toml"),
+        project_file_exists: true,
+        site: Some("acme".into()),
+        detected: vec![],
+        tool: None,
+        translation: Box::default(),
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"migration_preview","file":"/p/acme/.yerd.toml","project_file_exists":true,"site":"acme","detected":[],"tool":null,"contents":null,"unmapped":[]}"#
+    );
+    assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
+}
+
+#[test]
+fn response_migration_candidates_byte_shape() {
+    let r = Response::MigrationCandidates {
+        candidates: vec![yerd_ipc::MigrationCandidate {
+            site: "acme".into(),
+            path: PathBuf::from("/p/acme"),
+            tools: vec![yerd_ipc::MigrationTool::Lerd],
+        }],
+        bulk_available: vec![yerd_ipc::MigrationTool::Lerd],
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"migration_candidates","candidates":[{"site":"acme","path":"/p/acme","tools":["lerd"]}],"bulk_available":["lerd"]}"#
+    );
+    assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
+}
+
+#[test]
+fn response_migration_plan_byte_shape() {
+    let r = Response::MigrationPlan {
+        plan: Box::new(yerd_ipc::MigrationPlan {
+            tool: yerd_ipc::MigrationTool::Flock,
+            source_found: true,
+            parked: vec![yerd_ipc::MigrationParkedDir {
+                path: PathBuf::from("/u/Sites"),
+                already_parked: true,
+            }],
+            sites: vec![yerd_ipc::MigrationPlanSite {
+                name: "shop".into(),
+                path: PathBuf::from("/p/shop"),
+                action: yerd_ipc::MigrationSiteAction::Link,
+                conflict: None,
+                project_file_exists: false,
+                contents: None,
+                unmapped: vec![],
+                processes: vec![],
+                processes_digest: None,
+            }],
+            proxies: vec![yerd_ipc::MigrationPlanProxy {
+                name: "minio".into(),
+                url: "http://127.0.0.1:9000".into(),
+                secure: true,
+                conflict: Some("taken".into()),
+                unmapped: vec![],
+            }],
+            unmapped: vec![],
+        }),
+    };
+    let s = serde_json::to_string(&r).unwrap();
+    assert_eq!(
+        s,
+        r#"{"type":"migration_plan","plan":{"tool":"flock","source_found":true,"parked":[{"path":"/u/Sites","already_parked":true}],"sites":[{"name":"shop","path":"/p/shop","action":"link","project_file_exists":false}],"proxies":[{"name":"minio","url":"http://127.0.0.1:9000","secure":true,"conflict":"taken"}]}}"#
+    );
+    assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), r);
 }

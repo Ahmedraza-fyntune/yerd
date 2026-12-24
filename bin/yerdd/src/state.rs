@@ -89,6 +89,27 @@ pub struct DaemonState {
     /// version at the last `tool_updates` poll. Served (no network) on
     /// `ListTools` and `TunnelStatus`.
     pub tool_updates: RwLock<std::collections::BTreeMap<String, String>>,
+    /// Installed tools (Node excluded) whose `update_available` was set at the
+    /// last listing or tick recount, minus any since installed or uninstalled.
+    /// Its length is `Status.tool_updates`.
+    pub tool_update_ids: RwLock<std::collections::BTreeSet<String>>,
+    /// Service update cache: service type id to this platform's published
+    /// labels at the last `service_updates` poll. Served (no network) on
+    /// `Status` and `ListServices`.
+    pub service_releases:
+        RwLock<std::collections::BTreeMap<String, Vec<yerd_services::ServiceVersion>>>,
+    /// Serialises `UpdateService` requests, so two overlapping updates can't
+    /// interleave their install, config write, restart and cleanup. Taken
+    /// first by `services::update_service`, never while holding the config,
+    /// service-manager or install lock.
+    pub service_update_lock: tokio::sync::Mutex<()>,
+    /// Unix seconds of the last tool update poll that reached upstream or had
+    /// nothing to poll; 0 = never.
+    pub tools_checked_at: AtomicU64,
+    /// Bumped (under the `tool_update_ids` write lock) each time a tool is
+    /// installed or uninstalled, so a listing that started before the change
+    /// doesn't publish its stale snapshot over it.
+    pub tool_generation: AtomicU64,
     /// Release-notes cache: when it was filled and the reply payload. Served
     /// while fresh, and as a stale fallback when a refresh fails.
     pub release_notes_cache: RwLock<Option<(Instant, crate::about::ReleaseNotesPayload)>>,
@@ -114,6 +135,9 @@ pub struct DaemonState {
     /// child per shared site; `TunnelStatus` reads live state from it. Quick
     /// tunnels are ephemeral (not persisted) and torn down on daemon shutdown.
     pub tunnel_manager: Arc<Mutex<crate::tunnel::DaemonTunnelManager>>,
+    /// The on-demand site process registry: per-site runtimes, warm-ups and
+    /// process drivers. Reconciled after every config or router change.
+    pub site_processes: Arc<crate::site_processes::DaemonSiteProcesses>,
     /// Cache of which `cloudflared` binary to use (Yerd-managed or a
     /// `PATH`-found system install) and its version, so the `--version` probe
     /// of a system binary runs once rather than on every tunnel action or
@@ -168,6 +192,10 @@ pub struct DaemonState {
     /// restart. The config mutex remains the durable source of truth; this
     /// atomic is the hot read the proxy consults per request.
     pub symlink_protection: Arc<AtomicBool>,
+    /// Live mirror of `config.language` (`None` reads as English), so request
+    /// handlers render user-facing text without taking the config lock. The
+    /// `SetLanguage` handler updates it together with the config.
+    pub language: yerd_i18n::LanguageCell,
     /// Set when the daemon could bind neither the desired nor the fallback web
     /// ports - it runs degraded (no proxy). Carries the fallback ports it failed
     /// on, surfaced in `Status` (`web_unbound`) so the UI/doctor can name them.
@@ -196,6 +224,18 @@ pub struct DaemonState {
     pub ffi_cache: Arc<FfiCache>,
     /// Host probe for libvips, reported next to the GUI's FFI toggle.
     pub libvips_probe: Arc<dyn yerd_platform::LibvipsProbe + Send + Sync>,
+    /// Read-only access to the OS resolver config: whether the TLD's resolver
+    /// is installed, where it points, and the system lookup the doctor probes.
+    pub resolver: Arc<dyn yerd_platform::ResolverInstaller + Send + Sync>,
+    /// Read-only, capped access to other tools' files for the settings import.
+    pub import_fs: Arc<dyn yerd_platform::ImportFs>,
+    /// A second TLD the DNS responder also answers while a TLD change is in
+    /// flight. Shared with the responder; armed and cleared by `SetTld`.
+    pub dns_pending_tld: yerd_dns::PendingTld,
+    /// Set while the doctor's probe-name lookup runs on the blocking pool. A
+    /// timed-out `getaddrinfo` keeps running, so this keeps repeated
+    /// diagnoses from stacking stuck lookups: at most one is in flight.
+    pub tld_lookup_in_flight: Arc<AtomicBool>,
     /// Outbound proxy state behind the client factory (`crate::network`).
     pub network: crate::network::NetworkRuntime,
     /// Pinged after a config mutation commits so the filesystem watcher
@@ -209,6 +249,9 @@ pub struct DaemonState {
     /// Dump-telemetry ring buffer + server control, shared with the dump-server
     /// task and the IPC dump handlers.
     pub dumps: Arc<crate::dump_server::DumpStore>,
+    /// Insights: the aggregator, on-disk store and proxy request tap, shared
+    /// with the proxy resolver, the dump server and the IPC handlers.
+    pub insights: Arc<crate::insights::Insights>,
     /// Serializes every `{data}/bin` reconcile: the PHP shims, the dev-tool
     /// shims, and the service client shims (plus the `cloudflared` link). IPC
     /// dispatch is `tokio::spawn`-per-connection, so two clients can reconcile
@@ -242,6 +285,9 @@ pub struct DaemonState {
     /// Background-job registry. Long-running operations (site creation) run as
     /// jobs whose streamed progress the client polls via `JobStatus`.
     pub jobs: crate::jobs::JobRegistry,
+    /// The databases with a restore, import or snapshot create in flight, so two
+    /// such operations never run against one database at once.
+    pub db_ops: crate::db_admin::DbOpLocks,
     /// Site names held by an in-flight `CreateSite` job, so two concurrent
     /// creates can't both scaffold (then fight over registering) the same name.
     pub reserved_names: Mutex<HashSet<String>>,
@@ -259,9 +305,10 @@ pub struct DaemonState {
     /// network) when still fresh, or as a stale fallback when a re-fetch
     /// fails. See [`crate::wordpress_versions`].
     pub wordpress_versions: RwLock<Option<(Instant, Vec<yerd_ipc::WordPressVersionInfo>)>>,
-    /// One-click `WordPress` admin login token store, shared with `yerd-proxy`
-    /// via the [`yerd_proxy::LoginTokenConsumer`] trait. See
-    /// [`crate::wordpress_login`].
+    /// One-click login token store, shared with `yerd-proxy` via the
+    /// [`yerd_proxy::LoginTokenConsumer`] trait: `WordPress` admin logins keyed
+    /// by site name, and Adminer logins keyed by the `web-tool:adminer` scope.
+    /// See [`crate::wordpress_login`] and [`crate::web_tools`].
     pub wordpress_login_tokens: Arc<crate::wordpress_login::LoginTokenRegistry>,
     /// Path the `WordPress` auto-login prepend script was written to at
     /// startup (see [`crate::wordpress_login::write_prepend_script`]), or
@@ -282,6 +329,12 @@ pub struct DaemonState {
     /// framework, recognised sites only), refreshed on the same router-rebuild
     /// hook as `wordpress_sites`.
     pub framework_sites: Arc<RwLock<HashMap<String, yerd_core::SiteFramework>>>,
+    /// Loopback port of each routed Laravel Rust or Laravel Go site (site
+    /// name → port), published with `framework_sites` from the
+    /// `[laravel_rust]` and `[laravel_go]` config tables (see
+    /// [`crate::laravel_app`]). Which framework a site is comes from
+    /// `framework_sites`.
+    pub app_ports: Arc<RwLock<HashMap<String, u16>>>,
     /// Favourite (starred) site names, lowercased: a copy of the config's
     /// `[favourites]` refreshed after each `SetSiteFavourite` save, so
     /// `ListSites` never takes the config mutex.
@@ -296,6 +349,11 @@ pub struct DaemonState {
     /// rather than re-discovering, so they never disagree with the cert on a
     /// multi-homed host. `None` when LAN is off or discovery failed.
     pub lan_ip: Option<std::net::Ipv4Addr>,
+    /// Whether this daemon started in LAN mode (DNS on `0.0.0.0`), read from
+    /// config once at startup. Unlike [`Self::lan_ip`] it stays true when no LAN
+    /// address was found, and unlike the saved `lan_enabled` it does not change
+    /// until the next restart.
+    pub lan_mode: bool,
     /// Whether the LAN remote-setup bootstrap listener actually bound this boot.
     /// Read into `StatusReport::lan_setup_bound` for effective-vs-configured
     /// reporting. Only meaningful when LAN mode is on.
@@ -308,4 +366,13 @@ pub struct DaemonState {
     /// anchor `yerd remote-setup` prints for the operator to verify on the device
     /// before running the script. `None` until the endpoint binds this boot.
     pub lan_setup_script_sha256: Mutex<Option<String>>,
+    /// The per-site LAN listeners (`yerd lan open`), see [`crate::lan_sites`].
+    pub lan_listeners: crate::lan_sites::LanListeners,
+}
+
+impl DaemonState {
+    /// The user-interface language daemon messages render in.
+    pub fn lang(&self) -> yerd_core::Language {
+        self.language.get()
+    }
 }

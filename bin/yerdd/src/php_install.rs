@@ -14,7 +14,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use yerd_core::PhpVersion;
+use yerd_core::{Language, PhpVersion};
+use yerd_i18n::tr;
 use yerd_php::{
     current_os_arch, is_safe_member, listing_sig_url, listing_url, Artifact, BinaryKind,
     Downloader, PhpError,
@@ -25,10 +26,13 @@ use yerd_platform::PlatformDirs;
 /// first call and completion), so a 40 MB+ download streams "X / Y MB" updates
 /// into the job log without flooding it. `last` tracks the last *emitted* byte
 /// count (`u64::MAX` = nothing emitted yet).
-const PROGRESS_STEP: u64 = 4 * 1024 * 1024;
+pub(crate) const PROGRESS_STEP: u64 = 4 * 1024 * 1024;
 
 /// Byte counts are formatted as integer tenths-of-a-MB to avoid a float cast and
 /// its precision lint.
+///
+/// The line is a wire token, never localised: the GUI parses
+/// `Downloading <label>: <n> MB[ / <n> MB]` to draw its progress bar.
 pub(crate) fn emit_byte_progress(
     tx: &ProgressTx,
     label: &str,
@@ -59,10 +63,14 @@ pub(crate) fn emit_byte_progress(
 /// installer uses, so a job handler can hand its sender to either.
 pub type ProgressTx = tokio::sync::mpsc::UnboundedSender<String>;
 
-/// Emit one progress line if a sink is attached.
-fn note(progress: Option<&ProgressTx>, msg: impl Into<String>) {
-    if let Some(tx) = progress {
-        let _ = tx.send(msg.into());
+/// A progress sink paired with the language its lines render in.
+pub type Progress<'a> = (&'a ProgressTx, Language);
+
+/// Emit one progress line, rendered by `msg` in the sink's language, if a
+/// sink is attached.
+fn note(progress: Option<Progress<'_>>, msg: impl FnOnce(Language) -> String) {
+    if let Some((tx, lang)) = progress {
+        let _ = tx.send(msg(lang));
     }
 }
 
@@ -103,24 +111,34 @@ pub(crate) async fn fetch_verified_listing(
 /// is verified against (prod passes [`yerd_update::PHP_LISTING_PUBLIC_KEY`]).
 ///
 /// When `progress` is set, coarse phase + byte-count updates are streamed to it
-/// (the GUI's streamed install polls these); pass `None` for the silent path.
+/// in its language (the GUI's streamed install polls these); pass `None` for
+/// the silent path.
 pub async fn install(
     version: PhpVersion,
     dirs: &PlatformDirs,
     dl: &dyn Downloader,
     public_key: &str,
-    progress: Option<&ProgressTx>,
+    progress: Option<Progress<'_>>,
 ) -> Result<(), PhpError> {
     let (os, arch) = current_os_arch()?;
     let channel = yerd_php::Channel::of(version);
-    note(progress, format!("Resolving PHP {version}…"));
+    note(progress, |lang| {
+        tr!(
+            lang,
+            "daemon-php-install-resolving",
+            version = version.to_string()
+        )
+    });
     let listing = fetch_verified_listing(dl, public_key, channel).await?;
     let artifact = yerd_php::resolve_from_listing(&listing, version, os, arch, channel)?;
     tracing::info!(%version, patch = %artifact.full_version, revision = artifact.revision, "resolved PHP build; downloading");
-    note(
-        progress,
-        format!("Found PHP {} — downloading…", artifact.full_version),
-    );
+    note(progress, |lang| {
+        tr!(
+            lang,
+            "daemon-php-install-found",
+            version = artifact.full_version.as_str()
+        )
+    });
 
     let php_root = dirs.data.join("php");
     fs_ctx(std::fs::create_dir_all(&php_root), &php_root)?;
@@ -132,12 +150,13 @@ pub async fn install(
     ));
     let _ = std::fs::remove_dir_all(&staging);
 
-    if let Err(e) = stage(&artifact, dl, &staging, progress).await {
+    let downloads = crate::download::downloads_dir(dirs);
+    if let Err(e) = stage(&artifact, dl, &staging, &downloads, progress).await {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e);
     }
 
-    note(progress, "Finalising install…");
+    note(progress, |lang| tr!(lang, "daemon-php-install-finalising"));
     let final_dir = php_root.join(&artifact.install_dir_name);
     if final_dir.exists() {
         if let Err(e) = std::fs::remove_dir_all(&final_dir) {
@@ -238,7 +257,8 @@ async fn stage(
     artifact: &Artifact,
     dl: &dyn Downloader,
     staging: &Path,
-    progress: Option<&ProgressTx>,
+    downloads: &Path,
+    progress: Option<Progress<'_>>,
 ) -> Result<(), PhpError> {
     fetch_and_extract(
         dl,
@@ -246,6 +266,7 @@ async fn stage(
         &artifact.cli_sha256,
         BinaryKind::Cli,
         staging,
+        downloads,
         progress,
         "CLI",
     )
@@ -256,6 +277,7 @@ async fn stage(
         &artifact.fpm_sha256,
         BinaryKind::Fpm,
         staging,
+        downloads,
         progress,
         "FPM",
     )
@@ -305,40 +327,44 @@ pub fn installed_revision(dirs: &PlatformDirs, minor: PhpVersion) -> u32 {
         .unwrap_or(0)
 }
 
-/// Download one PHP binary tarball, verify its SHA-256 against the manifest, and
-/// extract its single member into `staging`.
+/// Download one PHP binary tarball into `downloads`, verify its SHA-256
+/// against the manifest, and stream its single member into `staging`.
 ///
-/// Streams with byte-progress when `progress` is attached, otherwise takes the
-/// silent path; a download error converts to `PhpError` via `#[from]`. The
-/// SHA-256 check happens on both paths (this is the single fetch site) - bytes
-/// that don't match `expected_sha256` are never extracted.
+/// Streams with byte-progress when `progress` is attached, otherwise silently;
+/// a download error converts to `PhpError` via `#[from]`. The SHA-256 check
+/// happens on both paths (this is the single fetch site) - a tarball that
+/// doesn't match `expected_sha256` is never extracted. The temp tarball is
+/// removed on every path.
+#[allow(clippy::too_many_arguments)]
 async fn fetch_and_extract(
     dl: &dyn Downloader,
     url: &str,
     expected_sha256: &str,
     kind: BinaryKind,
     staging: &Path,
-    progress: Option<&ProgressTx>,
+    downloads: &Path,
+    progress: Option<Progress<'_>>,
     label: &str,
 ) -> Result<(), PhpError> {
     tracing::info!(%url, "downloading PHP binary");
-    let bytes = match progress {
-        Some(tx) => {
+    let tarball = match progress {
+        Some((tx, _)) => {
             let last = AtomicU64::new(u64::MAX);
             let cb = |done: u64, total: Option<u64>| {
                 emit_byte_progress(tx, label, done, total, &last);
             };
-            dl.download_with_progress(url, &cb).await?
+            crate::download::fetch(dl, downloads, url, &cb).await?
         }
-        None => dl.download(url).await?,
+        None => crate::download::fetch(dl, downloads, url, &crate::download::no_progress).await?,
     };
-    if !yerd_update::sha256_hex(&bytes).eq_ignore_ascii_case(expected_sha256) {
+    let got =
+        crate::download::sha256_file(tarball.path()).map_err(|e| fs_err(tarball.path(), &e))?;
+    if !got.eq_ignore_ascii_case(expected_sha256) {
         tracing::warn!(%url, "PHP tarball sha256 mismatch");
         return Err(PhpError::ShaMismatch {
             file: url.to_owned(),
         });
     }
-    let binary = extract_member(&bytes, kind, url)?;
 
     let mut target = staging.to_path_buf();
     for seg in kind.install_segments() {
@@ -347,21 +373,29 @@ async fn fetch_and_extract(
     if let Some(parent) = target.parent() {
         fs_ctx(std::fs::create_dir_all(parent), parent)?;
     }
-    fs_ctx(std::fs::write(&target, binary), &target)?;
+    let gz = fs_ctx(tarball.open(), tarball.path())?;
+    extract_member(gz, kind, url, &target)?;
     make_executable(&target)?;
     Ok(())
 }
 
-/// Extract the single expected `Regular`-file member from a `.tar.gz`,
-/// rejecting traversal, non-regular entries (symlink/hardlink/dir), unexpected
-/// names, and duplicates - closes zip-slip and link-target escapes.
-fn extract_member(gz_bytes: &[u8], kind: BinaryKind, url: &str) -> Result<Vec<u8>, PhpError> {
+/// Stream the single expected `Regular`-file member of a `.tar.gz` into
+/// `target`, rejecting traversal, non-regular entries (symlink/hardlink/dir),
+/// unexpected names, and duplicates - closes zip-slip and link-target escapes.
+/// A duplicate is caught after the first copy was written, so callers extract
+/// into a staging dir they remove on error.
+fn extract_member(
+    gz: impl Read,
+    kind: BinaryKind,
+    url: &str,
+    target: &Path,
+) -> Result<(), PhpError> {
     let want = kind.archive_member();
-    let decoder = flate2::read::GzDecoder::new(gz_bytes);
+    let decoder = flate2::read::GzDecoder::new(gz);
     let mut archive = tar::Archive::new(decoder);
     let entries = archive.entries().map_err(|e| extract_err(url, &e))?;
 
-    let mut found: Option<Vec<u8>> = None;
+    let mut found = false;
     for entry in entries {
         let mut entry = entry.map_err(|e| extract_err(url, &e))?;
         let path = entry.path().map_err(|e| extract_err(url, &e))?;
@@ -381,16 +415,18 @@ fn extract_member(gz_bytes: &[u8], kind: BinaryKind, url: &str) -> Result<Vec<u8
                 format!("unexpected archive member {name:?}"),
             ));
         }
-        if found.is_some() {
+        if found {
             return Err(extract_msg(url, format!("duplicate {want:?} in archive")));
         }
-        let mut buf = Vec::new();
-        entry
-            .read_to_end(&mut buf)
-            .map_err(|e| extract_err(url, &e))?;
-        found = Some(buf);
+        let mut out = fs_ctx(std::fs::File::create(target), target)?;
+        std::io::copy(&mut entry, &mut out).map_err(|e| extract_err(url, &e))?;
+        found = true;
     }
-    found.ok_or_else(|| extract_msg(url, format!("{want:?} not found in archive")))
+    if found {
+        Ok(())
+    } else {
+        Err(extract_msg(url, format!("{want:?} not found in archive")))
+    }
 }
 
 #[cfg(unix)]
@@ -631,25 +667,7 @@ fn reconcile_shims_for_host(
 
     let debug_available = |v: PhpVersion| yerd_core::php_xdebug::is_available(v, os, arch);
     for &v in &installed {
-        place_managed(
-            &bin.join(versioned_shim_name(v, ShimKind::Clean)),
-            dirs,
-            yerd_bin,
-        );
-        if !v.is_legacy() {
-            place_managed(
-                &bin.join(versioned_shim_name(v, ShimKind::Cover)),
-                dirs,
-                yerd_bin,
-            );
-        }
-        if debug_available(v) {
-            place_managed(
-                &bin.join(versioned_shim_name(v, ShimKind::Debug)),
-                dirs,
-                yerd_bin,
-            );
-        }
+        place_version_shims(&bin, v, debug_available(v), dirs, yerd_bin);
     }
     place_managed(&bin.join("phpcover"), dirs, yerd_bin);
     place_managed(&bin.join("phpdebug"), dirs, yerd_bin);
@@ -666,25 +684,68 @@ fn reconcile_shims_for_host(
     for entry in entries.flatten() {
         let fname = entry.file_name();
         let Some(name) = fname.to_str() else { continue };
-        if name == "php" || name == "phpcover" || name == "phpdebug" {
-            continue;
-        }
-        let Some(v) = managed_shim_version(name) else {
-            continue;
-        };
-        let stale_cover = name.ends_with(ShimKind::Cover.suffix()) && v.is_legacy();
-        let stale_debug = name.ends_with(ShimKind::Debug.suffix()) && !debug_available(v);
-        if installed.contains(&v) && !stale_cover && !stale_debug {
-            continue;
-        }
-        let path = entry.path();
-        if is_yerd_link(&path, dirs, yerd_bin) {
-            let _ = std::fs::remove_file(&path);
-        } else if std::fs::symlink_metadata(&path).is_ok() {
-            tracing::warn!(path = %path.display(), "not pruning a shim Yerd didn't create");
+        if is_stale_shim(name, &installed, &debug_available) {
+            prune_shim(&entry.path(), dirs, yerd_bin);
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn place_version_shims(
+    bin: &Path,
+    v: PhpVersion,
+    with_debug: bool,
+    dirs: &PlatformDirs,
+    yerd_bin: &Path,
+) {
+    place_managed(
+        &bin.join(versioned_shim_name(v, ShimKind::Clean)),
+        dirs,
+        yerd_bin,
+    );
+    if !v.is_legacy() {
+        place_managed(
+            &bin.join(versioned_shim_name(v, ShimKind::Cover)),
+            dirs,
+            yerd_bin,
+        );
+    }
+    if with_debug {
+        place_managed(
+            &bin.join(versioned_shim_name(v, ShimKind::Debug)),
+            dirs,
+            yerd_bin,
+        );
+    }
+}
+
+/// True for a managed versioned shim whose version is gone, or a legacy cover
+/// shim, or a debug shim for a version without a bundled Xdebug.
+#[cfg(unix)]
+fn is_stale_shim(
+    name: &str,
+    installed: &[PhpVersion],
+    debug_available: &impl Fn(PhpVersion) -> bool,
+) -> bool {
+    if matches!(name, "php" | "phpcover" | "phpdebug") {
+        return false;
+    }
+    let Some(v) = managed_shim_version(name) else {
+        return false;
+    };
+    let stale_cover = name.ends_with(ShimKind::Cover.suffix()) && v.is_legacy();
+    let stale_debug = name.ends_with(ShimKind::Debug.suffix()) && !debug_available(v);
+    !installed.contains(&v) || stale_cover || stale_debug
+}
+
+#[cfg(unix)]
+fn prune_shim(path: &Path, dirs: &PlatformDirs, yerd_bin: &Path) {
+    if is_yerd_link(path, dirs, yerd_bin) {
+        let _ = std::fs::remove_file(path);
+    } else if std::fs::symlink_metadata(path).is_ok() {
+        tracing::warn!(path = %path.display(), "not pruning a shim Yerd didn't create");
+    }
 }
 
 /// True if `path` is a link a shim reconcile placed and may replace or prune:
@@ -983,23 +1044,31 @@ mod tests {
     }
 
     #[test]
-    fn extract_member_returns_the_single_binary() {
+    fn extract_member_writes_the_single_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("php");
         let gz = gzip_tar_single("php", b"ELF-cli-bytes", 0o755);
-        let out = extract_member(&gz, BinaryKind::Cli, "u").unwrap();
-        assert_eq!(out, b"ELF-cli-bytes");
+        extract_member(gz.as_slice(), BinaryKind::Cli, "u", &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"ELF-cli-bytes");
     }
 
     #[test]
     fn extract_member_rejects_wrong_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("php");
         let gz = gzip_tar_single("evil", b"x", 0o755);
-        assert!(extract_member(&gz, BinaryKind::Cli, "u").is_err());
+        assert!(extract_member(gz.as_slice(), BinaryKind::Cli, "u", &target).is_err());
+        assert!(!target.exists());
     }
 
     #[test]
     fn extract_member_rejects_symlink_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("php");
         let gz = gzip_tar_symlink("php", "/home/user/.bashrc");
-        let err = extract_member(&gz, BinaryKind::Cli, "u").unwrap_err();
+        let err = extract_member(gz.as_slice(), BinaryKind::Cli, "u", &target).unwrap_err();
         assert!(matches!(err, PhpError::Extract { .. }), "got {err:?}");
+        assert!(!target.exists());
     }
 
     fn dirs_in(tmp: &Path) -> PlatformDirs {
@@ -1071,6 +1140,61 @@ mod tests {
 
     const KEY: &str = yerd_update::PHP_LISTING_PUBLIC_KEY;
 
+    /// A French install localises its phase lines but keeps the byte-progress
+    /// lines byte-identical English, since the GUI parses them.
+    #[tokio::test]
+    async fn french_progress_keeps_the_download_line_english() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs_in(tmp.path());
+        let cli = gzip_tar_single("php", b"CLI-BYTES", 0o755);
+        let fpm = gzip_tar_single("php-fpm", b"FPM-BYTES", 0o755);
+        let signed = signed_manifest_for("8.5.7", "8.5", 1, &cli, &fpm);
+        let dl = FakeDownloader {
+            manifest: signed.manifest.clone(),
+            minisig: signed.minisig.clone(),
+            cli,
+            fpm,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        install(
+            PhpVersion::new(8, 5),
+            &dirs,
+            &dl,
+            &signed.public_key,
+            Some((&tx, Language::Fr)),
+        )
+        .await
+        .unwrap();
+        drop(tx);
+        let mut lines = Vec::new();
+        while let Some(line) = rx.recv().await {
+            lines.push(line);
+        }
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some("Recherche de PHP 8.5…")
+        );
+        assert!(
+            lines
+                .iter()
+                .filter(|l| l.contains(" MB"))
+                .all(|l| l.starts_with("Downloading ")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("Finalisation de l'installation…")
+        );
+    }
+
+    #[test]
+    fn byte_progress_line_is_the_parsed_english_format() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let last = AtomicU64::new(u64::MAX);
+        emit_byte_progress(&tx, "FPM", 1024 * 1024, Some(2 * 1024 * 1024), &last);
+        assert_eq!(rx.try_recv().unwrap(), "Downloading FPM: 1.0 MB / 2.0 MB");
+    }
+
     #[tokio::test]
     async fn install_lays_down_both_binaries_executable() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1134,6 +1258,8 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, PhpError::ShaMismatch { .. }), "got {err:?}");
         assert!(!dirs.data.join("php").join("php-8.5").exists());
+        let downloads = crate::download::downloads_dir(&dirs);
+        assert_eq!(std::fs::read_dir(&downloads).unwrap().count(), 0);
     }
 
     /// A manifest signed by a throwaway key fails when verified against the

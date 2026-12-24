@@ -40,20 +40,25 @@ The exceptions are the two passthrough commands. Anything after [`coverage`](./c
 | [Proxies](./proxies) | `proxy add`, `proxy edit`, `proxy remove`, `proxy list` |
 | [Routing rules](./routes) | `route add`, `route remove`, `route list` |
 | [Response headers](./headers) | `header set`, `header remove`, `header list` |
+| [Processes](./processes) | `processes list`, `add`, `edit`, `remove`, `start`, `stop`, `restart`, `logs`, `settings`, `defaults` |
+| [Laravel Rust](./laravel-rust) | `laravel-rust new`, `laravel-rust on`, `laravel-rust off`, `laravel-rust status` |
+| [Laravel Go](./laravel-go) | `laravel-go new`, `laravel-go on`, `laravel-go off`, `laravel-go status` |
 | [HTTPS](./https) | `secure`, `unsecure` |
 | [PHP](./php) | `use`, `install php`, `uninstall php`, `update php`, `restart php`, `list php`, `list parked`, `set php`, `unset php`, `php ext add`/`remove`/`list`, `php ini set`/`unset`/`list`, `php pool set`/`unset`/`list`, [`coverage`](./coverage) |
 | [Xdebug](./xdebug) | `xdebug on`, `xdebug off`, `xdebug status`, plus the `phpdebug` / `php<version>debug` shims |
 | [Exec and Which](./exec) | `exec php`, `exec composer`, `which php` |
-| [Tooling](./tooling) | `tools`, `install tool`, `uninstall tool`, `path install`, `path uninstall`, `path print` |
+| [Tinker](./tinker) | `tinker -e` |
+| [Tooling](./tooling) | `tools`, `install tool`, `uninstall tool`, `adminer open`, `adminer domain`, `path install`, `path uninstall`, `path print` |
 | [Services](./services) | `services`, `service available`, `service install`, `service change-version`, `service uninstall`, `service start`, `service stop`, `service restart`, `service set-port`, `service set`, `service unset`, `service overrides`, `service logs`, `service add`, `service remove`, `service set-autostart`, `service set-site` |
-| [Databases](./db) | `db list`, `db create`, `db drop`, `db backup`, `db restore` |
+| [Databases](./db) | `db list`, `db create`, `db drop`, `db backup`, `db restore`, `db import`, `db snapshot create`/`list`/`restore`/`delete`/`keep` |
 | [S3 storage](./s3) | `s3 buckets`, `s3 create-bucket`, `s3 drop-bucket`, `s3 bucket-stats`, `s3 creds` |
 | [Mail](./mail) | `mail list`, `mail show`, `mail clear` |
-| [LAN sharing](./lan) | `lan enable`, `lan disable`, `lan status`, `remote-setup` |
+| [LAN sharing](./lan) | `lan enable`, `lan disable`, `lan status`, `lan open`, `lan close`, `remote-setup` |
 | [Network](./network) | `network proxy status`, `network proxy set`, `network proxy system`, `network proxy off`, `network proxy test` |
+| [Language](./language) | `language` (show or set the interface language) |
 | [Tunnel](./tunnel) | `tunnel share`, `tunnel stop`, `tunnel status`, `tunnel login`, `tunnel create`, `tunnel delete`, `tunnel list`, `tunnel route`, `tunnel set-host`, `tunnel password`, `tunnel publish`, `tunnel unpublish` |
 | [Diagnostics](./diagnostics) | `ping`, `status`, `doctor`, `doctor fix` |
-| [Elevation](./elevation) | `elevate`, `unelevate` |
+| [Elevation](./elevation) | `elevate`, `unelevate`, `tld set`, `tld reset` |
 | [Daemon control](./daemon) | `restart daemon`, `daemon install`, `daemon start`, `daemon stop` |
 | [Self-Update](./update) | `update` (check/apply a Yerd self-update) |
 | [Uninstall](./uninstall) | `uninstall` (full self-uninstall), `uninstall php`, `uninstall tool` |
@@ -70,7 +75,7 @@ The exceptions are the two passthrough commands. Anything after [`coverage`](./c
 | `69` | The daemon was unreachable (for non-`doctor` commands). |
 | `74` | Other transport / I/O failure. |
 
-For the `elevate`/`unelevate` path, additional codes can surface: `77` if not run as root, `69` if the daemon's facts can't be fetched, `74` if the helper/daemon sibling binaries can't be located, and `1` if any privileged step failed.
+For the `elevate`/`unelevate` path, additional codes can surface: `77` if not run as root, `69` if the daemon's facts can't be fetched, `74` if the helper/daemon sibling binaries can't be located, and `1` if any privileged step failed. `yerd tld` uses the same codes, plus `2` for an invalid TLD and `74` when the change's result needs checking; see [Changing the TLD](./elevation#changing-the-tld).
 
 ```sh
 # Use the exit code in a script

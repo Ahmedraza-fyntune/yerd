@@ -1,21 +1,23 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import {
   address,
-  BUCKET_NAME_HINT,
+  bucketNameHint,
   bucketNameError,
   bucketsFooter,
   formatBytes,
   isS3,
   isValidBucketName,
   objectsLabel,
-  S3_PURGE_LABEL,
+  s3PurgeLabel,
   s3Env,
   s3UninstallCopy,
+  blocksDowngrade,
   canStart,
   canStop,
   changeVersionNote,
   compareServiceVersions,
+  addableVersions,
   connectKind,
   currentVersion,
   databasesFooter,
@@ -30,10 +32,12 @@ import {
   isValidDbName,
   logLineTone,
   meilisearchEnv,
+  mongodbEnv,
   purgeCopy,
   redisEnv,
   reverbEnv,
   reverbPublic,
+  serviceGroup,
   serviceSections,
   siteDomain,
   sqlEnv,
@@ -43,7 +47,8 @@ import {
   versionChoices,
   versionLabel,
 } from "./services";
-import type { ServiceStatus, SiteEntry, StatusReport } from "@/ipc/types";
+import { setLocale } from "@/i18n";
+import type { AddableServiceType, ServiceStatus, SiteEntry, StatusReport } from "@/ipc/types";
 
 function svc(overrides: Partial<ServiceStatus> = {}): ServiceStatus {
   return {
@@ -74,6 +79,15 @@ const reverb = svc({
   supports_databases: false,
   site: "blog",
   port: 8081,
+});
+const mongo = svc({
+  service: "mongodb",
+  type_id: "mongodb",
+  display_name: "MongoDB",
+  installed_versions: ["8.0.38"],
+  selected_version: "8.0.38",
+  supports_databases: false,
+  port: 27017,
 });
 const unknown = svc({ service: "s3", display_name: "S3", supports_databases: false });
 const s3 = svc({
@@ -148,6 +162,23 @@ describe("serviceSections", () => {
     expect(isS3(unknown)).toBe(false);
   });
 
+  it.each([
+    [mongo, "databases"],
+    [svc({ service: "mongodb", type_id: undefined, supports_databases: false }), "databases"],
+    [redis, "cache"],
+    [svc(), "databases"],
+  ])("serviceGroup %#", (s, expected) => {
+    expect(serviceGroup(s)).toBe(expected);
+  });
+
+  it("lists MongoDB under Databases", () => {
+    const sections = serviceSections([redis, mongo, svc()]);
+    expect(sections.map((s) => [s.group, s.items.map((i) => i.service)])).toEqual([
+      ["databases", ["mongodb", "mysql"]],
+      ["cache", ["redis"]],
+    ]);
+  });
+
   it("omits empty groups", () => {
     expect(serviceSections([redis]).map((s) => s.group)).toEqual(["cache"]);
     expect(serviceSections([mariadb])).toEqual([]);
@@ -168,6 +199,17 @@ describe("status copy", () => {
     [svc({ ...s3, state: "stopped" }), 6, "stopped · :7070"],
   ])("statusLine %#", (s, count, expected) => {
     expect(statusLine(s, count)).toBe(expected);
+  });
+
+  describe("in French", () => {
+    afterEach(() => setLocale("en"));
+
+    it("renders the state word and counts with French plurals", () => {
+      setLocale("fr");
+      expect(statusLine(svc(), 0)).toBe("actif · :3308 · 0 base de données");
+      expect(statusLine(svc(), 2)).toBe("actif · :3308 · 2 bases de données");
+      expect(statusLine(svc({ state: "stopped" }), 2)).toBe("arrêté · :3308");
+    });
   });
 
   it.each([
@@ -280,6 +322,14 @@ describe(".env snippets", () => {
     expect(envText(meilisearchEnv(7700, prefix))).toBe(expected);
   });
 
+  it("matches the MongoDB block with the database as the line to edit", () => {
+    const env = mongodbEnv(27018);
+    expect(envText(env)).toBe(
+      "DB_CONNECTION=mongodb\nMONGODB_URI=mongodb://127.0.0.1:27018\nMONGODB_DATABASE=your_database",
+    );
+    expect(env.filter((l) => l.strong).map((l) => l.text)).toEqual(["MONGODB_DATABASE=your_database"]);
+  });
+
   function reverbText(host: string, port: number, scheme: string): string {
     return [
       "# Reverb server - Yerd supervises this on localhost",
@@ -321,6 +371,7 @@ describe("connectKind", () => {
     [postgres, "sql"],
     [redis, "redis"],
     [meili, "meilisearch"],
+    [mongo, "mongodb"],
     [s3, "s3"],
     [reverb, "site"],
     [unknown, "none"],
@@ -343,6 +394,9 @@ describe("misc helpers", () => {
     ["FATAL:  connection to client lost", "error"],
     ["2024-01-01T00:00:00Z 0 [ERROR] [MY-010] bad", "error"],
     ["LOG:  checkpoint starting: time", "plain"],
+    ['[09-Dec-2026 10:00:00] WARNING: [pool yerd] child 42 said into stderr: "PHP Fatal error:  Allowed memory size"', "error"],
+    ['WARNING: [pool yerd] child 42 said into stderr: "PHP Parse error:  syntax error"', "error"],
+    ['WARNING: [pool yerd] child 42 said into stderr: "PHP Warning:  Undefined variable"', "plain"],
   ])("logLineTone(%j)", (line, expected) => {
     expect(logLineTone(line)).toBe(expected);
   });
@@ -382,6 +436,10 @@ describe("version changes", () => {
     ["8.4.0", "9.7.1", -1],
     ["17", "17.0", 0],
     ["18.4", "18.4", 0],
+    ["18.7", "18.7-full", -1],
+    ["18.7-full", "18.7", 1],
+    ["18.7-full", "19.0", -1],
+    ["17.12-full", "18.4", -1],
   ])("compareServiceVersions(%j, %j) sign", (a, b, sign) => {
     expect(Math.sign(compareServiceVersions(a, b))).toBe(sign);
   });
@@ -390,24 +448,102 @@ describe("version changes", () => {
     [svc({ installed_versions: ["8.4.0", "9.7.1"], selected_version: "8.4.0" }), "8.4.0"],
     [svc({ installed_versions: ["9.10.0", "9.9.1"], selected_version: null }), "9.10.0"],
     [svc({ installed_versions: [], selected_version: null }), null],
+    [svc({ installed_versions: ["18.4", "18.4-full"], selected_version: null }), "18.4"],
+    [svc({ installed_versions: ["18.4-full", "18.4"], selected_version: null }), "18.4"],
   ])("currentVersion %#", (s, expected) => {
     expect(currentVersion(s)).toBe(expected);
   });
 
   it.each([
-    [["8.4.0", "9.7.1", "9.8.0"], ["9.7.1"], "9.7.1", "9.8.0", ["8.4.0", "9.8.0"]],
-    [["8.0.40", "8.4.9", "9.7.1"], ["9.7.1"], "9.7.1", "", ["8.0.40", "8.4.9"]],
-    [["9.10.0", "9.9.0", "9.8.0"], ["9.8.0"], "9.8.0", "9.10.0", ["9.9.0", "9.10.0"]],
-    [["1.0.0"], [], null, "1.0.0", ["1.0.0"]],
-  ])("versionChoices %#", (available, installed, current, preselect, values) => {
-    const choices = versionChoices(available, installed, current);
+    ["redis", ["8.4.0", "9.7.1", "9.8.0"], ["9.7.1"], "9.7.1", "9.8.0", ["8.4.0", "9.8.0"], false],
+    ["mysql", ["8.4.0", "9.7.1", "9.8.0"], ["9.7.1"], "9.7.1", "9.8.0", ["9.8.0"], true],
+    ["mysql", ["8.0.40", "8.4.9", "9.7.1"], ["9.7.1"], "9.7.1", "", [], true],
+    ["mysql", ["9.10.0", "9.9.0", "9.8.0"], ["9.8.0"], "9.8.0", "9.10.0", ["9.9.0", "9.10.0"], false],
+    ["meilisearch", ["1.0.0"], [], null, "1.0.0", ["1.0.0"], false],
+    [
+      "postgres",
+      ["17.12", "17.12-full", "18.7", "18.7-full", "19.0", "19.0-full"],
+      ["18.4"],
+      "18.4",
+      "19.0",
+      ["18.7", "18.7-full", "19.0", "19.0-full"],
+      true,
+    ],
+    [
+      "postgres",
+      ["17.12", "17.12-full", "18.7", "18.7-full", "19.0", "19.0-full"],
+      ["18.4-full"],
+      "18.4-full",
+      "19.0-full",
+      ["18.7", "18.7-full", "19.0", "19.0-full"],
+      true,
+    ],
+    [
+      "mongodb",
+      ["7.0.48", "8.0.38", "8.2.12"],
+      ["8.0.20"],
+      "8.0.20",
+      "8.2.12",
+      ["7.0.48", "8.0.38", "8.2.12"],
+      false,
+    ],
+  ])("versionChoices %#", (typeId, available, installed, current, preselect, values, olderHidden) => {
+    const choices = versionChoices(available, installed, current, typeId);
     expect(choices.preselect).toBe(preselect);
     expect(choices.options.map((o) => o.value)).toEqual(values);
+    expect(choices.olderHidden).toBe(olderHidden);
   });
 
-  it("flags downgrades", () => {
-    const { options } = versionChoices(["8.4.9", "9.8.0"], ["9.7.1"], "9.7.1");
+  it.each(["mongodb", "redis"])("flags downgrades for %s", (typeId) => {
+    const { options } = versionChoices(["8.4.9", "9.8.0"], ["9.7.1"], "9.7.1", typeId);
     expect(options.map((o) => o.downgrade)).toEqual([true, false]);
+  });
+
+  it("keeps older MongoDB release lines as flagged downgrades", () => {
+    const { options } = versionChoices(["7.0.48", "8.2.12"], ["8.0.38"], "8.0.38", "mongodb");
+    expect(options.map((o) => [o.value, o.downgrade])).toEqual([
+      ["7.0.48", true],
+      ["8.2.12", false],
+    ]);
+  });
+
+  it("doesn't treat a base build of the same version as a Postgres downgrade", () => {
+    expect(changeVersionNote("postgres", "PostgreSQL", "18.4-full", "18.4").blocked).toBe(false);
+  });
+
+  function addable(fields: Partial<AddableServiceType>): AddableServiceType {
+    return {
+      type_id: "postgres",
+      display_name: "PostgreSQL",
+      multiplicity: "single",
+      requires_site: false,
+      requires_version: true,
+      already_installed: false,
+      available_versions: [],
+      default_port: 5432,
+      suggested_port: 5432,
+      ...fields,
+    };
+  }
+
+  it.each([
+    [
+      addable({
+        available_versions: ["17.10", "17.12-full", "17.12", "18.7-full", "18.7"],
+        latest_versions: ["17.12-full", "17.12", "18.7-full", "18.7"],
+      }),
+      ["17.12", "17.12-full", "18.7", "18.7-full"],
+      "18.7",
+    ],
+    [
+      addable({ available_versions: ["17.10", "17.12-full", "17.12"] }),
+      ["17.10", "17.12", "17.12-full"],
+      "17.12",
+    ],
+    [addable({ available_versions: [] }), [], ""],
+    [undefined, [], ""],
+  ])("addableVersions %#", (entry, options, preselect) => {
+    expect(addableVersions(entry)).toEqual({ options, preselect });
   });
 
   it.each([
@@ -419,6 +555,11 @@ describe("version changes", () => {
     ["postgres", "17.2", "17.6", false, "Your stored data is kept"],
     ["postgres", "17.6", "18.4", false, "PostgreSQL 18 starts with an empty cluster"],
     ["meilisearch", "1.10.0", "1.11.0", false, "rebuild indexes"],
+    ["mongodb", "8.2.12", "8.0.38", false, "MongoDB 8.0 uses its own data directory"],
+    ["mongodb", "8.0.38", "8.2.12", false, "MongoDB 8.2 uses its own data directory"],
+    ["mongodb", "8.0.38", "8.0.40", false, "Your stored data is kept"],
+    ["mongodb", "8.0", "8.0.40", false, "Your stored data is kept"],
+    ["mongodb", "7.0.48", "8.0.38", false, "MongoDB 8.0 uses its own data directory"],
     ["mysql", "9.7.1", "", true, "can't move to an older version"],
     ["redis", "9.1.0", "", true, "Pick one to move to it"],
   ])("changeVersionNote(%j, %j -> %j)", (type, current, target, blocked, text) => {
@@ -433,11 +574,30 @@ describe("version changes", () => {
     );
   });
 
+  it("says a MongoDB release-line change keeps the old data on disk", () => {
+    expect(changeVersionNote("mongodb", "MongoDB", "8.0.38", "8.2.12").text).toContain(
+      "MongoDB 8.2 uses its own data directory, which is empty unless you've run 8.2 before: your MongoDB 8.0 data stays on disk and comes back if you switch back to 8.0.",
+    );
+  });
+
+  it.each([
+    ["mysql", true],
+    ["mariadb", true],
+    ["postgres", true],
+    ["mongodb", false],
+    ["redis", false],
+    ["meilisearch", false],
+  ])("blocksDowngrade(%j)", (type, expected) => {
+    expect(blocksDowngrade(type)).toBe(expected);
+  });
+
   it.each([
     [svc({ installed_versions: ["8.4.0", "9.7.1"], selected_version: "8.4.0" }), "8.4.0"],
     [svc({ installed_versions: ["8.4.0", "9.7.1"], selected_version: "9.9.9" }), "9.7.1"],
     [svc({ installed_versions: ["9.10.0", "9.9.1"], selected_version: null }), "9.10.0"],
     [svc({ installed_versions: [], selected_version: null }), ""],
+    [svc({ installed_versions: ["18.4", "18.4-full"], selected_version: null }), "18.4"],
+    [svc({ installed_versions: ["18.4-full", "18.4"], selected_version: null }), "18.4"],
   ])("uninstallVersion %#", (s, expected) => {
     expect(uninstallVersion(s)).toBe(expected);
   });
@@ -462,7 +622,7 @@ describe("S3 helpers", () => {
   });
 
   it("states the naming rules in the hint", () => {
-    expect(BUCKET_NAME_HINT).toBe(
+    expect(bucketNameHint()).toBe(
       "3–63 characters: lowercase letters, digits, hyphens and dots. Starts and ends with a letter or digit.",
     );
   });
@@ -529,6 +689,6 @@ describe("S3 helpers", () => {
   });
 
   it("labels the purge checkbox", () => {
-    expect(S3_PURGE_LABEL).toBe("Also delete the stored buckets");
+    expect(s3PurgeLabel()).toBe("Also delete the stored buckets");
   });
 });

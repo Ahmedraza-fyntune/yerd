@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use tokio::sync::{Mutex, RwLock};
 
 use yerd_php::{io::FastCgiProbe, PhpManager, SystemClock, TokioProcessSpawner};
-use yerd_proxy::{Backend, BackendResolver, ProxyError};
+use yerd_proxy::{Backend, BackendResolver, ProxyError, RequestTap};
 
 /// Concrete `PhpManager` shape the daemon uses everywhere.
 pub type DaemonPhpManager = PhpManager<TokioProcessSpawner, SystemClock, FastCgiProbe>;
@@ -23,29 +23,89 @@ pub struct DaemonBackendResolver {
     /// so a site's front-controller default is resolved correctly (WordPress,
     /// any layout, defaults to direct script execution).
     pub wordpress_sites: Arc<RwLock<HashMap<String, bool>>>,
+    /// The daemon state, for the site-process admission gate.
+    pub state: Arc<crate::state::DaemonState>,
+    /// The Insights request tap (see [`crate::insights::Insights::tap`]),
+    /// handed to the proxy through [`BackendResolver::request_tap`].
+    pub tap: Arc<RequestTap>,
 }
 
-#[async_trait]
-impl BackendResolver for DaemonBackendResolver {
-    async fn backend_for(&self, site: &yerd_core::Site) -> Result<Backend, ProxyError> {
-        let listen = {
+impl DaemonBackendResolver {
+    /// Ensure the FPM pool of `php` is running and return its backend.
+    /// `label` names the requester in a resolver error.
+    async fn fpm_backend(
+        &self,
+        php: yerd_core::PhpVersion,
+        label: &str,
+    ) -> Result<Backend, ProxyError> {
+        let (listen, master) = {
             let mut mgr = self.php_manager.lock().await;
-            mgr.ensure(site.php())
+            let listen = mgr
+                .ensure(php)
                 .await
                 .map_err(|e| ProxyError::BackendResolver {
-                    host: site.name().to_owned(),
+                    host: label.to_owned(),
                     source: Box::new(e),
-                })?
+                })?;
+            (listen, mgr.master_pid(php))
         };
+        if let Some(pid) = master {
+            self.state
+                .insights
+                .observe_pool(&php.to_string(), pid)
+                .await;
+        }
         match listen {
             yerd_php::Listen::UnixSocket(p) => Ok(Backend::PhpFpm { socket: p }),
             yerd_php::Listen::TcpLoopback(a) => Ok(Backend::PhpFpmTcp { addr: a }),
         }
     }
+}
+
+#[async_trait]
+impl BackendResolver for DaemonBackendResolver {
+    async fn backend_for(&self, site: &yerd_core::Site) -> Result<Backend, ProxyError> {
+        if let Some(framework) = crate::laravel_app::framework_of(&self.state, site.name()).await {
+            return Err(ProxyError::BackendResolver {
+                host: site.name().to_owned(),
+                source: Box::new(std::io::Error::other(format!(
+                    "this {} site has no port assigned yet",
+                    framework.label()
+                ))),
+            });
+        }
+        self.fpm_backend(site.php(), site.name()).await
+    }
+
+    async fn web_tool_backend(&self, php: yerd_core::PhpVersion) -> Result<Backend, ProxyError> {
+        self.fpm_backend(php, "web tool").await
+    }
 
     async fn allows_direct_script_execution(&self, site: &yerd_core::Site) -> bool {
         let is_wordpress = self.is_wordpress(site).await;
         !site.uses_front_controller(is_wordpress)
+    }
+
+    async fn admit(
+        &self,
+        site: &yerd_core::Site,
+        request: yerd_proxy::AdmitRequest,
+    ) -> yerd_proxy::Admission {
+        self.state
+            .site_processes
+            .admit(&self.state, site.name(), request)
+            .await
+    }
+
+    async fn gate_log(&self, site: &yerd_core::Site) -> Option<Vec<String>> {
+        self.state
+            .site_processes
+            .gate_log(&self.state, site.name())
+            .await
+    }
+
+    async fn app_port(&self, site: &yerd_core::Site) -> Option<u16> {
+        self.state.app_ports.read().await.get(site.name()).copied()
     }
 
     async fn is_wordpress(&self, site: &yerd_core::Site) -> bool {
@@ -55,6 +115,10 @@ impl BackendResolver for DaemonBackendResolver {
             .get(site.name())
             .copied()
             .unwrap_or(false)
+    }
+
+    fn request_tap(&self) -> Option<&RequestTap> {
+        Some(&self.tap)
     }
 }
 
@@ -66,10 +130,12 @@ mod tests {
 
     fn resolver(wordpress_sites: HashMap<String, bool>) -> DaemonBackendResolver {
         let tmp = tempfile::tempdir().unwrap();
-        let state = crate::test_support::state_in(tmp.path());
+        let state = Arc::new(crate::test_support::state_in(tmp.path()));
         DaemonBackendResolver {
             php_manager: state.php_manager.clone(),
             wordpress_sites: Arc::new(RwLock::new(wordpress_sites)),
+            tap: state.insights.tap.clone(),
+            state,
         }
     }
 
@@ -111,6 +177,69 @@ mod tests {
         assert!(r.is_wordpress(&site("blog", "", None)).await);
         assert!(!r.is_wordpress(&site("shop", "", None)).await);
         assert!(!r.is_wordpress(&site("other", "", None)).await);
+    }
+
+    #[tokio::test]
+    async fn app_port_reads_the_app_port_map() {
+        let r = resolver(HashMap::new());
+        r.state
+            .app_ports
+            .write()
+            .await
+            .insert("rusty".to_owned(), 8100);
+        r.state
+            .app_ports
+            .write()
+            .await
+            .insert("shop".to_owned(), 8101);
+        assert_eq!(r.app_port(&site("rusty", "", None)).await, Some(8100));
+        assert_eq!(r.app_port(&site("shop", "", None)).await, Some(8101));
+        assert_eq!(r.app_port(&site("plain", "", None)).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_laravel_rust_site_without_a_port_never_reaches_fpm() {
+        let r = resolver(HashMap::new());
+        r.state
+            .framework_sites
+            .write()
+            .await
+            .insert("rusty".to_owned(), yerd_core::SiteFramework::LaravelRust);
+        let err = r.backend_for(&site("rusty", "", None)).await.unwrap_err();
+        assert!(
+            format!("{err} {:?}", std::error::Error::source(&err)).contains("no port assigned"),
+            "{err:?}"
+        );
+        assert!(r
+            .state
+            .php_manager
+            .lock()
+            .await
+            .master_pid(PhpVersion::new(8, 3))
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_laravel_go_site_without_a_port_never_reaches_fpm() {
+        let r = resolver(HashMap::new());
+        r.state
+            .framework_sites
+            .write()
+            .await
+            .insert("shop".to_owned(), yerd_core::SiteFramework::LaravelGo);
+        let err = r.backend_for(&site("shop", "", None)).await.unwrap_err();
+        let text = format!("{err} {:?}", std::error::Error::source(&err));
+        assert!(
+            text.contains("this Laravel Go site has no port assigned"),
+            "{err:?}"
+        );
+        assert!(r
+            .state
+            .php_manager
+            .lock()
+            .await
+            .master_pid(PhpVersion::new(8, 3))
+            .is_none());
     }
 
     #[tokio::test]

@@ -13,6 +13,11 @@ pub mod detect;
 mod domain;
 mod error;
 mod host;
+pub mod lan;
+pub mod language;
+pub mod laravel_app;
+pub mod laravel_go;
+pub mod laravel_rust;
 mod net;
 pub mod network;
 mod php;
@@ -27,8 +32,10 @@ mod route_rule;
 mod router;
 pub mod service_directives;
 mod site;
+pub mod site_process;
 mod tld;
 pub mod tunnel_provider;
+mod web_tool;
 
 /// `Server` header value the proxy stamps on its own (synthetic, non-forwarded)
 /// responses. It doubles as the signature the macOS privileged-port redirect
@@ -55,8 +62,10 @@ pub use domain::{choose_primary, effective_domains, Domain};
 pub use error::{
     CoreError, DomainErrorReason, PhpVersionErrorReason, ProxyNameErrorReason,
     ProxyRuleErrorReason, ProxyUrlErrorReason, ResponseHeaderErrorReason, RouteRuleErrorReason,
-    SiteNameErrorReason, TldErrorReason, UpstreamTargetErrorReason,
+    SiteNameErrorReason, SiteProcessErrorReason, TldErrorReason, UpstreamTargetErrorReason,
 };
+pub use host::normalise_host;
+pub use language::Language;
 pub use net::is_lan_source;
 pub use php::{PhpVersion, FIRST_SUPPORTED_MINOR};
 pub use php_directives::{DirectiveError, DirectiveNameErrorReason};
@@ -73,3 +82,4 @@ pub use site::{
     SiteKind,
 };
 pub use tld::Tld;
+pub use web_tool::{WebTool, WebToolBackend, WebToolKind};

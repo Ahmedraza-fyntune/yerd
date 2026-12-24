@@ -14,6 +14,7 @@ import { useRouter } from "vue-router";
 
 import { useDaemon } from "@/composables/useDaemon";
 import { useToast } from "@/composables/useToast";
+import { t } from "@/i18n";
 import { isEditable } from "@/lib/desktop";
 import { setTheme } from "@/lib/theme";
 import { IpcError, restartDaemon, showDumpsWindow, showMailsWindow } from "@/ipc/client";
@@ -27,6 +28,8 @@ import {
   type ShortcutCtx,
   type WindowScope,
 } from "./registry";
+import { phpSelectIntent } from "./phpIntent";
+import { servicesSelectIntent } from "./servicesIntent";
 import { sitesIntent, sitesSelectIntent } from "./sitesIntent";
 import { getViewActions } from "./useViewActions";
 
@@ -65,9 +68,9 @@ export function useShortcuts(scope: WindowScope): UseShortcuts {
     restartDaemon: async () => {
       try {
         await restartDaemon();
-        toast.success("Daemon restarted");
+        toast.success(t("shortcuts.toasts.daemonRestarted"));
       } catch (e) {
-        toast.error("Couldn't restart the daemon", (e as IpcError).message);
+        toast.error(t("shortcuts.toasts.restartFailed"), (e as IpcError).message);
       }
     },
     closeWindow: () => void getCurrentWindow().close(),
@@ -83,14 +86,14 @@ export function useShortcuts(scope: WindowScope): UseShortcuts {
       try {
         await showMailsWindow();
       } catch (e) {
-        toast.error("Couldn't open the Mail viewer", (e as IpcError).message);
+        toast.error(t("shortcuts.toasts.openMailFailed"), (e as IpcError).message);
       }
     },
     openDumpsWindow: async () => {
       try {
         await showDumpsWindow();
       } catch (e) {
-        toast.error("Couldn't open the Dumps viewer", (e as IpcError).message);
+        toast.error(t("shortcuts.toasts.openDumpsFailed"), (e as IpcError).message);
       }
     },
     view: getViewActions,
@@ -105,6 +108,8 @@ export function useShortcuts(scope: WindowScope): UseShortcuts {
         sitesIntent.value = null;
         sitesSelectIntent.value = null;
       }
+      if (router.currentRoute.value.path !== "/php") phpSelectIntent.value = null;
+      if (router.currentRoute.value.path !== "/services") servicesSelectIntent.value = null;
     },
   );
 

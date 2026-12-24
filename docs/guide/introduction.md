@@ -4,7 +4,7 @@ Yerd is a fast, rootless, open-source local PHP development environment. It serv
 
 If you've used [Laravel Herd](https://herd.laravel.com), you know the appeal: open `https://my-app.test` and it just works - the right PHP version, a trusted certificate, no fuss. Yerd does the same, on macOS and Linux, and it's fully open-source.
 
-<ThemedImage light="/images/overview-light.png" dark="/images/overview-dark.png" alt="The Yerd desktop app Overview dashboard" />
+<ThemedImage light="/images/overview-light.webp" dark="/images/overview-dark.webp" alt="The Yerd desktop app Overview dashboard" />
 
 ## Why Yerd?
 
@@ -14,8 +14,9 @@ Setting up local PHP the traditional way means stitching together a web server, 
 - **HTTPS that just works.** Yerd issues a trusted certificate for every site on demand: a green padlock, no browser warnings, no `mkcert` dance. [HTTPS →](./https)
 - **Any PHP version, per site.** Install as many versions as you need and point each project at the one it wants. [PHP versions →](./php-versions)
 - **Rootless by design.** After a single one-time setup, nothing runs as administrator - the daemon, CLI, and app all run as you. [Elevation →](./elevation)
-- **Tiny and native.** One small daemon (~16 MB), no containers, no VM, no Electron. PHP builds download only when you ask.
-- **Batteries included.** Databases, caches and search (MySQL, MariaDB, PostgreSQL, Redis via Valkey, Meilisearch), mail capture, live Laravel dump streaming, and one-click public [sharing](./sharing) over Cloudflare Tunnel are built in - not bolt-ons.
+- **Tiny and native.** One small daemon (under 32 MB), no containers, no VM, no Electron. PHP builds download only when you ask.
+- **Batteries included.** Databases, caches and search (MySQL, MariaDB, PostgreSQL, MongoDB, Redis via Valkey, Meilisearch), mail capture, live Laravel dump streaming, and one-click public [sharing](./sharing) over Cloudflare Tunnel are built in - not bolt-ons.
+- **Laravel Rust apps too.** A [Laravel Rust](./laravel-rust) project gets the same `.test` domain and HTTPS. Yerd builds and runs the app's own server when you open the site, with no setup. [Laravel Rust →](./laravel-rust) [Laravel Go](./laravel-go) apps are served the same way.
 - **Self-diagnosing.** Built-in health checks show what's wrong and repair the safe problems for you. [Diagnostics →](./diagnostics)
 
 ## One tool, two ways to drive it
@@ -59,3 +60,4 @@ The [Getting Started](./getting-started) guide walks through it from a clean mac
 
 - [Getting Started](./getting-started) - install Yerd and serve your first site.
 - [Features](./desktop-app) - a tour of everything Yerd can do, screen by screen.
+- [Compare](/vs/) - how Yerd stacks up against [Laravel Herd](/vs/laravel-herd), [Lerd](/vs/lerd), [Flock](/vs/flock) and [EnvKit](/vs/envkit).
