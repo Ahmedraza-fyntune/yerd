@@ -33,15 +33,15 @@
     "@vitejs/plugin-vue": "^5.2.1",
     "@vue/test-utils": "^2.4.6",
     "autoprefixer": "^10.4.20",
-    "jsdom": "^31.3.0",
+    "jsdom": "^25.0.1",
     "postcss": "^8.4.49",
     "tailwindcss": "^3.4.17",
     "typescript": "~5.6.3",
     "vite": "^6.0.3",
-    "vitest": "^5.1.2",
-    "vue-tsc": "^3.4.5"
+    "vitest": "^2.1.8",
+    "vue-tsc": "^2.1.10"
   },
   "optionalDependencies": {
-    "appdmg": "^0.5.2"
+    "appdmg": "^0.6.6"
   }
 }
